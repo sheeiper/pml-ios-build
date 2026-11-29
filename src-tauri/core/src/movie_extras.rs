@@ -1538,6 +1538,139 @@ async fn translate_one_via_mymemory(client: &Client, text: &str) -> Option<Strin
     if tr.is_empty() { None } else { Some(tr.to_string()) }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslateTestResult {
+    pub ok: bool,
+    pub active_engine: String,
+    pub sample_input: String,
+    pub sample_output: String,
+    pub latency_ms: u64,
+    pub llm_configured: bool,
+    pub llm_ok: bool,
+    pub llm_message: String,
+    pub google_ok: bool,
+    pub mymemory_ok: bool,
+    pub error: Option<String>,
+}
+
+pub async fn test_movie_translate_engine(cfg: &MovieTranslateConfig) -> TranslateTestResult {
+    let sample_input = "テスト映像タイトル".to_string();
+    let started = std::time::Instant::now();
+    let llm_configured = !cfg.api_key.trim().is_empty();
+    let mut llm_ok = false;
+    let mut llm_message = if llm_configured {
+        String::new()
+    } else {
+        "未配置 API Key（使用免费兜底）".to_string()
+    };
+    let mut llm_output: Option<String> = None;
+
+    let probe_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .connect_timeout(Duration::from_secs(4))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .build()
+        .ok();
+
+    let llm_fut = async {
+        if !llm_configured {
+            return None;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            translate_batch_via_llm(cfg, &[sample_input.clone()]),
+        )
+        .await
+        {
+            Ok(Ok(list)) => {
+                if let Some(Some(out)) = list.into_iter().next() {
+                    Some(Ok(out))
+                } else {
+                    Some(Err("模型返回空译文".to_string()))
+                }
+            }
+            Ok(Err(e)) => Some(Err(e)),
+            Err(_) => Some(Err("请求超时 (>10s)".to_string())),
+        }
+    };
+
+    let google_fut = async {
+        let Some(ref c) = probe_client else { return None; };
+        tokio::time::timeout(Duration::from_secs(5), translate_one_via_google(c, &sample_input))
+            .await
+            .ok()
+            .flatten()
+    };
+
+    let mymemory_fut = async {
+        let Some(ref c) = probe_client else { return None; };
+        tokio::time::timeout(Duration::from_secs(5), translate_one_via_mymemory(c, &sample_input))
+            .await
+            .ok()
+            .flatten()
+    };
+
+    let (llm_res, google_res, mymemory_res) = tokio::join!(llm_fut, google_fut, mymemory_fut);
+
+    if let Some(res) = llm_res {
+        match res {
+            Ok(out) => {
+                llm_ok = true;
+                let model = if cfg.model.trim().is_empty() { "glm-4-flash" } else { cfg.model.trim() };
+                llm_message = format!("LLM ({model}) 正常");
+                llm_output = Some(out);
+            }
+            Err(err) => {
+                llm_ok = false;
+                llm_message = err;
+            }
+        }
+    }
+
+    let google_ok = google_res.is_some();
+    let mymemory_ok = mymemory_res.is_some();
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    let (active_engine, sample_output) = if let Some(out) = llm_output {
+        let model = if cfg.model.trim().is_empty() { "glm-4-flash" } else { cfg.model.trim() };
+        (format!("LLM ({model})"), out)
+    } else if let Some(out) = google_res {
+        ("Google 免费翻译".to_string(), out)
+    } else if let Some(out) = mymemory_res {
+        ("MyMemory 免费翻译".to_string(), out)
+    } else {
+        ("全部引擎不可用".to_string(), String::new())
+    };
+
+    let ok = !sample_output.is_empty();
+    let error = if !ok {
+        Some(if llm_configured {
+            format!("LLM 失败（{llm_message}），且 Google / MyMemory 免费兜底均不可达")
+        } else {
+            "Google 与 MyMemory 免费翻译服务均不可达，请检查服务器网络或配置大模型 API Key".to_string()
+        })
+    } else if llm_configured && !llm_ok {
+        Some(format!("已配置的大模型不可用（{llm_message}），当前将自动回退至 {active_engine}"))
+    } else {
+        None
+    };
+
+    TranslateTestResult {
+        ok,
+        active_engine,
+        sample_input,
+        sample_output,
+        latency_ms,
+        llm_configured,
+        llm_ok,
+        llm_message,
+        google_ok,
+        mymemory_ok,
+        error,
+    }
+}
+
 pub async fn translate_titles_with_fallback(
     cfg: &MovieTranslateConfig,
     texts: &[String],

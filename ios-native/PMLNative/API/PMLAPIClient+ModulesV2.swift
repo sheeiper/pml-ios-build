@@ -187,25 +187,82 @@ extension PMLAPIClient {
         try await command("search_comic_magnets", arguments: ["query": query])
     }
 
+    func getOnlineComicCbzDefaultDir() async throws -> CbzDefaultDirResponse {
+        try await command("get_online_comic_cbz_default_dir")
+    }
+
     func startOnlineComicCbz(
         source: String,
         comicId: String,
         chapterId: String,
         title: String,
-        author: String? = nil
+        author: String? = nil,
+        chapterName: String? = nil,
+        targetDir: String? = nil,
+        uploadToCloud: Bool = true
     ) async throws -> CbzPackageTask {
         var args: [String: Any] = [
             "source": source,
             "comicId": comicId,
             "chapterId": chapterId,
             "title": title,
+            "uploadToCloud": uploadToCloud,
         ]
         if let author, !author.isEmpty { args["author"] = author }
+        if let chapterName, !chapterName.isEmpty { args["chapterName"] = chapterName }
+        if let targetDir, !targetDir.isEmpty { args["targetDir"] = targetDir }
         return try await command("start_online_comic_cbz", arguments: args)
     }
 
     func getOnlineComicCbzStatus(taskId: String) async throws -> CbzPackageTask {
         try await command("get_online_comic_cbz_status", arguments: ["taskId": taskId])
+    }
+
+    func listInboxCleanRules() async throws -> [InboxCleanRule] {
+        try await command("list_inbox_clean_rules")
+    }
+
+    func saveInboxCleanRule(
+        id: String? = nil,
+        ruleType: String,
+        pattern: String,
+        replacement: String = "",
+        isRegex: Bool = false,
+        maxSizeMb: UInt64? = nil,
+        enabled: Bool = true,
+        note: String = ""
+    ) async throws -> InboxCleanRule {
+        var args: [String: Any] = [
+            "ruleType": ruleType,
+            "pattern": pattern,
+            "replacement": replacement,
+            "isRegex": isRegex,
+            "enabled": enabled,
+            "note": note,
+        ]
+        if let id, !id.isEmpty { args["id"] = id }
+        if let maxSizeMb { args["maxSizeMb"] = maxSizeMb }
+        return try await command("save_inbox_clean_rule", arguments: args)
+    }
+
+    func deleteInboxCleanRule(id: String) async throws {
+        try await command("delete_inbox_clean_rule", arguments: ["id": id])
+    }
+
+    func fsMkdir(parentPath: String, name: String) async throws -> FsEntryResult {
+        try await command("fs_mkdir", arguments: ["parentPath": parentPath, "name": name])
+    }
+
+    func fsRename(path: String, newName: String) async throws -> FsEntryResult {
+        try await command("fs_rename", arguments: ["path": path, "newName": newName])
+    }
+
+    func fsMove(paths: [String], targetDir: String) async throws -> FsBatchResult {
+        try await command("fs_move", arguments: ["paths": paths, "targetDir": targetDir])
+    }
+
+    func fsDelete(paths: [String], permanent: Bool = false) async throws -> FsBatchResult {
+        try await command("fs_delete", arguments: ["paths": paths, "permanent": permanent])
     }
 
     func searchAllMagnets(

@@ -1757,6 +1757,9 @@ pub fn search_comic_magnets(query: &str) -> Result<Vec<ComicMagnetItem>, String>
 pub struct CbzPackageTask {
     pub task_id: String,
     pub status: String, // "running" | "done" | "error"
+    pub stage: String,
+    pub target_dir: Option<String>,
+    pub cloud_path: Option<String>,
     pub title: String,
     pub total: usize,
     pub completed: usize,
@@ -1780,7 +1783,7 @@ fn sanitize_cbz_filename(raw: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim().trim_matches('.');
-    let truncated: String = trimmed.chars().take(80).collect();
+    let truncated: String = trimmed.chars().take(110).collect();
     if truncated.is_empty() {
         "comic".to_string()
     } else {
@@ -1802,90 +1805,59 @@ pub fn start_online_comic_cbz(
     chapter_id: &str,
     title: &str,
     author: Option<&str>,
+    chapter_name: Option<&str>,
+    target_dir: Option<&str>,
+    upload_to_cloud: bool,
 ) -> Result<CbzPackageTask, String> {
     let pages = get_online_comic_chapter_pages(app, source, comic_id, chapter_id)?;
-    if pages.images.is_empty() {
-        return Err("该章节暂无图片可打包".to_string());
-    }
-
+    if pages.images.is_empty() { return Err("该章节暂无图片可打包".to_string()); }
     let task_id = format!("cbz-{}", md5_hex(format!("{source}:{comic_id}:{chapter_id}:{}", now_secs()).as_bytes())[..12].to_string());
-    let base_name = if let Some(a) = author.map(str::trim).filter(|s| !s.is_empty()) {
-        format!("[{}] {}", sanitize_cbz_filename(a), sanitize_cbz_filename(title))
-    } else {
-        sanitize_cbz_filename(title)
+    let clean_title = sanitize_cbz_filename(title);
+    let author_trim = author.map(str::trim).filter(|s| !s.is_empty());
+    let base_name = match author_trim {
+        Some(a) if !title.contains(&format!("[{a}]")) => format!("[{}] {clean_title}", sanitize_cbz_filename(a)),
+        _ => clean_title,
     };
-    let file_name = format!("{base_name}.cbz");
-
-    let initial = CbzPackageTask {
-        task_id: task_id.clone(),
-        status: "running".to_string(),
-        title: title.to_string(),
-        total: pages.images.len(),
-        completed: 0,
-        file_name: Some(file_name.clone()),
-        download_url: None,
-        size_bytes: None,
-        error: None,
-    };
-    {
-        let mut map = cbz_tasks_store().lock().map_err(|_| "锁异常".to_string())?;
-        map.insert(task_id.clone(), initial.clone());
-    }
-
-    let app_clone = app.clone();
-    let images = pages.images;
-    let tid = task_id.clone();
+    let chapter_trim = chapter_name.map(str::trim).filter(|s| !s.is_empty());
+    let file_name = if let Some(ch) = chapter_trim.filter(|ch| *ch != title) {
+        format!("{base_name} - {}.cbz", sanitize_cbz_filename(ch))
+    } else { format!("{base_name}.cbz") };
+    let initial = CbzPackageTask { task_id: task_id.clone(), status: "running".into(), stage: "downloading".into(), title: title.into(), total: pages.images.len(), completed: 0, file_name: Some(file_name.clone()), download_url: None, size_bytes: None, target_dir: None, cloud_path: None, error: None };
+    cbz_tasks_store().lock().map_err(|_| "锁异常".to_string())?.insert(task_id.clone(), initial.clone());
+    let app_clone = app.clone(); let images = pages.images; let tid = task_id.clone();
+    let explicit_target = target_dir.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     crate::rt::spawn(async move {
-        let download_dir = PathBuf::from(
-            std::env::var("PML_DOWNLOAD_DIR").unwrap_or_else(|_| "/data/downloads".to_string()),
-        );
+        let download_dir = PathBuf::from(std::env::var("PML_DOWNLOAD_DIR").unwrap_or_else(|_| "/data/downloads".into()));
         let _ = tokio::fs::create_dir_all(&download_dir).await;
         let out_path = download_dir.join(&file_name);
-
-        let mut downloaded_pages: Vec<(String, Vec<u8>)> = Vec::with_capacity(images.len());
+        let mut downloaded_pages = Vec::with_capacity(images.len());
         for (idx, rel_url) in images.iter().enumerate() {
             let mut query_map = HashMap::new();
-            if let Some((_, qs)) = rel_url.split_once('?') {
-                for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
-                    query_map.insert(k.into_owned(), v.into_owned());
-                }
+            if let Some((_, qs)) = rel_url.split_once('?') { for (k,v) in url::form_urlencoded::parse(qs.as_bytes()) { query_map.insert(k.into_owned(), v.into_owned()); } }
+            if let Ok((bytes,mime)) = fetch_online_comic_image(&app_clone, query_map).await {
+                let ext = if mime.contains("png") {"png"} else if mime.contains("webp") {"webp"} else if mime.contains("gif") {"gif"} else {"jpg"};
+                downloaded_pages.push((format!("{:04}.{ext}", idx+1), bytes));
             }
-            match fetch_online_comic_image(&app_clone, query_map).await {
-                Ok((bytes, mime)) => {
-                    let ext = if mime.contains("png") {
-                        "png"
-                    } else if mime.contains("webp") {
-                        "webp"
-                    } else if mime.contains("gif") {
-                        "gif"
-                    } else {
-                        "jpg"
-                    };
-                    downloaded_pages.push((format!("{:04}.{ext}", idx + 1), bytes));
-                }
-                Err(_) => {
-                    // skip broken page rather than aborting entire chapter
-                }
-            }
-            if let Ok(mut map) = cbz_tasks_store().lock() {
-                if let Some(t) = map.get_mut(&tid) {
-                    t.completed = idx + 1;
-                }
-            }
+            if let Ok(mut map)=cbz_tasks_store().lock() { if let Some(t)=map.get_mut(&tid) { t.completed=idx+1; } }
         }
-
         if downloaded_pages.is_empty() {
             if let Ok(mut map) = cbz_tasks_store().lock() {
                 if let Some(t) = map.get_mut(&tid) {
-                    t.status = "error".to_string();
-                    t.error = Some("所有图片拉取失败，无法生成 CBZ".to_string());
+                    t.status = "error".into();
+                    t.stage = "error".into();
+                    t.error = Some("所有图片拉取失败，无法生成 CBZ".into());
                 }
             }
             return;
         }
-
+        if let Ok(mut map) = cbz_tasks_store().lock() {
+            if let Some(t) = map.get_mut(&tid) {
+                t.stage = "packing".into();
+            }
+        }
+        let out_path_for_zip = out_path.clone();
         let write_res = tokio::task::spawn_blocking(move || -> Result<u64, String> {
-            let file = std::fs::File::create(&out_path).map_err(|e| format!("创建 CBZ 失败：{e}"))?;
+            let file = std::fs::File::create(&out_path_for_zip).map_err(|e| format!("创建 CBZ 失败：{e}"))?;
             let mut zip = zip::ZipWriter::new(file);
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
@@ -1894,31 +1866,90 @@ pub fn start_online_comic_cbz(
                 zip.write_all(&data).map_err(|e| e.to_string())?;
             }
             zip.finish().map_err(|e| e.to_string())?;
-            let meta = std::fs::metadata(&out_path).map_err(|e| e.to_string())?;
+            let meta = std::fs::metadata(&out_path_for_zip).map_err(|e| e.to_string())?;
             Ok(meta.len())
         })
         .await;
-
-        if let Ok(mut map) = cbz_tasks_store().lock() {
-            if let Some(t) = map.get_mut(&tid) {
-                match write_res {
-                    Ok(Ok(sz)) => {
-                        t.status = "done".to_string();
-                        t.size_bytes = Some(sz);
-                        t.download_url = Some(format!("/downloads/{}", urlencoding(&file_name)));
+        let size = match write_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                if let Ok(mut m) = cbz_tasks_store().lock() {
+                    if let Some(t) = m.get_mut(&tid) {
+                        t.status = "error".into();
+                        t.stage = "error".into();
+                        t.error = Some(e);
                     }
-                    Ok(Err(err)) => {
-                        t.status = "error".to_string();
-                        t.error = Some(err);
+                }
+                return;
+            }
+            Err(e) => {
+                if let Ok(mut m) = cbz_tasks_store().lock() {
+                    if let Some(t) = m.get_mut(&tid) {
+                        t.status = "error".into();
+                        t.stage = "error".into();
+                        t.error = Some(e.to_string());
                     }
-                    Err(err) => {
-                        t.status = "error".to_string();
-                        t.error = Some(err.to_string());
+                }
+                return;
+            }
+        };
+        let mut cloud_path = None;
+        let mut effective = None;
+        if upload_to_cloud {
+            let dir = match explicit_target.clone() {
+                Some(d) => {
+                    let _ = crate::offline_download::save_online_comic_cbz_default_dir(&app_clone, &d);
+                    d
+                }
+                None => crate::offline_download::get_online_comic_cbz_default_dir(&app_clone)
+                    .unwrap_or_else(|_| "/115open/漫画".into()),
+            };
+            if let Ok(mut m) = cbz_tasks_store().lock() {
+                if let Some(t) = m.get_mut(&tid) {
+                    t.stage = "uploading".into();
+                    t.target_dir = Some(dir.clone());
+                }
+            }
+            let cbz_bytes = match tokio::fs::read(&out_path).await {
+                Ok(b) => b,
+                Err(e) => {
+                    if let Ok(mut m) = cbz_tasks_store().lock() {
+                        if let Some(t) = m.get_mut(&tid) {
+                            t.status = "error".into();
+                            t.stage = "error".into();
+                            t.error = Some(format!("读取 CBZ 失败：{e}"));
+                        }
                     }
+                    return;
+                }
+            };
+            match crate::cloud_fs::upload_file_bytes_to_cloud(&app_clone, &dir, &file_name, cbz_bytes).await {
+                Ok(path) => {
+                    cloud_path = Some(path);
+                    effective = Some(dir);
+                }
+                Err(e) => {
+                    if let Ok(mut m) = cbz_tasks_store().lock() {
+                        if let Some(t) = m.get_mut(&tid) {
+                            t.status = "error".into();
+                            t.stage = "error".into();
+                            t.error = Some(e);
+                        }
+                    }
+                    return;
                 }
             }
         }
+        if let Ok(mut m) = cbz_tasks_store().lock() {
+            if let Some(t) = m.get_mut(&tid) {
+                t.status = "done".into();
+                t.stage = "done".into();
+                t.size_bytes = Some(size);
+                t.download_url = Some(format!("/downloads/{}", urlencoding(&file_name)));
+                t.cloud_path = cloud_path
+                    .or_else(|| effective.map(|d| format!("{}/{}", d.trim_end_matches('/'), file_name)));
+            }
+        }
     });
-
     Ok(initial)
 }

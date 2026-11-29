@@ -253,6 +253,16 @@ extension PMLAPIClient {
         ])
     }
 
+    func testMovieTranslateEngine(_ config: MovieTranslateConfig) async throws -> MovieTranslateTestResult {
+        try await command("test_movie_translate_engine", arguments: [
+            "config": [
+                "endpoint": config.endpoint,
+                "apiKey": config.apiKey,
+                "model": config.model,
+            ]
+        ], as: MovieTranslateTestResult.self)
+    }
+
     func translateMovieTitle(number: String, title: String, manualTitle: String? = nil, saveToDb: Bool = false) async throws -> MovieTitleTranslationResponse {
         var args: [String: Any] = [
             "number": number,

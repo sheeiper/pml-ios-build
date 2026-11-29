@@ -562,13 +562,50 @@ struct ComicMagnetItem: Decodable, Identifiable, Hashable {
 struct CbzPackageTask: Decodable {
     let taskId: String
     let status: String
+    let stage: String?
     let title: String
     let total: Int
     let completed: Int
     let fileName: String?
     let downloadUrl: String?
+    let targetDir: String?
+    let cloudPath: String?
     let sizeBytes: UInt64?
     let error: String?
+}
+
+struct CbzDefaultDirResponse: Decodable {
+    let defaultDir: String
+}
+
+struct InboxCleanRule: Decodable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let ruleType: String
+    let pattern: String
+    let replacement: String
+    let isRegex: Bool
+    let maxSizeMb: UInt64?
+    let enabled: Bool
+    let note: String?
+    let createdAt: Int64
+}
+
+struct FsEntryResult: Decodable {
+    let ok: Bool
+    let path: String?
+    let name: String?
+    let message: String?
+}
+
+struct FsBatchResult: Decodable {
+    let ok: Bool
+    let succeeded: Int?
+    let failed: Int?
+    let targetDir: String?
+    let trashed: Bool?
+    let errors: [String]?
+    let message: String?
 }
 
 struct UniversalMagnetItem: Decodable, Identifiable, Hashable {

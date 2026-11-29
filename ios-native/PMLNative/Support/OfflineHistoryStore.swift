@@ -8,6 +8,15 @@ final class OfflineHistoryStore: ObservableObject {
     @Published private(set) var hashes: Set<String> = []
     @Published private(set) var urls: Set<String> = []
     @Published private(set) var busyKey: String = ""
+    @Published private(set) var batchBusy: Bool = false
+
+    struct BatchOfflineSummary {
+        let total: Int
+        let skipped: Int
+        let succeeded: Int
+        let failed: Int
+        let targetDir: String
+    }
 
     private var loaded = false
     private var lastLoadedAt: Date = .distantPast
@@ -97,5 +106,57 @@ final class OfflineHistoryStore: ObservableObject {
         let task = try await client.submitOfflineMagnet(magnet: clean, title: title, targetDir: targetDir)
         markOfflined(magnet: clean, infoHash: task.infoHash)
         return task
+    }
+
+    func submitBatch(
+        client: PMLAPIClient,
+        rawUrls: [String],
+        targetDir: String? = nil
+    ) async throws -> BatchOfflineSummary {
+        var seen: Set<String> = []
+        var cleanList: [String] = []
+        for raw in rawUrls {
+            let clean = Self.cleanURL(raw)
+            guard Self.canSubmitOffline(clean) else { continue }
+            let key = clean.lowercased()
+            if !seen.contains(key) {
+                seen.insert(key)
+                cleanList.append(clean)
+            }
+        }
+        let skipped = cleanList.filter { isOfflined($0) }.count
+        let toSubmit = cleanList.filter { !isOfflined($0) }
+        guard !toSubmit.isEmpty else {
+            return BatchOfflineSummary(total: cleanList.count, skipped: skipped, succeeded: 0, failed: 0, targetDir: targetDir ?? "")
+        }
+        batchBusy = true
+        defer { batchBusy = false }
+        var succeeded = 0
+        var failed = 0
+        var resolvedDir = targetDir ?? ""
+        var idx = 0
+        while idx < toSubmit.count {
+            let end = min(idx + 20, toSubmit.count)
+            let chunk = Array(toSubmit[idx..<end])
+            let res = try await client.submitOfflineMagnetsBatch(
+                urlsText: chunk.joined(separator: "\n"),
+                targetDir: targetDir
+            )
+            succeeded += res.succeeded
+            failed += res.failed
+            if !res.targetDir.isEmpty { resolvedDir = res.targetDir }
+            for item in res.results where item.ok {
+                markOfflined(magnet: item.input)
+            }
+            idx = end
+        }
+        await ensureLoaded(client: client, force: true)
+        return BatchOfflineSummary(
+            total: cleanList.count,
+            skipped: skipped,
+            succeeded: succeeded,
+            failed: failed,
+            targetDir: resolvedDir
+        )
     }
 }

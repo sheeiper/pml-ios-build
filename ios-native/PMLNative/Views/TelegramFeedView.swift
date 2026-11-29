@@ -17,6 +17,7 @@ struct TelegramFeedView: View {
     @State private var loadingMessages = false
     @State private var loadingOlder = false
     @State private var hasMoreOlder = true
+    @State private var nextHistoricalOffsetId: Int64 = 0
     @State private var errorText: String?
     @State private var filterAds = true
     @State private var filterDuplicates = true
@@ -248,43 +249,37 @@ struct TelegramFeedView: View {
                     Image(systemName: "tray")
                         .font(.system(size: 40))
                         .foregroundStyle(.secondary)
-                    Text("当前频道暂无消息或均被过滤")
+                    Text(hasMoreOlder ? "当前批次暂无匹配内容，可继续加载更早记录" : "当前频道暂无消息或均被过滤")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    if hasMoreOlder {
+                        Button {
+                            Task { await loadOlderMessages() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if loadingOlder {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.up.circle")
+                                }
+                                Text(loadingOlder ? "正在加载..." : "加载更早历史消息")
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+                        }
+                        .disabled(loadingOlder)
+                    }
                 }
+                .padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { scrollProxy in
                     ScrollView {
                         LazyVStack(spacing: 16) {
-                            // 顶部：向上翻看加载更早历史消息
-                            if hasMoreOlder && !messages.isEmpty {
-                                if loadingOlder {
-                                    HStack(spacing: 8) {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                        Text("正在加载更早历史消息...")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .padding(.vertical, 8)
-                                } else {
-                                    Button {
-                                        Task { await loadOlderMessages() }
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "arrow.up.circle")
-                                            Text("点击或往上翻加载更早消息")
-                                        }
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.vertical, 6)
-                                        .padding(.horizontal, 14)
-                                        .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
-                                    }
-                                    .padding(.top, 4)
-                                }
-                            }
+                            olderHistoryHeader(scrollProxy: scrollProxy)
 
                             ForEach(messages) { msg in
                                 if msg.id == firstUnreadMsgId {
@@ -303,8 +298,10 @@ struct TelegramFeedView: View {
                         .padding(16)
                     }
                     .refreshable {
-                        if let d = selectedDialog {
-                            await loadMessages(chatId: d.id)
+                        if hasMoreOlder {
+                            await loadOlderMessages(scrollProxy: scrollProxy)
+                        } else {
+                            triggerToast("已到最早的历史记录")
                         }
                     }
                     .overlay(alignment: .bottomTrailing) {
@@ -965,13 +962,56 @@ struct TelegramFeedView: View {
         .padding(.vertical, 6)
     }
 
+    private var currentModeOldestVisibleId: Int64? {
+        switch activeFeedMode {
+        case .videos: return videoMessages.first?.id
+        case .downloads: return downloadableMessages.first?.id
+        case .chat: return messages.first?.id
+        }
+    }
+
+    @ViewBuilder
+    private func olderHistoryHeader(scrollProxy: ScrollViewProxy) -> some View {
+        if loadingOlder {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在加载更早历史消息...")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 8)
+        } else if hasMoreOlder {
+            Button {
+                Task { await loadOlderMessages(scrollProxy: scrollProxy) }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.circle")
+                    Text("加载更早历史消息")
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 14)
+                .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+            }
+            .padding(.top, 4)
+        } else if !messages.isEmpty {
+            Text("已到最早的历史记录")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .padding(.vertical, 6)
+        }
+    }
+
     private func loadMessages(chatId: Int64) async {
         guard let client = model.apiClient else { return }
         loadingMessages = true
         messages = []
         hasMoreOlder = true
+        nextHistoricalOffsetId = 0
         do {
-            let msgs = try await client.telegramUserMessages(
+            let page = try await client.telegramUserMessages(
                 chatId: chatId,
                 offsetId: 0,
                 limit: 50,
@@ -979,12 +1019,16 @@ struct TelegramFeedView: View {
                 filterDuplicates: currentConfig.filterDuplicates,
                 config: currentConfig
             )
-            // Telegram API 默认返回从新到旧 [最新, 次新, ..., 较早]
-            // 反转为时间正序：[较早, ..., 次新, 最新]，使最新内容呈现在最下方
-            messages = msgs.reversed()
+            guard selectedDialog?.id == chatId else { return }
+            // Telegram API 默认返回从新到旧，统一按消息 ID 升序排列 [较早 -> 最新]
+            messages = page.messages.sorted { $0.id < $1.id }
+            nextHistoricalOffsetId = page.nextOffsetId
+            hasMoreOlder = page.hasMore && page.nextOffsetId > 1
             initialAnchorVersion += 1
         } catch {
-            errorText = error.localizedDescription
+            if selectedDialog?.id == chatId {
+                errorText = error.localizedDescription
+            }
         }
         loadingMessages = false
     }
@@ -1000,38 +1044,60 @@ struct TelegramFeedView: View {
         }
     }
 
-    private func loadOlderMessages() async {
+    private func loadOlderMessages(scrollProxy: ScrollViewProxy? = nil) async {
         guard let d = selectedDialog, let client = model.apiClient, !loadingOlder, hasMoreOlder else { return }
-        guard let oldestMsgId = messages.map(\.id).min(), oldestMsgId > 1 else {
-            hasMoreOlder = false
-            return
-        }
+        let reqDialogId = d.id
+        let anchorId = currentModeOldestVisibleId
         loadingOlder = true
+        defer { loadingOlder = false }
+
         do {
-            let olderMsgs = try await client.telegramUserMessages(
-                chatId: d.id,
-                offsetId: oldestMsgId,
-                limit: 50,
-                filterAds: currentConfig.filterAds,
-                filterDuplicates: currentConfig.filterDuplicates,
-                config: currentConfig
-            )
-            if olderMsgs.isEmpty {
-                hasMoreOlder = false
-            } else {
-                let existingIds = Set(messages.map(\.id))
-                let newUnique = olderMsgs.filter { !existingIds.contains($0.id) }
-                if newUnique.isEmpty {
+            for _ in 0..<3 {
+                guard hasMoreOlder else { break }
+                let cursorId = nextHistoricalOffsetId > 0 ? nextHistoricalOffsetId : (messages.map(\.id).min() ?? 0)
+                if cursorId <= 1 {
                     hasMoreOlder = false
+                    break
+                }
+
+                let page = try await client.telegramUserMessages(
+                    chatId: reqDialogId,
+                    offsetId: cursorId,
+                    limit: 50,
+                    filterAds: currentConfig.filterAds,
+                    filterDuplicates: currentConfig.filterDuplicates,
+                    config: currentConfig
+                )
+                guard selectedDialog?.id == reqDialogId else { return }
+
+                let cursorMoved = page.nextOffsetId > 0 && page.nextOffsetId < cursorId
+                if cursorMoved {
+                    nextHistoricalOffsetId = page.nextOffsetId
                 } else {
-                    // 反转后拼接到最顶部
-                    messages = newUnique.reversed() + messages
+                    hasMoreOlder = false
+                }
+                hasMoreOlder = cursorMoved && page.hasMore && nextHistoricalOffsetId > 1
+
+                let existingIds = Set(messages.map(\.id))
+                let newUnique = page.messages.filter { !existingIds.contains($0.id) }
+                if !newUnique.isEmpty {
+                    messages = (newUnique + messages).sorted { $0.id < $1.id }
+                    if let anchorId, let scrollProxy {
+                        DispatchQueue.main.async {
+                            scrollProxy.scrollTo(anchorId, anchor: .top)
+                        }
+                    }
+                    break
+                }
+                if !hasMoreOlder {
+                    break
                 }
             }
         } catch {
-            // 加载较早历史遇到网络或限流时静默容错
+            if selectedDialog?.id == reqDialogId {
+                triggerToast("加载更早消息失败：\(error.localizedDescription)")
+            }
         }
-        loadingOlder = false
     }
 
     private func linkBadgeTitle(_ type: String) -> String {
@@ -1208,15 +1274,38 @@ struct TelegramFeedView: View {
                     Image(systemName: "video.slash")
                         .font(.system(size: 40))
                         .foregroundStyle(.secondary)
-                    Text("当前频道暂无视频内容")
+                    Text(hasMoreOlder ? "当前批次暂无匹配内容，可继续加载更早记录" : "当前频道暂无视频内容")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    if hasMoreOlder {
+                        Button {
+                            Task { await loadOlderMessages() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if loadingOlder {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.up.circle")
+                                }
+                                Text(loadingOlder ? "正在加载..." : "加载更早历史消息")
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+                        }
+                        .disabled(loadingOlder)
+                    }
                 }
+                .padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { scrollProxy in
                     ScrollView {
                         LazyVStack(spacing: 14) {
+                            olderHistoryHeader(scrollProxy: scrollProxy)
+
                             ForEach(videoMessages) { msg in
                                 if msg.id == firstUnreadVideoMsgId {
                                     unreadDividerView
@@ -1230,6 +1319,13 @@ struct TelegramFeedView: View {
                                 .id("BOTTOM_MSG_ANCHOR")
                         }
                         .padding(16)
+                    }
+                    .refreshable {
+                        if hasMoreOlder {
+                            await loadOlderMessages(scrollProxy: scrollProxy)
+                        } else {
+                            triggerToast("已到最早的历史记录")
+                        }
                     }
                     .onChange(of: initialAnchorVersion) { _, _ in
                         anchorToFirstUnreadOrBottom(proxy: scrollProxy, hasUnread: firstUnreadVideoMsgId != nil)
@@ -1393,6 +1489,36 @@ struct TelegramFeedView: View {
         triggerToast("✓ 已批量多行复制 \(urlsToCopy.count) 条下载链接")
     }
 
+    private func batchOfflineSelectedLinks() async {
+        guard !selectedDownloadMsgIds.isEmpty else {
+            triggerToast("请先勾选需要投送离线的资源项")
+            return
+        }
+        guard let client = model.apiClient else { return }
+        var urlsToSubmit: [String] = []
+        for msg in downloadableMessages where selectedDownloadMsgIds.contains(msg.id) {
+            for lk in extractOfflineLinks(from: msg) where OfflineHistoryStore.canSubmitOffline(lk.url, linkType: lk.type) {
+                urlsToSubmit.append(lk.url)
+            }
+        }
+        guard !urlsToSubmit.isEmpty else {
+            triggerToast("所选项中无可离线链接（如 magnet/ed2k/thunder）")
+            return
+        }
+        do {
+            let summary = try await offlineStore.submitBatch(client: client, rawUrls: urlsToSubmit)
+            if summary.succeeded > 0 {
+                triggerToast("☁️ 批量离线：成功 \(summary.succeeded) 条，跳过 \(summary.skipped) 条已离线\(summary.failed > 0 ? "，失败 \(summary.failed) 条" : "")")
+            } else if summary.skipped > 0 && summary.failed == 0 {
+                triggerToast("✓ 所选 \(summary.skipped) 条链接均已离线过")
+            } else {
+                triggerToast("❌ 批量离线失败 \(summary.failed) 条")
+            }
+        } catch {
+            triggerToast("❌ 批量离线失败：\(error.localizedDescription)")
+        }
+    }
+
     private func getMessageFirstLine(_ text: String?) -> String {
         guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
             return "未命名资源"
@@ -1487,15 +1613,34 @@ struct TelegramFeedView: View {
                     .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
 
                 Button {
+                    Task { await batchOfflineSelectedLinks() }
+                } label: {
+                    HStack(spacing: 4) {
+                        if offlineStore.batchBusy {
+                            ProgressView().controlSize(.mini).tint(.white)
+                        } else {
+                            Image(systemName: "icloud.and.arrow.down.fill")
+                        }
+                        Text(offlineStore.batchBusy ? "投送中" : "批量离线")
+                    }
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background((selectedDownloadMsgIds.isEmpty || offlineStore.batchBusy) ? Color.gray.opacity(0.5) : Color.purple, in: Capsule())
+                }
+                .disabled(selectedDownloadMsgIds.isEmpty || offlineStore.batchBusy)
+
+                Button {
                     batchCopySelectedLinks()
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "doc.on.doc.fill")
-                        Text("批量复制 (多行)")
+                        Text("批量复制")
                     }
                     .font(.caption.bold())
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(selectedDownloadMsgIds.isEmpty ? Color.gray.opacity(0.5) : Color.green, in: Capsule())
                 }
@@ -1513,15 +1658,38 @@ struct TelegramFeedView: View {
                     Image(systemName: "arrow.down.doc")
                         .font(.system(size: 40))
                         .foregroundStyle(.secondary)
-                    Text("当前频道暂无可下载资源")
+                    Text(hasMoreOlder ? "当前批次暂无匹配内容，可继续加载更早记录" : "当前频道暂无可下载资源")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    if hasMoreOlder {
+                        Button {
+                            Task { await loadOlderMessages() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if loadingOlder {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.up.circle")
+                                }
+                                Text(loadingOlder ? "正在加载..." : "加载更早历史消息")
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+                        }
+                        .disabled(loadingOlder)
+                    }
                 }
+                .padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { scrollProxy in
                     ScrollView {
                         LazyVStack(spacing: 12) {
+                            olderHistoryHeader(scrollProxy: scrollProxy)
+
                             ForEach(downloadableMessages) { msg in
                                 if msg.id == firstUnreadDownloadMsgId {
                                     unreadDividerView
@@ -1535,6 +1703,13 @@ struct TelegramFeedView: View {
                                 .id("BOTTOM_MSG_ANCHOR")
                         }
                         .padding(16)
+                    }
+                    .refreshable {
+                        if hasMoreOlder {
+                            await loadOlderMessages(scrollProxy: scrollProxy)
+                        } else {
+                            triggerToast("已到最早的历史记录")
+                        }
                     }
                     .onChange(of: initialAnchorVersion) { _, _ in
                         anchorToFirstUnreadOrBottom(proxy: scrollProxy, hasUnread: firstUnreadDownloadMsgId != nil)
@@ -1682,6 +1857,15 @@ struct TelegramFeedView: View {
                                         .foregroundStyle(.green)
                                 }
 
+                                if offlineStore.isOfflined(lk.url) {
+                                    Text("✓ 已离线")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.purple.opacity(0.18), in: RoundedRectangle(cornerRadius: 3))
+                                        .foregroundStyle(.purple)
+                                }
+
                                 Text(lk.url)
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(.secondary)
@@ -1689,6 +1873,30 @@ struct TelegramFeedView: View {
                                     .truncationMode(.middle)
 
                                 Spacer()
+
+                                if OfflineHistoryStore.canSubmitOffline(lk.url, linkType: lk.type) {
+                                    let isOff = offlineStore.isOfflined(lk.url)
+                                    Button {
+                                        Task {
+                                            guard let client = model.apiClient else { return }
+                                            do {
+                                                let task = try await offlineStore.submit(client: client, magnet: lk.url, title: firstLineTitle)
+                                                triggerToast("☁️ 已离线至 \(task.targetDir)")
+                                            } catch {
+                                                triggerToast("❌ 离线失败：\(error.localizedDescription)")
+                                            }
+                                        }
+                                    } label: {
+                                        Text(isOff ? "已离线" : "离线")
+                                            .font(.caption2.bold())
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 4)
+                                            .background(isOff ? Color.green.opacity(0.18) : Color.purple.opacity(0.18), in: Capsule())
+                                            .foregroundStyle(isOff ? .green : .purple)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(!offlineStore.busyKey.isEmpty)
+                                }
 
                                 Button {
                                     copySingleLink(lk.url)

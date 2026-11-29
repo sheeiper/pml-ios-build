@@ -15,6 +15,8 @@ struct SettingsView: View {
     @State private var accelMessage = ""
     @State private var translateConfig = MovieTranslateConfig(endpoint: "", apiKey: "", model: "")
     @State private var translateMessage = ""
+    @State private var testingTranslate = false
+    @State private var translateTestResult: MovieTranslateTestResult?
     @State private var cacheMessage = ""
     @State private var historyMessage = ""
     @State private var selfCheckMessage = ""
@@ -167,6 +169,38 @@ struct SettingsView: View {
                 .autocorrectionDisabled()
             SecureField("API Key（留空自动走免费翻译兜底）", text: $translateConfig.apiKey)
             Button("保存标题翻译配置") { Task { await saveTranslateConfig() } }
+            Button {
+                Task { await testTranslateEngine() }
+            } label: {
+                HStack {
+                    Text(testingTranslate ? "正在检测翻译引擎…" : "检测翻译引擎可用性")
+                    if testingTranslate {
+                        Spacer()
+                        ProgressView()
+                    }
+                }
+            }
+            .disabled(testingTranslate)
+            if let result = translateTestResult {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(result.ok ? "可用 · \(result.activeEngine) (\(result.latencyMs)ms)" : "翻译引擎不可用")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(result.ok ? (result.error == nil ? .green : .orange) : .red)
+                    if !result.sampleOutput.isEmpty {
+                        Text("测试译文：\(result.sampleInput) → \(result.sampleOutput)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("LLM：\(result.llmMessage) · Google：\(result.googleOk ? "可用" : "不可达") · MyMemory：\(result.mymemoryOk ? "可用" : "不可达")")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if let err = result.error, !err.isEmpty {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
             if !translateMessage.isEmpty {
                 Text(translateMessage).font(.caption).foregroundStyle(.secondary)
             }
@@ -245,6 +279,19 @@ struct SettingsView: View {
             translateMessage = "标题翻译引擎配置已保存"
         } catch {
             translateMessage = error.localizedDescription
+        }
+    }
+
+    private func testTranslateEngine() async {
+        guard let client = model.apiClient else { return }
+        testingTranslate = true
+        translateTestResult = nil
+        translateMessage = ""
+        defer { testingTranslate = false }
+        do {
+            translateTestResult = try await client.testMovieTranslateEngine(translateConfig)
+        } catch {
+            translateMessage = "检测失败：\(error.localizedDescription)"
         }
     }
 

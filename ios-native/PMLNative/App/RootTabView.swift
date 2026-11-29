@@ -385,6 +385,11 @@ struct MagnetSearchView: View {
     @State private var cleanPreviewTarget: InboxPlanItem?
     @State private var cleanPreviewNewName = ""
     @State private var uncheckedJunkPaths: Set<String> = []
+    @State private var selectedCleanPaths: Set<String> = []
+    @State private var selectedArchivePaths: Set<String> = []
+    @State private var itemCategories: [String: String] = [:]
+    @State private var batchOrgRunning = false
+    @State private var batchOrgProgress = ""
     @State private var showTrashSheet = false
     @State private var trashLoading = false
     @State private var trashError = ""
@@ -1194,14 +1199,67 @@ struct MagnetSearchView: View {
                     ContentUnavailableView("收件箱已整理干净", systemImage: "checkmark.circle")
                         .padding(.top, 24)
                 } else {
+                    if !batchOrgProgress.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.mini)
+                            Text(batchOrgProgress)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.blue)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    }
+
                     let pending = inboxItems.filter { $0.needsClean }
                     let ready = inboxItems.filter { !$0.needsClean }
 
                     if !pending.isEmpty {
-                        Text("① 待清洗 (\(pending.count))").font(.caption.bold()).foregroundStyle(.secondary)
+                        let allCleanSelected = !pending.isEmpty && pending.allSatisfy { selectedCleanPaths.contains($0.fullPath) }
+                        let selCleanCount = pending.filter { selectedCleanPaths.contains($0.fullPath) }.count
+                        HStack(spacing: 8) {
+                            Button {
+                                if allCleanSelected {
+                                    selectedCleanPaths.removeAll()
+                                } else {
+                                    selectedCleanPaths = Set(pending.map(\.fullPath))
+                                }
+                            } label: {
+                                Label(allCleanSelected ? "取消全选" : "全选", systemImage: allCleanSelected ? "checkmark.circle.fill" : "circle")
+                                    .font(.caption.bold())
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Text("① 待清洗 (\(selCleanCount)/\(pending.count))")
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                Task { await runBatchClean(pending) }
+                            } label: {
+                                Label("批量清洗", systemImage: "sparkles")
+                                    .font(.caption.bold())
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(selCleanCount == 0 || batchOrgRunning || !orgBusyPath.isEmpty)
+                        }
                         ForEach(pending) { it in
+                            let isChecked = selectedCleanPaths.contains(it.fullPath)
                             VStack(alignment: .leading, spacing: 8) {
-                                Text(it.name).font(.subheadline.weight(.semibold)).lineLimit(2)
+                                HStack(alignment: .top, spacing: 8) {
+                                    Button {
+                                        if isChecked { selectedCleanPaths.remove(it.fullPath) }
+                                        else { selectedCleanPaths.insert(it.fullPath) }
+                                    } label: {
+                                        Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                                            .font(.title3)
+                                            .foregroundStyle(isChecked ? Color.accentColor : Color.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    Text(it.name).font(.subheadline.weight(.semibold)).lineLimit(2)
+                                }
                                 Text("规范名称 → \(it.suggestedName)").font(.caption).foregroundStyle(.blue)
                                 Text("保留 \(it.keptFiles.count) 项（\(it.totalSizeText)） · 移入 _Trash \(it.junkFiles.count) 项")
                                     .font(.caption2).foregroundStyle(.secondary)
@@ -1220,7 +1278,7 @@ struct MagnetSearchView: View {
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
-                                .disabled(!orgBusyPath.isEmpty)
+                                .disabled(batchOrgRunning || !orgBusyPath.isEmpty)
                             }
                             .padding(12)
                             .pmlGlassCard(cornerRadius: 12)
@@ -1228,13 +1286,63 @@ struct MagnetSearchView: View {
                     }
 
                     if !ready.isEmpty {
-                        Text("② 已清洗 · 待归档 (\(ready.count))").font(.caption.bold()).foregroundStyle(.secondary)
+                        let allReadySelected = !ready.isEmpty && ready.allSatisfy { selectedArchivePaths.contains($0.fullPath) }
+                        let selReadyCount = ready.filter { selectedArchivePaths.contains($0.fullPath) }.count
+                        HStack(spacing: 8) {
+                            Button {
+                                if allReadySelected {
+                                    selectedArchivePaths.removeAll()
+                                } else {
+                                    selectedArchivePaths = Set(ready.map(\.fullPath))
+                                }
+                            } label: {
+                                Label(allReadySelected ? "取消全选" : "全选", systemImage: allReadySelected ? "checkmark.circle.fill" : "circle")
+                                    .font(.caption.bold())
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Text("② 待归档 (\(selReadyCount)/\(ready.count))")
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Menu {
+                                Button("按推荐分类批量归档") {
+                                    Task { await runBatchArchive(ready, fixedCategory: nil) }
+                                }
+                                Divider()
+                                Button("全部送入：影视库") { Task { await runBatchArchive(ready, fixedCategory: "movie") } }
+                                Button("全部送入：创作者") { Task { await runBatchArchive(ready, fixedCategory: "creator") } }
+                                Button("全部送入：图集") { Task { await runBatchArchive(ready, fixedCategory: "gallery") } }
+                                Button("全部送入：漫画") { Task { await runBatchArchive(ready, fixedCategory: "comic") } }
+                                Button("全部送入：合集") { Task { await runBatchArchive(ready, fixedCategory: "collection") } }
+                            } label: {
+                                Label("批量归档", systemImage: "folder.badge.plus")
+                                    .font(.caption.bold())
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+                            .controlSize(.small)
+                            .disabled(selReadyCount == 0 || batchOrgRunning || !orgBusyPath.isEmpty)
+                        }
                         ForEach(ready) { it in
+                            let isChecked = selectedArchivePaths.contains(it.fullPath)
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
+                                    Button {
+                                        if isChecked { selectedArchivePaths.remove(it.fullPath) }
+                                        else { selectedArchivePaths.insert(it.fullPath) }
+                                    } label: {
+                                        Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                                            .font(.title3)
+                                            .foregroundStyle(isChecked ? Color.green : Color.secondary)
+                                    }
+                                    .buttonStyle(.plain)
                                     Text(it.name).font(.subheadline.weight(.semibold)).lineLimit(2)
                                     Spacer()
-                                    Text("已清洗").font(.caption2.bold()).foregroundStyle(.green)
+                                    Text("推荐: \(categoryDisplayLabel(itemCategories[it.fullPath] ?? it.suggestedCategory))")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(.green)
                                 }
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 6) {
@@ -1250,7 +1358,7 @@ struct MagnetSearchView: View {
                                             .buttonStyle(.bordered).controlSize(.small)
                                     }
                                 }
-                                .disabled(!orgBusyPath.isEmpty)
+                                .disabled(batchOrgRunning || !orgBusyPath.isEmpty)
                             }
                             .padding(12)
                             .pmlGlassCard(cornerRadius: 12)
@@ -1367,6 +1475,11 @@ struct MagnetSearchView: View {
         do {
             let res = try await client.scanOfflineInbox()
             inboxItems = res.items
+            selectedCleanPaths = []
+            selectedArchivePaths = []
+            var cats: [String: String] = [:]
+            for it in res.items { cats[it.fullPath] = it.suggestedCategory }
+            itemCategories = cats
             inboxHasScanned = true
             offlineInboxPath = res.config.inboxPath
             offlineMovieDir = res.config.movieDir
@@ -1402,12 +1515,15 @@ struct MagnetSearchView: View {
                 newName: (!targetName.isEmpty && targetName != it.name) ? targetName : nil
             )
             if let idx = inboxItems.firstIndex(where: { $0.fullPath == it.fullPath }) {
+                let prevCat = itemCategories[it.fullPath] ?? it.suggestedCategory
                 inboxItems[idx].fullPath = res.newPath
                 if !targetName.isEmpty { inboxItems[idx].name = targetName }
                 inboxItems[idx].junkFiles = it.junkFiles.filter { !selectedTrash.contains($0.fullPath) }
                 inboxItems[idx].fileRenames = []
                 inboxItems[idx].needsClean = false
+                itemCategories[res.newPath] = prevCat
             }
+            selectedCleanPaths.remove(it.fullPath)
         } catch {
             inboxError = error.localizedDescription
         }
@@ -1421,9 +1537,58 @@ struct MagnetSearchView: View {
         do {
             _ = try await client.archiveInboxItem(itemPath: it.fullPath, category: cat)
             inboxItems.removeAll { $0.fullPath == it.fullPath }
+            selectedArchivePaths.remove(it.fullPath)
         } catch {
             inboxError = error.localizedDescription
         }
+    }
+
+    private func categoryDisplayLabel(_ cat: String) -> String {
+        switch cat {
+        case "movie": return "影视库"
+        case "creator": return "创作者"
+        case "gallery": return "图集"
+        case "comic": return "漫画"
+        case "collection": return "合集"
+        default: return cat
+        }
+    }
+
+    private func runBatchClean(_ pending: [InboxPlanItem]) async {
+        let targets = pending.filter { selectedCleanPaths.contains($0.fullPath) }
+        guard !targets.isEmpty, !batchOrgRunning else { return }
+        batchOrgRunning = true
+        inboxError = ""
+        defer {
+            batchOrgRunning = false
+            batchOrgProgress = ""
+        }
+        var succeeded = 0
+        for (i, item) in targets.enumerated() {
+            batchOrgProgress = "正在清洗 \(i + 1)/\(targets.count)：\(item.name)"
+            await runCleanItem(item)
+            if inboxError.isEmpty { succeeded += 1 }
+        }
+        offlineMessage = "批量清洗完成：\(succeeded)/\(targets.count) 项"
+    }
+
+    private func runBatchArchive(_ ready: [InboxPlanItem], fixedCategory: String?) async {
+        let targets = ready.filter { selectedArchivePaths.contains($0.fullPath) }
+        guard !targets.isEmpty, !batchOrgRunning else { return }
+        batchOrgRunning = true
+        inboxError = ""
+        defer {
+            batchOrgRunning = false
+            batchOrgProgress = ""
+        }
+        var succeeded = 0
+        for (i, item) in targets.enumerated() {
+            let cat = fixedCategory ?? itemCategories[item.fullPath] ?? item.suggestedCategory
+            batchOrgProgress = "正在归档 \(i + 1)/\(targets.count)：\(item.name)"
+            await runArchiveItem(item, cat: cat)
+            if inboxError.isEmpty { succeeded += 1 }
+        }
+        offlineMessage = "批量归档完成：\(succeeded)/\(targets.count) 项"
     }
 
     private func loadCloudStatus(page: Int, append: Bool = false) async {

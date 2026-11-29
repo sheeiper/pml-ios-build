@@ -17,7 +17,7 @@ use axum::{
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
@@ -389,6 +389,12 @@ fn build_router(state: ServerState, static_dir: String) -> Router {
         .route("/api/online-preview/m3u8", get(proxy_online_preview_m3u8))
         .route("/api/online-preview/ts", get(proxy_online_preview_ts))
         .route("/api/movie-subtitles/{id}", get(serve_movie_subtitle).head(serve_movie_subtitle))
+        .route("/api/releases/list", get(crate::releases::list))
+        .route("/api/releases/updater-latest.json", get(crate::releases::updater_latest))
+        .route("/api/releases/upload", post(crate::releases::upload).layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024)))
+        .route("/api/fs/upload", post(fs_upload).layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024)))
+        .route("/api/releases/set-latest", post(crate::releases::set_latest))
+        .route("/api/releases/{id}", delete(crate::releases::delete))
         // A 2 MiB avatar expands to ~2.7 MiB base64; keep a bounded JSON envelope.
         .route("/api/{command}", post(dispatch_command).layer(axum::extract::DefaultBodyLimit::max(3 * 1024 * 1024)))
         .route("/media/{token}", get(proxy_media).head(proxy_media))
@@ -401,7 +407,9 @@ fn build_router(state: ServerState, static_dir: String) -> Router {
             get(proxy_thumbnail).head(proxy_thumbnail),
         )
         .fallback_service(
-            ServeDir::new(PathBuf::from(static_dir)).append_index_html_on_directories(true),
+            ServeDir::new(PathBuf::from(static_dir))
+                .precompressed_gzip()
+                .append_index_html_on_directories(true),
         )
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
         .layer(middleware::from_fn(cache_headers))
@@ -411,7 +419,9 @@ fn build_router(state: ServerState, static_dir: String) -> Router {
 async fn cache_headers(request: Request<Body>, next: Next) -> Response {
     let path = request.uri().path().to_owned();
     let mut response = next.run(request).await;
-    let cache_policy = if path.starts_with("/media/") || path.starts_with("/compatible/") || path.starts_with("/thumbnail/") || path.starts_with("/api/telegram-proxy-media") || path.starts_with("/api/telegram-user-stream/") || path.starts_with("/api/scraper/proxy-image") {
+    let cache_policy = if path == "/downloads/latest.json" || path == "/downloads/pml.ipa" || path.starts_with("/downloads/pml-win-latest.") || path.starts_with("/api/releases/") {
+        "no-cache, no-store, must-revalidate"
+    } else if path.starts_with("/media/") || path.starts_with("/compatible/") || path.starts_with("/thumbnail/") || path.starts_with("/api/telegram-proxy-media") || path.starts_with("/api/telegram-user-stream/") || path.starts_with("/api/scraper/proxy-image") {
         "private, max-age=300"
     } else if path.starts_with("/api/telegram-user-thumb/") {
         "public, max-age=86400"
@@ -422,10 +432,14 @@ async fn cache_headers(request: Request<Body>, next: Next) -> Response {
     } else {
         "no-cache"
     };
-    if !response.headers().contains_key(CACHE_CONTROL) {
-    if let Ok(value) = cache_policy.parse() {
-        response.headers_mut().insert(CACHE_CONTROL, value);
-    }
+    let force_release_cache = path == "/downloads/latest.json"
+        || path == "/downloads/pml.ipa"
+        || path.starts_with("/downloads/pml-win-latest.")
+        || path.starts_with("/api/releases/");
+    if force_release_cache || !response.headers().contains_key(CACHE_CONTROL) {
+        if let Ok(value) = cache_policy.parse() {
+            response.headers_mut().insert(CACHE_CONTROL, value);
+        }
     }
     response
 }
@@ -444,6 +458,8 @@ async fn auth_middleware(
         || path.starts_with("/api/scraper/proxy-image")
         || path == "/api/online-comic-image"
         || path.starts_with("/api/movie-subtitles/")
+        || path == "/api/releases/list"
+        || path == "/api/releases/updater-latest.json"
     {
         return next.run(request).await;
     }
@@ -644,6 +660,44 @@ pub async fn dispatch_native(app: AppHandle, command: &str, payload: Value) -> R
             .unwrap_or("命令执行失败").to_owned());
     }
     Ok(value)
+}
+
+async fn fs_upload(AxumState(state): AxumState<ServerState>, headers: HeaderMap, body: Body) -> Response {
+    let raw_meta = headers
+        .get("x-fs-upload-meta")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let meta: Option<Value> = if raw_meta.is_empty() {
+        None
+    } else {
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, raw_meta)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .or_else(|| serde_json::from_str::<Value>(raw_meta).ok())
+    };
+    let Some(meta) = meta else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "缺少或无效的 X-Fs-Upload-Meta 请求头" }))).into_response();
+    };
+    let target = meta.get("targetDir").and_then(Value::as_str).unwrap_or("").to_owned();
+    let name = meta.get("fileName").and_then(Value::as_str).unwrap_or("").to_owned();
+    let bytes = match axum::body::to_bytes(body, 512 * 1024 * 1024).await {
+        Ok(b) => b.to_vec(),
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response();
+        }
+    };
+    match crate::cloud_fs::upload_bytes_to_cloud(&state.app, &target, &name, bytes).await {
+        Ok(path) => Json(json!({
+            "ok": true,
+            "path": path,
+            "remotePath": path,
+            "name": name,
+            "message": format!("已上传至 {path}")
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn dispatch_command(
@@ -858,6 +912,7 @@ async fn dispatch_command(
                     file_renames: None,
                     flatten_source_dir: None,
                     flatten_wrapper_dir: None,
+                    flatten_all_to_root: false,
                     new_name: None,
                 });
             let app = app.clone();
@@ -873,6 +928,68 @@ async fn dispatch_command(
             let app = app.clone();
             blocking_result_response(move || crate::offline_download::archive_inbox_item(&app, req)).await
         }
+        "get_online_comic_cbz_default_dir" => {
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::offline_download::get_online_comic_cbz_default_dir(&app)
+                    .map(|default_dir| json!({ "defaultDir": default_dir }))
+            })
+            .await
+        }
+        "list_inbox_clean_rules" => {
+            let app = app.clone();
+            blocking_result_response(move || crate::offline_download::list_inbox_clean_rules(&app)).await
+        }
+        "save_inbox_clean_rule" => {
+            let req = match serde_json::from_value::<crate::offline_download::SaveInboxCleanRuleRequest>(payload) {
+                Ok(v) => v,
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("参数格式错误：{e}") }))).into_response(),
+            };
+            let app = app.clone();
+            blocking_result_response(move || crate::offline_download::save_inbox_clean_rule(&app, req)).await
+        }
+        "delete_inbox_clean_rule" => {
+            let id = payload.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+            let app = app.clone();
+            blocking_result_response(move || crate::offline_download::delete_inbox_clean_rule(&app, &id)).await
+        }
+        "fs_mkdir" => {
+            let parent_path = payload
+                .get("parentPath")
+                .or_else(|| payload.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let name = payload.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+            let app = app.clone();
+            blocking_result_response(move || crate::cloud_fs::fs_mkdir(&app, &parent_path, &name)).await
+        }
+        "fs_rename" => {
+            let path = payload.get("path").and_then(Value::as_str).unwrap_or("").to_owned();
+            let new_name = payload.get("newName").and_then(Value::as_str).unwrap_or("").to_owned();
+            let app = app.clone();
+            blocking_result_response(move || crate::cloud_fs::fs_rename(&app, &path, &new_name)).await
+        }
+        "fs_move" => {
+            let paths: Vec<String> = payload
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default();
+            let target = payload.get("targetDir").and_then(Value::as_str).unwrap_or("").to_owned();
+            let app = app.clone();
+            blocking_result_response(move || crate::cloud_fs::fs_move(&app, paths, &target)).await
+        }
+        "fs_delete" => {
+            let paths: Vec<String> = payload
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default();
+            let permanent = payload.get("permanent").and_then(Value::as_bool).unwrap_or(false);
+            let app = app.clone();
+            blocking_result_response(move || crate::cloud_fs::fs_delete(&app, paths, permanent)).await
+        }
         "start_online_comic_cbz" => {
             let source = payload.get("source").and_then(Value::as_str).unwrap_or("jm").to_owned();
             let comic_id = payload.get("comicId").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -881,7 +998,7 @@ async fn dispatch_command(
             let author = payload.get("author").and_then(Value::as_str).map(str::to_owned);
             let app = app.clone();
             blocking_result_response(move || {
-                crate::online_comics::start_online_comic_cbz(&app, &source, &comic_id, &chapter_id, &title, author.as_deref())
+                crate::online_comics::start_online_comic_cbz(&app, &source, &comic_id, &chapter_id, &title, author.as_deref(), payload.get("chapterName").and_then(Value::as_str), payload.get("targetDir").and_then(Value::as_str), payload.get("uploadToCloud").and_then(Value::as_bool).unwrap_or(true))
             })
             .await
         }
@@ -1870,6 +1987,22 @@ async fn dispatch_command(
             })
             .await
         }
+        "test_movie_translate_engine" => {
+            let cfg = if let Some(inner) = payload.get("config") {
+                match serde_json::from_value::<crate::movie_extras::MovieTranslateConfig>(inner.clone()) {
+                    Ok(v) => v,
+                    Err(e) => return error_response(&format!("翻译配置格式错误：{e}")),
+                }
+            } else {
+                let app_clone = app.clone();
+                match tokio::task::spawn_blocking(move || crate::movie_extras::get_movie_translate_config(&app_clone)).await {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => return error_response(&e),
+                    Err(e) => return error_response(&format!("读取配置失败：{e}")),
+                }
+            };
+            result_response(Ok(crate::movie_extras::test_movie_translate_engine(&cfg).await))
+        }
         "translate_movie_title" => {
             let number = payload.get("number").and_then(Value::as_str).unwrap_or("").trim().to_owned();
             let title = payload.get("title").and_then(Value::as_str).unwrap_or("").trim().to_owned();
@@ -2421,6 +2554,19 @@ async fn dispatch_command(
                 media_library::get_media_stream_info(app, args.asset_id)
             })
             .await
+        }
+        "resolve_direct_playback_url" => {
+            let args: AssetIdRequest = match parse_args(&payload) {
+                Ok(value) => value,
+                Err(error) => return error,
+            };
+            let force_refresh = payload
+                .get("forceRefresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            result_response(
+                media_library::resolve_direct_playback_url(app.clone(), args.asset_id, force_refresh).await,
+            )
         }
         "get_scan_progress" => result_response(Ok(media_library::get_scan_progress(
             app.state::<MediaLibraryState>(),

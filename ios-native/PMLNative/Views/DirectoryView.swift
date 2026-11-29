@@ -182,6 +182,20 @@ struct DirectoryView: View {
     @State private var scraperMovieEntry: RemoteBrowserEntry?
     @State private var albumGalleryDirPath: String?
 
+    // 统一网盘文件管理状态（新建 / 重命名 / 移动 / 回收站 / 多选批量）
+    @State private var selectMode = false
+    @State private var selectedPaths: Set<String> = []
+    @State private var fsBusy = false
+    @State private var showNewFolderAlert = false
+    @State private var newFolderName = ""
+    @State private var renameTarget: RemoteBrowserEntry?
+    @State private var renameInput = ""
+    @State private var moveTargetPaths: [String] = []
+    @State private var showMoveFolderPicker = false
+    @State private var deleteTargetPaths: [String] = []
+    @State private var deleteTargetTitle = ""
+    @State private var showDeleteDialog = false
+
     // 预计算与缓存的衍生状态，彻底消除每次视图刷新重复执行 O(N log N) 排序与 DateFormatter 解析
     @State private var cachedSortedEntries: [RemoteBrowserEntry] = []
     @State private var visibleEntries: [RemoteBrowserEntry] = []
@@ -253,6 +267,21 @@ struct DirectoryView: View {
                         }
                         Divider()
                         Button {
+                            newFolderName = ""
+                            showNewFolderAlert = true
+                        } label: {
+                            Label("新建文件夹", systemImage: "folder.badge.plus")
+                        }
+                        Button {
+                            withAnimation {
+                                selectMode.toggle()
+                                if !selectMode { selectedPaths.removeAll() }
+                            }
+                        } label: {
+                            Label(selectMode ? "退出多选" : "多选管理", systemImage: selectMode ? "xmark.circle" : "checkmark.circle")
+                        }
+                        Divider()
+                        Button {
                             showCoverPicker = true
                         } label: {
                             Label("上传目录封面", systemImage: "photo.badge.plus")
@@ -279,6 +308,16 @@ struct DirectoryView: View {
                         } label: {
                             Image(systemName: "magnifyingglass")
                         }
+                    }
+
+                    Button {
+                        withAnimation {
+                            selectMode.toggle()
+                            if !selectMode { selectedPaths.removeAll() }
+                        }
+                    } label: {
+                        Text(selectMode ? "完成" : "选择")
+                            .font(.subheadline.weight(.medium))
                     }
 
                     Button {
@@ -342,6 +381,115 @@ struct DirectoryView: View {
         )) { item in
             AlbumGalleryView(dirPath: item.path)
                 .environmentObject(model)
+        }
+        .sheet(isPresented: $showMoveFolderPicker) {
+            CloudFolderPickerSheet(
+                title: "移动 \(moveTargetPaths.count) 项到…",
+                initialPath: path.isEmpty ? "/115open" : path
+            ) { targetDir in
+                let paths = moveTargetPaths
+                Task { await performFsMove(paths: paths, targetDir: targetDir) }
+            }
+            .environmentObject(model)
+        }
+        .alert("新建文件夹", isPresented: $showNewFolderAlert) {
+            TextField("输入文件夹名称", text: $newFolderName)
+            Button("取消", role: .cancel) {}
+            Button("创建") {
+                let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty {
+                    Task { await performFsMkdir(name: name) }
+                }
+            }
+        } message: {
+            Text("将在当前目录创建新文件夹")
+        }
+        .alert(
+            "重命名",
+            isPresented: Binding(
+                get: { renameTarget != nil },
+                set: { if !$0 { renameTarget = nil } }
+            )
+        ) {
+            TextField("输入新名称", text: $renameInput)
+            Button("取消", role: .cancel) { renameTarget = nil }
+            Button("确认") {
+                if let target = renameTarget {
+                    let nextName = renameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    renameTarget = nil
+                    if !nextName.isEmpty && nextName != target.name {
+                        Task { await performFsRename(entry: target, newName: nextName) }
+                    }
+                }
+            }
+        } message: {
+            if let target = renameTarget {
+                Text("原名称：\(target.name)")
+            }
+        }
+        .confirmationDialog(
+            deleteTargetTitle.isEmpty ? "删除 \(deleteTargetPaths.count) 项" : "删除「\(deleteTargetTitle)」",
+            isPresented: $showDeleteDialog,
+            titleVisibility: .visible
+        ) {
+            Button("移入回收站（可还原）", role: .destructive) {
+                let paths = deleteTargetPaths
+                Task { await performFsDelete(paths: paths, permanent: false) }
+            }
+            Button("彻底删除（不可恢复）", role: .destructive) {
+                let paths = deleteTargetPaths
+                Task { await performFsDelete(paths: paths, permanent: true) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("默认建议移入回收站，随时可在离线整理 → 垃圾箱中一键还原。")
+        }
+        .safeAreaInset(edge: .bottom) {
+            if selectMode {
+                HStack(spacing: 12) {
+                    Button {
+                        if selectedPaths.count == visibleEntries.count {
+                            selectedPaths.removeAll()
+                        } else {
+                            selectedPaths = Set(visibleEntries.map(\.path))
+                        }
+                    } label: {
+                        Text(selectedPaths.count == visibleEntries.count && !visibleEntries.isEmpty ? "全不选" : "全选")
+                            .font(.subheadline.weight(.medium))
+                    }
+
+                    Spacer()
+
+                    Text("已选 \(selectedPaths.count) 项")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    Spacer()
+
+                    Button {
+                        moveTargetPaths = Array(selectedPaths)
+                        showMoveFolderPicker = true
+                    } label: {
+                        Label("移动", systemImage: "folder")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .disabled(selectedPaths.isEmpty || fsBusy)
+
+                    Button(role: .destructive) {
+                        deleteTargetPaths = Array(selectedPaths)
+                        deleteTargetTitle = ""
+                        showDeleteDialog = true
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .disabled(selectedPaths.isEmpty || fsBusy)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(.ultraThinMaterial)
+                .overlay(alignment: .top) { Divider() }
+            }
         }
     }
 
@@ -536,7 +684,13 @@ struct DirectoryView: View {
 
     @ViewBuilder
     private func row(for entry: RemoteBrowserEntry) -> some View {
+        let isSelected = selectedPaths.contains(entry.path)
         let content = HStack(spacing: 12) {
+            if selectMode {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+            }
             thumbnail(entry, size: 50)
             VStack(alignment: .leading, spacing: 3) {
                 Text(entry.name).lineLimit(1)
@@ -547,10 +701,27 @@ struct DirectoryView: View {
             }
             Spacer(minLength: 6)
 
-            if entry.isDirectory {
+            if !selectMode && entry.isDirectory {
                 Image(systemName: "chevron.right")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
+            }
+            if entry.mediaType == "video", let progress = entry.progressSeconds, progress > 0 {
+                let pct: Int = {
+                    if let d = entry.durationSeconds, d > 5 {
+                        return min(100, Int((Double(progress) / Double(d)) * 100.0))
+                    }
+                    return 0
+                }()
+                Text(pct >= 92 ? "已看完" : (pct >= 3 ? "已播 \(pct)%" : "已播"))
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        (pct >= 92 ? Color.green : Color.accentColor).opacity(0.15),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(pct >= 92 ? Color.green : Color.accentColor)
             }
             if let assetId = entry.assetId, favorites.contains(assetId) {
                 Image(systemName: "heart.fill")
@@ -560,10 +731,19 @@ struct DirectoryView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 7)
+        .background(isSelected ? Color.accentColor.opacity(0.1) : Color.clear)
         .clipped()
         .contentShape(Rectangle())
 
-        if entry.isDirectory {
+        if selectMode {
+            Button {
+                toggleSelection(entry.path)
+            } label: {
+                content
+            }
+            .id("sel-\(entry.path)")
+            .buttonStyle(.plain)
+        } else if entry.isDirectory {
             NavigationLink {
                 DirectoryView(root: root, path: entry.path, domain: domain)
             } label: {
@@ -586,7 +766,15 @@ struct DirectoryView: View {
 
     @ViewBuilder
     private func cell(for entry: RemoteBrowserEntry) -> some View {
-        if entry.isDirectory {
+        if selectMode {
+            Button {
+                toggleSelection(entry.path)
+            } label: {
+                cellBody(entry)
+            }
+            .id("sel-cell-\(entry.path)")
+            .buttonStyle(.plain)
+        } else if entry.isDirectory {
             NavigationLink {
                 DirectoryView(root: root, path: entry.path, domain: domain)
             } label: {
@@ -625,9 +813,18 @@ struct DirectoryView: View {
                         }
                         if let progress = entry.progressSeconds, progress > 0,
                            let duration = entry.durationSeconds, duration > 0 {
+                            let pct = min(100, Int((Double(progress) / Double(duration)) * 100.0))
+                            Text(pct >= 92 ? "已看完" : (pct >= 3 ? "已播 \(pct)%" : "已播"))
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.black.opacity(0.68), in: Capsule())
+                                .foregroundStyle(pct >= 92 ? Color.green : Color.cyan)
+                                .padding(6)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                             GeometryReader { geo in
                                 Rectangle()
-                                    .fill(Color.accentColor)
+                                    .fill(pct >= 92 ? Color.green : Color.accentColor)
                                     .frame(width: geo.size.width * CGFloat(min(max(Double(progress) / Double(duration), 0), 1)), height: 3)
                                     .frame(maxHeight: .infinity, alignment: .bottom)
                             }
@@ -638,6 +835,15 @@ struct DirectoryView: View {
                                 .padding(4)
                                 .background(.ultraThinMaterial, in: Circle())
                                 .padding(5)
+                        }
+                        if selectMode {
+                            let isSel = selectedPaths.contains(entry.path)
+                            Image(systemName: isSel ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundStyle(isSel ? Color.accentColor : .white)
+                                .shadow(radius: 3)
+                                .padding(6)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         }
                         if let assetId = entry.assetId, favorites.contains(assetId) {
                             Image(systemName: "heart.fill")
@@ -690,13 +896,6 @@ struct DirectoryView: View {
 
     @ViewBuilder
     private func contextMenu(for entry: RemoteBrowserEntry) -> some View {
-        if entry.mediaType == "video" || entry.name.lowercased().hasSuffix(".mp4") || entry.name.lowercased().hasSuffix(".mkv") {
-            Button {
-                scraperMovieEntry = entry
-            } label: {
-                Label("刮削影视百科详情与剧照", systemImage: "sparkles")
-            }
-        }
         if entry.isDirectory {
             Button {
                 albumGalleryDirPath = entry.path
@@ -721,8 +920,106 @@ struct DirectoryView: View {
         }
         Button {
             UIPasteboard.general.string = entry.path
+            noticeText = "已复制路径"
         } label: {
             Label("复制路径", systemImage: "doc.on.doc")
+        }
+        Divider()
+        Button {
+            renameTarget = entry
+            renameInput = entry.name
+        } label: {
+            Label("重命名", systemImage: "pencil")
+        }
+        Button {
+            moveTargetPaths = [entry.path]
+            showMoveFolderPicker = true
+        } label: {
+            Label("移动到…", systemImage: "folder")
+        }
+        Button(role: .destructive) {
+            deleteTargetPaths = [entry.path]
+            deleteTargetTitle = entry.name
+            showDeleteDialog = true
+        } label: {
+            Label("删除 / 移入回收站", systemImage: "trash")
+        }
+    }
+
+    private func toggleSelection(_ targetPath: String) {
+        if selectedPaths.contains(targetPath) {
+            selectedPaths.remove(targetPath)
+        } else {
+            selectedPaths.insert(targetPath)
+        }
+    }
+
+    @MainActor
+    private func performFsMkdir(name: String) async {
+        guard let client = model.apiClient, !fsBusy else { return }
+        fsBusy = true
+        errorText = ""
+        defer { fsBusy = false }
+        do {
+            let res = try await client.fsMkdir(parentPath: path, name: name)
+            noticeText = res.message ?? "已创建文件夹「\(name)」"
+            DirectoryMemoryCache.shared.invalidate(rootId: root.id, path: path)
+            await reload(force: true)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func performFsRename(entry: RemoteBrowserEntry, newName: String) async {
+        guard let client = model.apiClient, !fsBusy else { return }
+        fsBusy = true
+        errorText = ""
+        defer { fsBusy = false }
+        do {
+            let res = try await client.fsRename(path: entry.path, newName: newName)
+            noticeText = res.message ?? "已重命名为「\(newName)」"
+            DirectoryMemoryCache.shared.invalidate(rootId: root.id, path: path)
+            await reload(force: true)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func performFsMove(paths: [String], targetDir: String) async {
+        guard let client = model.apiClient, !paths.isEmpty, !fsBusy else { return }
+        fsBusy = true
+        errorText = ""
+        defer { fsBusy = false }
+        do {
+            let res = try await client.fsMove(paths: paths, targetDir: targetDir)
+            noticeText = res.message ?? "移动完成"
+            selectedPaths.removeAll()
+            selectMode = false
+            DirectoryMemoryCache.shared.invalidate(rootId: root.id, path: path)
+            DirectoryMemoryCache.shared.invalidate(rootId: root.id, path: targetDir)
+            await reload(force: true)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func performFsDelete(paths: [String], permanent: Bool) async {
+        guard let client = model.apiClient, !paths.isEmpty, !fsBusy else { return }
+        fsBusy = true
+        errorText = ""
+        defer { fsBusy = false }
+        do {
+            let res = try await client.fsDelete(paths: paths, permanent: permanent)
+            noticeText = res.message ?? (permanent ? "已彻底删除" : "已移入回收站")
+            selectedPaths.removeAll()
+            selectMode = false
+            DirectoryMemoryCache.shared.invalidate(rootId: root.id, path: path)
+            await reload(force: true)
+        } catch {
+            errorText = error.localizedDescription
         }
     }
 

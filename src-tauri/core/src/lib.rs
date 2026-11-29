@@ -5,6 +5,7 @@ pub mod comic_scraper;
 pub mod online_comics;
 pub mod magnet_search;
 pub mod offline_download;
+pub mod cloud_fs;
 pub mod media_library;
 pub mod telegram_public;
 pub mod v2_catalog;
@@ -19,6 +20,7 @@ mod v2_import;
 mod v2_moves;
 pub mod rt;
 pub mod server;
+pub mod releases;
 
 #[cfg(not(feature = "tauri"))]
 pub mod compat;

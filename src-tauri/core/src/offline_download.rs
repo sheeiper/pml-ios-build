@@ -131,6 +131,8 @@ pub struct InboxPlanItem {
     pub kept_files: Vec<InboxFileEntry>,
     pub junk_files: Vec<InboxFileEntry>,
     pub file_renames: Vec<InboxFileRename>,
+    #[serde(default)]
+    pub sub_dirs: Vec<InboxFileEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +152,8 @@ pub struct CleanInboxItemRequest {
     pub file_renames: Option<Vec<InboxFileRename>>,
     pub flatten_source_dir: Option<String>,
     pub flatten_wrapper_dir: Option<String>,
+    #[serde(default)]
+    pub flatten_all_to_root: bool,
     pub new_name: Option<String>,
 }
 
@@ -172,13 +176,325 @@ pub struct ArchiveInboxItemRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InboxCleanRule {
+    pub id: String,
+    pub name: String,
+    pub rule_type: String,
+    pub pattern: String,
+    pub replacement: String,
+    pub is_regex: bool,
+    pub max_size_mb: Option<u64>,
+    pub enabled: bool,
+    pub note: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveInboxCleanRuleRequest {
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    pub rule_type: String,
+    pub pattern: String,
+    pub replacement: Option<String>,
+    pub is_regex: Option<bool>,
+    pub max_size_mb: Option<u64>,
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub note: String,
+}
+
+pub fn get_online_comic_cbz_default_dir(app: &AppHandle) -> Result<String, String> {
+    let conn = crate::v2_config::open(app)?;
+    ensure_schema(&conn)?;
+    if let Some(v) = get_setting(&conn, "online_comic_cbz_target_dir") {
+        if !v.trim().is_empty() {
+            return Ok(v);
+        }
+    }
+    let cfg = get_offline_download_config(app)?;
+    Ok(if cfg.comic_dir.trim().is_empty() {
+        "/115open/漫画".into()
+    } else {
+        cfg.comic_dir
+    })
+}
+
+pub fn save_online_comic_cbz_default_dir(app: &AppHandle, dir: &str) -> Result<(), String> {
+    let conn = crate::v2_config::open(app)?;
+    ensure_schema(&conn)?;
+    set_setting(&conn, "online_comic_cbz_target_dir", dir.trim())
+}
+
+fn ensure_rules_schema(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS inbox_clean_rules (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            rule_type TEXT NOT NULL,
+            pattern TEXT NOT NULL,
+            replacement TEXT NOT NULL DEFAULT '',
+            is_regex INTEGER NOT NULL DEFAULT 0,
+            max_size_mb INTEGER,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            note TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL
+        );",
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = conn.execute("ALTER TABLE inbox_clean_rules ADD COLUMN note TEXT NOT NULL DEFAULT ''", []);
+    Ok(())
+}
+
+pub fn list_inbox_clean_rules(app: &AppHandle) -> Result<Vec<InboxCleanRule>, String> {
+    let c = crate::v2_config::open(app)?;
+    ensure_rules_schema(&c)?;
+    let mut st = c
+        .prepare(
+            "SELECT id, name, rule_type, pattern, replacement, is_regex, max_size_mb, enabled, note, created_at
+             FROM inbox_clean_rules
+             ORDER BY created_at DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = st
+        .query_map([], |r| {
+            let name: String = r.get(1)?;
+            let note: String = r.get(8)?;
+            Ok(InboxCleanRule {
+                id: r.get(0)?,
+                name: if name.is_empty() { note.clone() } else { name },
+                rule_type: r.get(2)?,
+                pattern: r.get(3)?,
+                replacement: r.get(4)?,
+                is_regex: r.get::<_, i64>(5)? != 0,
+                max_size_mb: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                enabled: r.get::<_, i64>(7)? != 0,
+                note,
+                created_at: r.get(9)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn save_inbox_clean_rule(
+    app: &AppHandle,
+    req: SaveInboxCleanRuleRequest,
+) -> Result<InboxCleanRule, String> {
+    let pattern = req.pattern.trim().to_string();
+    if pattern.is_empty() {
+        return Err("匹配关键词/规则内容不能为空".into());
+    }
+    if !matches!(
+        req.rule_type.as_str(),
+        "junk_delete" | "keep_whitelist" | "rename_strip" | "rename_protect"
+    ) {
+        return Err("规则类型无效".into());
+    }
+    let note = req.note.trim().to_string();
+    let display_name = if !req.name.trim().is_empty() {
+        req.name.trim().to_string()
+    } else if !note.is_empty() {
+        note.clone()
+    } else {
+        pattern.clone()
+    };
+    let c = crate::v2_config::open(app)?;
+    ensure_rules_schema(&c)?;
+    let created = now_ts();
+    let id = req
+        .id
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| format!("rule-{created}-{:04x}", rand::random::<u16>()));
+    c.execute(
+        "INSERT INTO inbox_clean_rules(id, name, rule_type, pattern, replacement, is_regex, max_size_mb, enabled, note, created_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            rule_type = excluded.rule_type,
+            pattern = excluded.pattern,
+            replacement = excluded.replacement,
+            is_regex = excluded.is_regex,
+            max_size_mb = excluded.max_size_mb,
+            enabled = excluded.enabled,
+            note = excluded.note",
+        params![
+            id,
+            display_name,
+            req.rule_type,
+            pattern,
+            req.replacement.unwrap_or_default(),
+            if req.is_regex.unwrap_or(false) { 1 } else { 0 },
+            req.max_size_mb.map(|v| v as i64),
+            if req.enabled.unwrap_or(true) { 1 } else { 0 },
+            note,
+            created
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    list_inbox_clean_rules(app)?
+        .into_iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| "保存规则失败".into())
+}
+
+pub fn delete_inbox_clean_rule(app: &AppHandle, id: &str) -> Result<serde_json::Value, String> {
+    let c = crate::v2_config::open(app)?;
+    ensure_rules_schema(&c)?;
+    let n = c
+        .execute("DELETE FROM inbox_clean_rules WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "ok": true, "deleted": n > 0 }))
+}
+
+fn wildcard_matches_ci(haystack: &str, pattern: &str) -> bool {
+    let h: Vec<char> = haystack.to_lowercase().chars().collect();
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let mut hi = 0usize;
+    let mut pi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_hi = 0usize;
+    while hi < h.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == h[hi]) {
+            hi += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_hi = hi;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_hi += 1;
+            hi = star_hi;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn rule_matches_name(rule: &InboxCleanRule, name: &str) -> bool {
+    let pat = rule.pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if rule.is_regex {
+        let normalized = pat.replace(".*", "*").replace(".+", "*");
+        for branch in normalized.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+            let starts = branch.starts_with('^');
+            let ends = branch.ends_with('$');
+            let core = branch.trim_start_matches('^').trim_end_matches('$');
+            if core.is_empty() {
+                continue;
+            }
+            if core.contains('*') || core.contains('?') {
+                let glob = match (starts, ends) {
+                    (true, true) => core.to_string(),
+                    (true, false) => format!("{core}*"),
+                    (false, true) => format!("*{core}"),
+                    (false, false) => format!("*{core}*"),
+                };
+                if wildcard_matches_ci(name, &glob) {
+                    return true;
+                }
+            } else {
+                let nl = name.to_lowercase();
+                let cl = core.to_lowercase();
+                let matched = match (starts, ends) {
+                    (true, true) => nl == cl,
+                    (true, false) => nl.starts_with(&cl),
+                    (false, true) => nl.ends_with(&cl),
+                    (false, false) => nl.contains(&cl),
+                };
+                if matched {
+                    return true;
+                }
+            }
+        }
+        false
+    } else {
+        name.to_lowercase().contains(&pat.to_lowercase())
+    }
+}
+
+fn replace_case_insensitive(input: &str, pattern: &str, replacement: &str) -> String {
+    if pattern.is_empty() {
+        return input.to_string();
+    }
+    let lower_in = input.to_lowercase();
+    let lower_pat = pattern.to_lowercase();
+    if lower_in.len() != input.len() {
+        // Unicode multi-byte case change fallback: char-based scan
+        let in_chars: Vec<char> = input.chars().collect();
+        let pat_chars: Vec<char> = lower_pat.chars().collect();
+        if pat_chars.is_empty() {
+            return input.to_string();
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0;
+        while i < in_chars.len() {
+            if i + pat_chars.len() <= in_chars.len()
+                && in_chars[i..i + pat_chars.len()]
+                    .iter()
+                    .zip(pat_chars.iter())
+                    .all(|(a, b)| a.to_lowercase().eq(b.to_lowercase()))
+            {
+                out.push_str(replacement);
+                i += pat_chars.len();
+            } else {
+                out.push(in_chars[i]);
+                i += 1;
+            }
+        }
+        return out;
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(pos) = lower_in[cursor..].find(&lower_pat) {
+        let abs = cursor + pos;
+        out.push_str(&input[cursor..abs]);
+        out.push_str(replacement);
+        cursor = abs + lower_pat.len();
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn apply_rename_strip_rules(input: &str, rules: &[InboxCleanRule]) -> String {
+    let mut cur = input.to_string();
+    for rule in rules.iter().filter(|r| r.enabled && r.rule_type == "rename_strip") {
+        let pat = rule.pattern.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        if rule.is_regex {
+            for branch in pat.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+                let core = branch.trim_start_matches('^').trim_end_matches('$');
+                if !core.is_empty() && !core.contains('*') {
+                    cur = replace_case_insensitive(&cur, core, &rule.replacement);
+                }
+            }
+        } else {
+            cur = replace_case_insensitive(&cur, pat, &rule.replacement);
+        }
+    }
+    cur.trim_matches(|c: char| c == '-' || c == '_' || c.is_whitespace())
+        .to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ArchiveInboxItemResponse {
     pub ok: bool,
     pub dest_dir: String,
     pub message: String,
 }
 
-fn now_ts() -> i64 {
+pub(crate) fn now_ts() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -307,7 +623,7 @@ pub fn save_offline_download_config(
     get_offline_download_config(app)
 }
 
-fn resolve_cd2_grpc_credentials(conn: &Connection) -> Result<(String, String, String), String> {
+pub(crate) fn resolve_cd2_grpc_credentials(conn: &Connection) -> Result<(String, String, String), String> {
     let raw_ep = get_setting(conn, "cd2_endpoint")
         .or_else(|| std::env::var("PML_CD2_URL").ok())
         .or_else(|| std::env::var("PML_CD2_ENDPOINT").ok())
@@ -347,7 +663,7 @@ fn resolve_cd2_grpc_credentials(conn: &Connection) -> Result<(String, String, St
 
 // --- Minimal Zero-Dep Protobuf + gRPC-Web Helpers ---
 
-fn pb_varint(mut n: u64, out: &mut Vec<u8>) {
+pub(crate) fn encode_varint(mut n: u64, out: &mut Vec<u8>) {
     loop {
         let mut b = (n & 0x7f) as u8;
         n >>= 7;
@@ -361,14 +677,14 @@ fn pb_varint(mut n: u64, out: &mut Vec<u8>) {
     }
 }
 
-fn pb_str(field_num: u32, s: &str, out: &mut Vec<u8>) {
+pub(crate) fn encode_string_field(field_num: u32, s: &str, out: &mut Vec<u8>) {
     let bytes = s.as_bytes();
-    pb_varint(((field_num as u64) << 3) | 2, out);
-    pb_varint(bytes.len() as u64, out);
+    encode_varint(((field_num as u64) << 3) | 2, out);
+    encode_varint(bytes.len() as u64, out);
     out.extend_from_slice(bytes);
 }
 
-fn grpc_web_frame(payload: &[u8]) -> Vec<u8> {
+pub(crate) fn grpc_web_frame(payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(5 + payload.len());
     frame.push(0u8);
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -376,10 +692,10 @@ fn grpc_web_frame(payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-struct GrpcWebResponse {
-    message: Vec<u8>,
-    grpc_status: i32,
-    grpc_message: String,
+pub(crate) struct GrpcWebResponse {
+    pub(crate) message: Vec<u8>,
+    pub(crate) grpc_status: i32,
+    pub(crate) grpc_message: String,
 }
 
 fn parse_grpc_web_body(body: &[u8], hdr_status: Option<i32>, hdr_msg: Option<String>) -> GrpcWebResponse {
@@ -502,7 +818,7 @@ fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
     None
 }
 
-async fn cd2_grpc_call(
+pub(crate) async fn cd2_grpc_call(
     client: &reqwest::Client,
     origin: &str,
     method: &str,
@@ -540,10 +856,10 @@ async fn cd2_grpc_call(
     Ok(parse_grpc_web_body(&bytes, hdr_status, hdr_msg))
 }
 
-async fn cd2_login(client: &reqwest::Client, origin: &str, user: &str, pass: &str) -> Result<String, String> {
+pub(crate) async fn cd2_login(client: &reqwest::Client, origin: &str, user: &str, pass: &str) -> Result<String, String> {
     let mut payload = Vec::new();
-    pb_str(1, user, &mut payload);
-    pb_str(2, pass, &mut payload);
+    encode_string_field(1, user, &mut payload);
+    encode_string_field(2, pass, &mut payload);
     let res = cd2_grpc_call(client, origin, "GetToken", &payload, None).await?;
     if res.grpc_status != 0 {
         return Err(format!("CloudDrive2 登录失败：{}", res.grpc_message));
@@ -558,7 +874,7 @@ async fn cd2_login(client: &reqwest::Client, origin: &str, user: &str, pass: &st
         .ok_or_else(|| "CloudDrive2 未返回有效 Token".to_string())
 }
 
-async fn cd2_ensure_folder(
+pub(crate) async fn cd2_ensure_folder(
     client: &reqwest::Client,
     origin: &str,
     token: &str,
@@ -574,8 +890,8 @@ async fn cd2_ensure_folder(
     let mut current_parent = format!("/{}", parts[0]);
     for segment in &parts[1..] {
         let mut payload = Vec::new();
-        pb_str(1, &current_parent, &mut payload);
-        pb_str(2, segment, &mut payload);
+        encode_string_field(1, &current_parent, &mut payload);
+        encode_string_field(2, segment, &mut payload);
         // CreateFolder is idempotent (returns error or already exists if present)
         let _ = cd2_grpc_call(client, origin, "CreateFolder", &payload, Some(token)).await;
         current_parent = format!("{current_parent}/{segment}");
@@ -666,8 +982,8 @@ pub fn submit_offline_magnet(
         cd2_ensure_folder(&client, &origin, &token, &target_clone).await?;
 
         let mut payload = Vec::new();
-        pb_str(1, &magnet_clone, &mut payload);
-        pb_str(2, &target_clone, &mut payload);
+        encode_string_field(1, &magnet_clone, &mut payload);
+        encode_string_field(2, &target_clone, &mut payload);
         let res = cd2_grpc_call(&client, &origin, "AddOfflineFiles", &payload, Some(&token)).await?;
         if res.grpc_status != 0 {
             let detail = if res.grpc_message.is_empty() {
@@ -803,8 +1119,8 @@ pub fn list_offlined_signatures(app: &AppHandle) -> Result<OfflinedSignatures, S
                 let mut c_urls = Vec::new();
                 for page_num in 1..=3u64 {
                     let mut l_payload = Vec::new();
-                    pb_str(1, &cloud_name, &mut l_payload);
-                    pb_str(2, &cloud_acct, &mut l_payload);
+                    encode_string_field(1, &cloud_name, &mut l_payload);
+                    encode_string_field(2, &cloud_acct, &mut l_payload);
                     pb_int(3, page_num, &mut l_payload);
                     let l_res = cd2_grpc_call(&client, &origin, "ListAllOfflineFiles", &l_payload, Some(&token)).await?;
                     if l_res.grpc_status != 0 {
@@ -924,8 +1240,8 @@ pub fn delete_offline_download_task(app: &AppHandle, id: &str) -> Result<(), Str
 }
 
 fn pb_int(field_num: u32, val: u64, out: &mut Vec<u8>) {
-    pb_varint((field_num as u64) << 3, out);
-    pb_varint(val, out);
+    encode_varint((field_num as u64) << 3, out);
+    encode_varint(val, out);
 }
 
 #[derive(Debug)]
@@ -1001,7 +1317,7 @@ async fn cd2_detect_cloud_account(
     preferred_mount: &str,
 ) -> Result<(String, String), String> {
     let mut payload = Vec::new();
-    pb_str(1, "/", &mut payload);
+    encode_string_field(1, "/", &mut payload);
     let res = cd2_grpc_call(client, origin, "GetSubFiles", &payload, Some(token)).await?;
     if res.grpc_status != 0 {
         return Err(format!("读取 CloudDrive2 挂载失败：{}", res.grpc_message));
@@ -1067,8 +1383,8 @@ pub fn get_offline_cloud_status(app: &AppHandle, page: i32) -> Result<OfflineClo
 
         // 1. Quota
         let mut q_payload = Vec::new();
-        pb_str(1, &cloud_name, &mut q_payload);
-        pb_str(2, &cloud_acct, &mut q_payload);
+        encode_string_field(1, &cloud_name, &mut q_payload);
+        encode_string_field(2, &cloud_acct, &mut q_payload);
         let q_res = cd2_grpc_call(&client, &origin, "GetOfflineQuotaInfo", &q_payload, Some(&token)).await?;
         let mut quota = OfflineQuotaInfo { total: 0, used: 0, left: 0 };
         if q_res.grpc_status == 0 {
@@ -1086,8 +1402,8 @@ pub fn get_offline_cloud_status(app: &AppHandle, page: i32) -> Result<OfflineClo
 
         // 2. Paginated offline tasks
         let mut l_payload = Vec::new();
-        pb_str(1, &cloud_name, &mut l_payload);
-        pb_str(2, &cloud_acct, &mut l_payload);
+        encode_string_field(1, &cloud_name, &mut l_payload);
+        encode_string_field(2, &cloud_acct, &mut l_payload);
         pb_int(3, page_num, &mut l_payload);
         let l_res = cd2_grpc_call(&client, &origin, "ListAllOfflineFiles", &l_payload, Some(&token)).await?;
         if l_res.grpc_status != 0 {
@@ -1259,7 +1575,7 @@ async fn cd2_list_sub_files(
     dir_path: &str,
 ) -> Result<Vec<Cd2Entry>, String> {
     let mut payload = Vec::new();
-    pb_str(1, dir_path, &mut payload);
+    encode_string_field(1, dir_path, &mut payload);
     let res = cd2_grpc_call(client, origin, "GetSubFiles", &payload, Some(token)).await?;
     if res.grpc_status != 0 {
         return Err(format!("读取目录 {dir_path} 失败：{}", res.grpc_message));
@@ -1334,11 +1650,22 @@ fn looks_like_multipart_video(name: &str) -> bool {
 }
 
 fn is_ad_dir_name(dir_name: &str) -> bool {
-    let lower = dir_name.to_ascii_lowercase();
+    let trimmed = dir_name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    const EXACT_AD_DIRS: &[&str] = &[
+        "2048", "1024", "98t", "t66y", "sis001", "sehuatang", "ads", "ad",
+    ];
+    if EXACT_AD_DIRS.iter().any(|k| lower == *k) {
+        return true;
+    }
     const AD_DIR_KEYWORDS: &[&str] = &[
         "约炮", "約炮", "同城上门", "同城上門", "同城约", "同城約", "同城交友",
         "全国可飞", "全國可飛", "品茶", "广告", "廣告", "宣传", "宣傳",
         "防走失", "最新地址", "永久地址", "备用地址", "備用地址", "发布器", "發布器",
+        "2048社区", "2048社區", "2048核", "2048地址", "1024社区", "1024社區",
+        "色花堂", "98堂", "杏吧", "核工厂", "核工廠", "草榴",
+        "美女直播", "美女主播", "推广", "推廣", "二维码", "二維碼",
+        "扫码", "掃碼", "地址发布", "地址發布",
     ];
     AD_DIR_KEYWORDS.iter().any(|k| lower.contains(k))
 }
@@ -1475,6 +1802,7 @@ fn junk_reason_for_file(
     root_path: &str,
     size_bytes: u64,
     jav_code: Option<&str>,
+    folder_has_jav_movies: bool,
     has_large_movie: bool,
     max_video_bytes: u64,
     has_any_real_video: bool,
@@ -1495,7 +1823,7 @@ fn junk_reason_for_file(
         return Some("广告/说明文档");
     }
 
-    // Check if file is nested inside an obvious ad subdirectory (e.g. "全国各地约炮 同城上门做爱/")
+    // Check if file is nested inside an obvious ad subdirectory (e.g. "全国各地约炮 同城上门做爱/" or "2048/")
     if let Some(rel) = full_path.strip_prefix(root_path).map(|s| s.trim_start_matches('/')) {
         if let Some((parent_rel, _)) = rel.rsplit_once('/') {
             if parent_rel.split('/').any(is_ad_dir_name) {
@@ -1513,9 +1841,12 @@ fn junk_reason_for_file(
         "点关注", "點關注", "不迷路", "杏吧", "工口mh",
         "最新情报", "最新情報", "决胜负", "決勝負", "苍老师", "蒼老師", "强力推荐", "強力推薦", "三上悠亚", "三上悠亞",
         "18禁手游", "18禁手遊", "免费18禁", "免費18禁", "h手游", "h手遊",
+        "成人色情", "色情游戏", "色情遊戲", "成人游戏", "成人遊戲", "18禁游戏", "18禁遊戲",
         "核工厂", "核工廠", "色中色", "痴汉俱乐部", "痴漢俱樂部", "公仔箱",
         "草榴", "t66y", "1024社区", "1024社區", "2048社区", "2048社區", "2048地址", "sehuatang", "色花堂", "98堂",
-        "uu直播", "美少女直播", "美女直播", "美女聊天", "线上美女", "線上美女", "台妹子", "花式表演", "聚合全网", "聚合全網",
+        "uu直播", "美少女直播", "美女直播", "美女主播", "妹妹直播", "指挥表演", "指揮表演",
+        "真人直播", "裸体直播", "裸體直播", "色播", "黄播", "黃播", "约妹", "約妹",
+        "美女聊天", "线上美女", "線上美女", "台妹子", "花式表演", "聚合全网", "聚合全網",
         "信誉保证", "信譽保證", "20年信誉", "20年信譽", "服务全球", "服務全球", "等你来选", "等你來選",
         "激情随时看", "激情隨時看", "点击进入", "點擊進入", "有惊喜", "有驚喜",
         "点击访问", "點擊訪問", "免费看", "免費看", "一手资源", "一手資源", "每日更新", "最新最快",
@@ -1538,6 +1869,21 @@ fn junk_reason_for_file(
 
     // Embedded domain inside filename (e.g. "xxx suu37.com.mp4", "xxx auu32.com.gif") after removing legitimate leading site prefix
     if !matches_folder && has_embedded_domain_token(&stripped_stem) {
+        let is_small_media = (is_video_ext(&ext) && size_bytes < 47_185_920)
+            || ext == "gif"
+            || (is_image_ext(&ext) && size_bytes < 5_242_880)
+            || (is_archive_ext(&ext) && size_bytes < 10_485_760);
+        if is_small_media {
+            return Some("含推广域名的广告文件");
+        }
+    }
+
+    // Small leading-domain promo files bundled inside real video folders (e.g. "22HY.CC成人色情遊戲.mp4")
+    if has_any_real_video
+        && !matches_folder
+        && extract_explicit_jav_number(name).is_none()
+        && has_embedded_domain_token(&stem_raw)
+    {
         let is_small_media = (is_video_ext(&ext) && size_bytes < 47_185_920)
             || ext == "gif"
             || (is_image_ext(&ext) && size_bytes < 5_242_880)
@@ -1572,19 +1918,23 @@ fn junk_reason_for_file(
         return Some("多目录重复推广文件");
     }
 
-    // Unrelated intro/promo clips inside confirmed explicit JAV movie folders
-    if let Some(code) = jav_code {
-        if has_large_movie
-            && is_video_ext(&ext)
-            && size_bytes > 0
-            && !looks_like_multipart_video(name)
-            && !matches_folder
-            && !name.to_ascii_uppercase().contains(code)
-            && (size_bytes < 26_214_400
-                || (size_bytes < 125_829_120 && size_bytes.saturating_mul(8) <= max_video_bytes))
-        {
-            return Some("疑似片头广告切片");
-        }
+    // Unrelated intro/promo clips inside single-JAV or multi-JAV movie folders
+    let file_has_jav_code = extract_explicit_jav_number(name).is_some();
+    let matches_folder_code = jav_code
+        .map(|code| name.to_ascii_uppercase().contains(code))
+        .unwrap_or(false);
+    if (jav_code.is_some() || folder_has_jav_movies)
+        && has_large_movie
+        && is_video_ext(&ext)
+        && size_bytes > 0
+        && !looks_like_multipart_video(name)
+        && !matches_folder
+        && !matches_folder_code
+        && !file_has_jav_code
+        && (size_bytes < 26_214_400
+            || (size_bytes < 125_829_120 && size_bytes.saturating_mul(8) <= max_video_bytes))
+    {
+        return Some("疑似片头广告切片");
     }
 
     None
@@ -1774,6 +2124,7 @@ pub fn scan_offline_inbox(app: &AppHandle) -> Result<InboxScanResponse, String> 
     let inbox_path = cfg.inbox_path.clone();
     let trash_path = cfg.trash_path.clone();
     let cfg_clone = cfg.clone();
+    let clean_rules = list_inbox_clean_rules(app).unwrap_or_default();
 
     crate::rt::block_on(async move {
         let client = reqwest::Client::builder()
@@ -1790,10 +2141,12 @@ pub fn scan_offline_inbox(app: &AppHandle) -> Result<InboxScanResponse, String> 
             entry: Cd2Entry,
             all_files: Vec<Cd2Entry>,
             ad_dirs: Vec<Cd2Entry>,
+            non_ad_dirs: Vec<Cd2Entry>,
             dir_children: std::collections::HashMap<String, Vec<Cd2Entry>>,
         }
 
-        // Pass 1: collect directory trees and count cross-folder duplicate boilerplate files
+        // Pass 1: collect directory trees (up to depth 6, capped at 300 entries per top item)
+        // and count cross-folder duplicate boilerplate files
         let mut collected: Vec<CollectedTopEntry> = Vec::new();
         let mut cross_folder_counts: std::collections::HashMap<(String, u64), usize> = std::collections::HashMap::new();
 
@@ -1804,13 +2157,16 @@ pub fn scan_offline_inbox(app: &AppHandle) -> Result<InboxScanResponse, String> 
 
             let mut all_files: Vec<Cd2Entry> = Vec::new();
             let mut ad_dirs: Vec<Cd2Entry> = Vec::new();
+            let mut non_ad_dirs: Vec<Cd2Entry> = Vec::new();
             let mut dir_children: std::collections::HashMap<String, Vec<Cd2Entry>> = std::collections::HashMap::new();
             if entry.is_dir {
-                let mut queue: Vec<(String, u8)> = vec![(entry.full_path.clone(), 0)];
-                while let Some((dir, depth)) = queue.pop() {
-                    if depth > 2 {
+                let mut queue: std::collections::VecDeque<(String, u8)> = std::collections::VecDeque::from([(entry.full_path.clone(), 0)]);
+                let mut visited_dirs = 0usize;
+                while let Some((dir, depth)) = queue.pop_front() {
+                    if depth > 6 || visited_dirs >= 40 || all_files.len() >= 300 {
                         continue;
                     }
+                    visited_dirs += 1;
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     if let Ok(children) = cd2_list_sub_files(&client, &origin, &token, &dir).await {
                         for ch in &children {
@@ -1818,9 +2174,12 @@ pub fn scan_offline_inbox(app: &AppHandle) -> Result<InboxScanResponse, String> 
                                 if is_ad_dir_name(&ch.name) {
                                     ad_dirs.push(ch.clone());
                                 } else {
-                                    queue.push((ch.full_path.clone(), depth + 1));
+                                    non_ad_dirs.push(ch.clone());
+                                    if depth < 6 {
+                                        queue.push_back((ch.full_path.clone(), depth + 1));
+                                    }
                                 }
-                            } else {
+                            } else if all_files.len() < 300 {
                                 all_files.push(ch.clone());
                             }
                         }
@@ -1845,6 +2204,7 @@ pub fn scan_offline_inbox(app: &AppHandle) -> Result<InboxScanResponse, String> 
                 entry,
                 all_files,
                 ad_dirs,
+                non_ad_dirs,
                 dir_children,
             });
         }
@@ -1857,6 +2217,7 @@ pub fn scan_offline_inbox(app: &AppHandle) -> Result<InboxScanResponse, String> 
             let entry = item.entry;
             let all_files = item.all_files;
             let ad_dirs = item.ad_dirs;
+            let non_ad_dirs = item.non_ad_dirs;
             let dir_children = item.dir_children;
 
             let folder_core_name = strip_site_watermarks(&entry.name, !entry.is_dir);
@@ -1878,6 +2239,12 @@ pub fn scan_offline_inbox(app: &AppHandle) -> Result<InboxScanResponse, String> 
                         && (f.size_bytes >= 31_457_280 || stem_overlaps_folder(&strip_site_watermarks(&f.name, true), &folder_core_name))
                 });
             let explicit_jav_num = extract_explicit_jav_number(&entry.name);
+            let folder_has_jav_movies = explicit_jav_num.is_some()
+                || all_files.iter().any(|f| {
+                    is_video_ext(&file_ext_lower(&f.name))
+                        && f.size_bytes >= 314_572_800
+                        && extract_explicit_jav_number(&f.name).is_some()
+                });
 
             let mut kept_files = Vec::new();
             let mut junk_files = Vec::new();
@@ -1892,25 +2259,23 @@ pub fn scan_offline_inbox(app: &AppHandle) -> Result<InboxScanResponse, String> 
                         .copied()
                         .unwrap_or(0)
                         >= 2;
-                if let Some(reason) = junk_reason_for_file(
-                    &f.name,
-                    &f.full_path,
-                    &entry.full_path,
-                    f.size_bytes,
-                    explicit_jav_num.as_deref(),
-                    has_large_movie,
-                    max_video_bytes,
-                    has_any_real_video,
-                    &folder_core_name,
-                    is_cross_folder_dup,
-                ) {
+                let whitelisted = clean_rules.iter().any(|r| r.enabled && r.rule_type == "keep_whitelist" && rule_matches_name(r, &f.name));
+                let custom_junk = clean_rules.iter().find(|r| r.enabled && r.rule_type == "junk_delete" && rule_matches_name(r, &f.name) && r.max_size_mb.map(|mb| f.size_bytes <= mb.saturating_mul(1024*1024)).unwrap_or(true));
+                let built_in_reason = junk_reason_for_file(
+                    &f.name, &f.full_path, &entry.full_path, f.size_bytes,
+                    explicit_jav_num.as_deref(), folder_has_jav_movies, has_large_movie,
+                    max_video_bytes, has_any_real_video, &folder_core_name, is_cross_folder_dup);
+                if !whitelisted && (built_in_reason.is_some() || custom_junk.is_some()) {
+                    let reason = built_in_reason
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("自定义广告规则：{}", custom_junk.map(|r| r.name.clone()).unwrap_or_default()));
                     junk_set.insert(f.full_path.clone());
                     junk_files.push(InboxFileEntry {
                         name: f.name.clone(),
                         full_path: f.full_path.clone(),
                         size_bytes: f.size_bytes,
                         size_text: format_size_bytes(f.size_bytes),
-                        reason: reason.to_string(),
+                        reason,
                     });
                 } else {
                     kept_files.push(InboxFileEntry {
@@ -1982,7 +2347,18 @@ pub fn scan_offline_inbox(app: &AppHandle) -> Result<InboxScanResponse, String> 
             // Detect kept files with website watermarks in their names and protect JAV code casing
             let mut file_renames = Vec::new();
             for kf in &kept_files {
-                let mut cleaned = strip_site_watermarks(&kf.name, true);
+                let protected = clean_rules.iter().any(|r| r.enabled && r.rule_type == "rename_protect" && rule_matches_name(r, &kf.name));
+                let mut cleaned = if protected { kf.name.clone() } else { strip_site_watermarks(&kf.name, true) };
+                if !protected {
+                    let (stem, ext) = split_stem_ext(&cleaned);
+                    let next_stem = apply_rename_strip_rules(&stem, &clean_rules);
+                    if !next_stem.is_empty() {
+                        cleaned = match ext {
+                            Some(e) => format!("{next_stem}.{e}"),
+                            None => next_stem,
+                        };
+                    }
+                }
                 if let Some(ref code) = explicit_jav_num {
                     let upper_orig = kf.name.to_ascii_uppercase();
                     if upper_orig.contains(code) {
@@ -2017,7 +2393,7 @@ pub fn scan_offline_inbox(app: &AppHandle) -> Result<InboxScanResponse, String> 
                 .count();
 
             let lower_name = entry.name.to_ascii_lowercase();
-            let has_jav_num = explicit_jav_num.is_some();
+            let has_jav_num = folder_has_jav_movies;
             let suggested_category = if has_jav_num && (has_main_video || kept_videos > 0) {
                 "movie"
             } else if lower_name.contains("写真") || lower_name.contains("套图") || lower_name.contains("cos") || lower_name.contains("私房") {
@@ -2031,11 +2407,46 @@ pub fn scan_offline_inbox(app: &AppHandle) -> Result<InboxScanResponse, String> 
             }
             .to_string();
 
-            let suggested_name = clean_display_name(&entry.name, &suggested_category);
+            let top_protected = clean_rules
+                .iter()
+                .any(|r| r.enabled && r.rule_type == "rename_protect" && rule_matches_name(r, &entry.name));
+            let suggested_name = if top_protected {
+                entry.name.clone()
+            } else {
+                let base_suggested = clean_display_name(&entry.name, &suggested_category);
+                let stripped = apply_rename_strip_rules(&base_suggested, &clean_rules);
+                if stripped.is_empty() { base_suggested } else { stripped }
+            };
             let needs_clean = !junk_files.is_empty()
                 || !file_renames.is_empty()
                 || flatten_levels > 0
                 || suggested_name != entry.name;
+
+            let sub_dirs: Vec<InboxFileEntry> = non_ad_dirs
+                .iter()
+                .map(|d| {
+                    let prefix = format!("{}/", d.full_path.trim_end_matches('/'));
+                    let nested_count = all_files.iter().filter(|f| f.full_path.starts_with(&prefix)).count();
+                    let nested_size: u64 = all_files
+                        .iter()
+                        .filter(|f| f.full_path.starts_with(&prefix))
+                        .map(|f| f.size_bytes)
+                        .sum();
+                    let rel = d
+                        .full_path
+                        .strip_prefix(&entry.full_path)
+                        .map(|s| s.trim_start_matches('/').to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| d.name.clone());
+                    InboxFileEntry {
+                        name: format!("{rel}/"),
+                        full_path: d.full_path.clone(),
+                        size_bytes: nested_size,
+                        size_text: format!("{nested_count} 个文件 · {}", format_size_bytes(nested_size)),
+                        reason: String::new(),
+                    }
+                })
+                .collect();
 
             plan_items.push(InboxPlanItem {
                 name: entry.name,
@@ -2052,6 +2463,7 @@ pub fn scan_offline_inbox(app: &AppHandle) -> Result<InboxScanResponse, String> 
                 kept_files,
                 junk_files,
                 file_renames,
+                sub_dirs,
             });
         }
 
@@ -2101,8 +2513,8 @@ pub fn execute_inbox_clean(
                 }
                 tokio::time::sleep(Duration::from_millis(450)).await;
                 let mut payload = Vec::new();
-                pb_str(1, clean_p, &mut payload);
-                pb_str(2, &trash_dir, &mut payload);
+                encode_string_field(1, clean_p, &mut payload);
+                encode_string_field(2, &trash_dir, &mut payload);
                 let res = cd2_grpc_call(&client, &origin, "MoveFile", &payload, Some(&token)).await?;
                 if res.grpc_status != 0 {
                     return Err(format!("移入回收站失败（已中止防风控）：{}", res.grpc_message));
@@ -2114,6 +2526,7 @@ pub fn execute_inbox_clean(
         // 2. Rename kept files to remove website watermarks
         if let Some(renames) = req.file_renames {
             for r in renames {
+                if req.trash_paths.iter().any(|p| p.trim() == r.full_path.trim()) { continue; }
                 let fp = r.full_path.trim();
                 let nn = r.new_name.trim();
                 if fp.is_empty() || nn.is_empty() || nn.contains('/') || !fp.starts_with(&cfg.inbox_path) {
@@ -2121,8 +2534,8 @@ pub fn execute_inbox_clean(
                 }
                 tokio::time::sleep(Duration::from_millis(450)).await;
                 let mut payload = Vec::new();
-                pb_str(1, fp, &mut payload);
-                pb_str(2, nn, &mut payload);
+                encode_string_field(1, fp, &mut payload);
+                encode_string_field(2, nn, &mut payload);
                 let res = cd2_grpc_call(&client, &origin, "RenameFile", &payload, Some(&token)).await?;
                 if res.grpc_status == 0 {
                     renamed_files += 1;
@@ -2130,22 +2543,85 @@ pub fn execute_inbox_clean(
             }
         }
 
-        // 3. Flatten single-chain wrapper folder (move inner children up to item_path, move wrapper to _Trash)
-        if let (Some(src_dir), Some(wrapper_dir)) = (req.flatten_source_dir.as_deref(), req.flatten_wrapper_dir.as_deref()) {
+        // 3. Flatten nested subfolders if requested
+        if req.flatten_all_to_root {
+            if let Ok(root_children) = cd2_list_sub_files(&client, &origin, &token, &item_path).await {
+                let mut existing_root_names: std::collections::HashSet<String> = root_children
+                    .iter()
+                    .filter(|c| !c.is_dir)
+                    .map(|c| c.name.to_ascii_lowercase())
+                    .collect();
+                let top_sub_dirs: Vec<Cd2Entry> = root_children
+                    .into_iter()
+                    .filter(|c| c.is_dir)
+                    .collect();
+                for top_dir in top_sub_dirs {
+                    let mut nested_files: Vec<Cd2Entry> = Vec::new();
+                    let mut walk_q: std::collections::VecDeque<(String, u8)> = std::collections::VecDeque::from([(top_dir.full_path.clone(), 1)]);
+                    let mut visited = 0usize;
+                    while let Some((d, depth)) = walk_q.pop_front() {
+                        if depth > 6 || visited >= 40 {
+                            continue;
+                        }
+                        visited += 1;
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        if let Ok(chs) = cd2_list_sub_files(&client, &origin, &token, &d).await {
+                            for ch in chs {
+                                if ch.is_dir {
+                                    if depth < 6 {
+                                        walk_q.push_back((ch.full_path, depth + 1));
+                                    }
+                                } else {
+                                    nested_files.push(ch);
+                                }
+                            }
+                        }
+                    }
+                    let mut all_moved = true;
+                    for nf in nested_files {
+                        let key = nf.name.to_ascii_lowercase();
+                        if existing_root_names.contains(&key) {
+                            all_moved = false;
+                            continue;
+                        }
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        let mut payload = Vec::new();
+                        encode_string_field(1, &nf.full_path, &mut payload);
+                        encode_string_field(2, &item_path, &mut payload);
+                        match cd2_grpc_call(&client, &origin, "MoveFile", &payload, Some(&token)).await {
+                            Ok(res) if res.grpc_status == 0 => {
+                                existing_root_names.insert(key);
+                            }
+                            _ => {
+                                all_moved = false;
+                            }
+                        }
+                    }
+                    if all_moved {
+                        cd2_ensure_folder(&client, &origin, &token, &trash_dir).await?;
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        let mut payload = Vec::new();
+                        encode_string_field(1, &top_dir.full_path, &mut payload);
+                        encode_string_field(2, &trash_dir, &mut payload);
+                        let _ = cd2_grpc_call(&client, &origin, "MoveFile", &payload, Some(&token)).await;
+                    }
+                }
+            }
+        } else if let (Some(src_dir), Some(wrapper_dir)) = (req.flatten_source_dir.as_deref(), req.flatten_wrapper_dir.as_deref()) {
             if src_dir.starts_with(&item_path) && wrapper_dir.starts_with(&item_path) {
                 if let Ok(inner_children) = cd2_list_sub_files(&client, &origin, &token, src_dir).await {
                     for ch in inner_children {
                         tokio::time::sleep(Duration::from_millis(450)).await;
                         let mut payload = Vec::new();
-                        pb_str(1, &ch.full_path, &mut payload);
-                        pb_str(2, &item_path, &mut payload);
+                        encode_string_field(1, &ch.full_path, &mut payload);
+                        encode_string_field(2, &item_path, &mut payload);
                         let _ = cd2_grpc_call(&client, &origin, "MoveFile", &payload, Some(&token)).await;
                     }
                     cd2_ensure_folder(&client, &origin, &token, &trash_dir).await?;
                     tokio::time::sleep(Duration::from_millis(450)).await;
                     let mut payload = Vec::new();
-                    pb_str(1, wrapper_dir, &mut payload);
-                    pb_str(2, &trash_dir, &mut payload);
+                    encode_string_field(1, wrapper_dir, &mut payload);
+                    encode_string_field(2, &trash_dir, &mut payload);
                     let _ = cd2_grpc_call(&client, &origin, "MoveFile", &payload, Some(&token)).await;
                 }
             }
@@ -2157,8 +2633,8 @@ pub fn execute_inbox_clean(
             if new_name != item_name && !new_name.contains('/') {
                 tokio::time::sleep(Duration::from_millis(450)).await;
                 let mut payload = Vec::new();
-                pb_str(1, &item_path, &mut payload);
-                pb_str(2, new_name, &mut payload);
+                encode_string_field(1, &item_path, &mut payload);
+                encode_string_field(2, new_name, &mut payload);
                 let res = cd2_grpc_call(&client, &origin, "RenameFile", &payload, Some(&token)).await?;
                 if res.grpc_status != 0 {
                     return Err(format!("重命名失败：{}", res.grpc_message));
@@ -2224,8 +2700,8 @@ pub fn archive_inbox_item(
         tokio::time::sleep(Duration::from_millis(450)).await;
 
         let mut payload = Vec::new();
-        pb_str(1, &item_path, &mut payload);
-        pb_str(2, &dest_dir, &mut payload);
+        encode_string_field(1, &item_path, &mut payload);
+        encode_string_field(2, &dest_dir, &mut payload);
         let res = cd2_grpc_call(&client, &origin, "MoveFile", &payload, Some(&token)).await?;
         if res.grpc_status != 0 {
             return Err(format!("归档移动失败：{}", res.grpc_message));
@@ -2425,8 +2901,8 @@ pub fn restore_inbox_trash(
         for p in &valid_paths {
             tokio::time::sleep(Duration::from_millis(450)).await;
             let mut payload = Vec::new();
-            pb_str(1, p, &mut payload);
-            pb_str(2, &target_dir, &mut payload);
+            encode_string_field(1, p, &mut payload);
+            encode_string_field(2, &target_dir, &mut payload);
             let res = cd2_grpc_call(&client, &origin, "MoveFile", &payload, Some(&token)).await?;
             if res.grpc_status != 0 {
                 return Err(format!("还原失败（已中止防风控）：{}", res.grpc_message));
@@ -2591,6 +3067,7 @@ mod tests {
             &root,
             462_724_450,
             None,
+            false,
             true,
             462_724_450,
             true,
@@ -2604,6 +3081,7 @@ mod tests {
             &root,
             234_967_469,
             None,
+            false,
             false,
             462_724_450,
             true,
@@ -2629,6 +3107,7 @@ mod tests {
                 ad.1,
                 None,
                 false,
+                false,
                 462_724_450,
                 true,
                 folder,
@@ -2653,6 +3132,7 @@ mod tests {
                 main_size,
                 Some(code),
                 true,
+                true,
                 main_size,
                 true,
                 folder_name,
@@ -2665,12 +3145,78 @@ mod tests {
                 ad_size,
                 Some(code),
                 true,
+                true,
                 main_size,
                 true,
                 folder_name,
                 false,
             ).is_some(), "expected junk for {ad_name}");
         }
+    }
+
+    #[test]
+    fn detects_jav_collection_ads_and_2048_ad_dir() {
+        assert!(is_ad_dir_name("2048"));
+        assert!(is_ad_dir_name("1024"));
+        assert!(!is_ad_dir_name("8月VIP裸舞福利"));
+
+        let folder = "ONED-蒼井そら2";
+        let root = format!("/115open/PML_Inbox/{folder}");
+        let max_video = 5_650_000_000u64;
+
+        assert!(junk_reason_for_file(
+            "ONED-104_Uncensored_ganim1.mp4",
+            &format!("{root}/ONED-104_Uncensored_ganim1.mp4"),
+            &root,
+            5_310_000_000,
+            None,
+            true,
+            true,
+            max_video,
+            true,
+            folder,
+            false,
+        ).is_none());
+
+        for (name, rel, size) in [
+            ("22HY.CC成人色情遊戲.mp4", "22HY.CC成人色情遊戲.mp4", 9_050_000u64),
+            ("台湾美女主播.jpg", "2048/台湾美女主播.jpg", 134_020),
+            ("台湾美女主播.jpg", "台湾美女主播.jpg", 134_020),
+            ("妹妹直播,可以指挥表演 A57X.mp4", "2048/妹妹直播,可以指挥表演 A57X.mp4", 19_950_000),
+            ("妹妹直播,可以指挥表演 A57X.mp4", "妹妹直播,可以指挥表演 A57X.mp4", 19_950_000),
+            ("99ab.cc随机测试片头.mp4", "99ab.cc随机测试片头.mp4", 12_000_000),
+        ] {
+            assert!(junk_reason_for_file(
+                name,
+                &format!("{root}/{rel}"),
+                &root,
+                size,
+                None,
+                true,
+                true,
+                max_video,
+                true,
+                folder,
+                false,
+            ).is_some(), "expected junk for {rel}");
+        }
+
+        // Gallery images carrying leading site prefixes inside non-video gallery folders must be kept
+        let gallery_folder = "2048.vip-某女神写真合集";
+        let gallery_root = format!("/115open/PML_Inbox/{gallery_folder}");
+        assert!(junk_reason_for_file(
+            "2048.vip-001.jpg",
+            &format!("{gallery_root}/2048.vip-001.jpg"),
+            &gallery_root,
+            300_000,
+            None,
+            false,
+            false,
+            0,
+            false,
+            gallery_folder,
+            false,
+        ).is_none());
     }
 
     #[test]

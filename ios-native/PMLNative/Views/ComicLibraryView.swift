@@ -1190,6 +1190,8 @@ private struct OnlineComicsPaneView: View {
     @State private var filesTarget: MagnetFilesSheetTarget?
     @State private var cbzTask: CbzPackageTask?
     @State private var cbzPollTask: Task<Void, Never>?
+    @State private var cbzTargetDir: String = ""
+    @State private var showCbzFolderPicker = false
 
     private let columns = [
         GridItem(.flexible(), spacing: 10),
@@ -1353,6 +1355,7 @@ private struct OnlineComicsPaneView: View {
         }
         .onDisappear { cbzPollTask?.cancel() }
         .task {
+            await loadCbzDefaultDir()
             await loadConfig()
             await loadCategories()
             await loadList(reset: true)
@@ -1560,11 +1563,13 @@ private struct OnlineComicsPaneView: View {
                                             comicId: detail?.id ?? item.comicId,
                                             chapter: firstCh,
                                             title: detail?.title ?? item.title,
-                                            author: detail?.authors.first
+                                            author: detail?.authors.first,
+                                            chapterName: chs.count > 1 ? firstCh.title : nil,
+                                            uploadToCloud: true
                                         )
                                     }
                                 } label: {
-                                    Label("CBZ", systemImage: "arrow.down.doc")
+                                    Label("存网盘", systemImage: "icloud.and.arrow.up")
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -1583,30 +1588,61 @@ private struct OnlineComicsPaneView: View {
                             }
                         }
 
+                        if !chs.isEmpty {
+                            HStack(spacing: 8) {
+                                Image(systemName: "folder.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                Text(cbzTargetDir.isEmpty ? "默认漫画目录" : cbzTargetDir)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Button("换目录") {
+                                    showCbzFolderPicker = true
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(cbzTask?.status == "running")
+                            }
+                            .padding(.vertical, 2)
+                        }
+
                         if let task = cbzTask {
                             VStack(alignment: .leading, spacing: 6) {
                                 if task.status == "running" {
                                     ProgressView(value: Double(task.completed), total: Double(max(task.total, 1)))
                                         .tint(.purple)
-                                    Text("正在打包 CBZ：\(task.completed) / \(task.total) 页…")
+                                    Text(cbzStageDescription(task))
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
-                                } else if task.status == "done", let dl = task.downloadUrl, let url = model.apiClient?.onlineComicImageURL(relativePath: dl) {
-                                    HStack {
-                                        Label("CBZ 已生成", systemImage: "checkmark.circle.fill")
-                                            .font(.caption.bold())
-                                            .foregroundStyle(.green)
-                                        Spacer()
-                                        ShareLink(item: url) {
-                                            Label("保存到文件", systemImage: "square.and.arrow.up")
+                                } else if task.status == "done" {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Label(task.cloudPath != nil ? "已上传至网盘" : "CBZ 已生成", systemImage: "checkmark.circle.fill")
                                                 .font(.caption.bold())
+                                                .foregroundStyle(.green)
+                                            Spacer()
+                                            if let dl = task.downloadUrl, let url = model.apiClient?.onlineComicImageURL(relativePath: dl) {
+                                                ShareLink(item: url) {
+                                                    Label("本地副本", systemImage: "square.and.arrow.up")
+                                                        .font(.caption2.bold())
+                                                }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.mini)
+                                            }
                                         }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.mini)
-                                        .tint(.purple)
+                                        if let cp = task.cloudPath, !cp.isEmpty {
+                                            Text(cp)
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(2)
+                                        }
                                     }
                                 } else if let err = task.error {
-                                    Text("打包失败：\(err)").font(.caption2).foregroundStyle(.red)
+                                    Text("任务失败：\(err)").font(.caption2).foregroundStyle(.red)
                                 }
                             }
                             .padding(.vertical, 4)
@@ -1633,12 +1669,14 @@ private struct OnlineComicsPaneView: View {
                                             await startCbzPackage(
                                                 comicId: detail?.id ?? item.comicId,
                                                 chapter: ch,
-                                                title: "\(detail?.title ?? item.title) - \(ch.title)",
-                                                author: detail?.authors.first
+                                                title: detail?.title ?? item.title,
+                                                author: detail?.authors.first,
+                                                chapterName: chs.count > 1 ? ch.title : nil,
+                                                uploadToCloud: true
                                             )
                                         }
                                     } label: {
-                                        Label("打包本话为 CBZ", systemImage: "arrow.down.doc")
+                                        Label("打包并上传到网盘 (CBZ)", systemImage: "icloud.and.arrow.up")
                                     }
                                 }
                             }
@@ -1662,6 +1700,15 @@ private struct OnlineComicsPaneView: View {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("关闭") { selectedItem = nil }
                     }
+                }
+                .sheet(isPresented: $showCbzFolderPicker) {
+                    CloudFolderPickerSheet(
+                        title: "选择漫画 CBZ 保存目录",
+                        initialPath: cbzTargetDir.isEmpty ? "/115open" : cbzTargetDir
+                    ) { picked in
+                        cbzTargetDir = picked
+                    }
+                    .environmentObject(model)
                 }
                 .sheet(isPresented: $showMagnetSheet) {
                     NavigationStack {
@@ -1812,7 +1859,32 @@ private struct OnlineComicsPaneView: View {
         magnetItems = (try? await client.searchAllMagnets(query: q, category: "all", sort: "seeders", limit: 60))?.items ?? []
     }
 
-    private func startCbzPackage(comicId: String, chapter: OnlineComicChapter, title: String, author: String?) async {
+    private func loadCbzDefaultDir() async {
+        guard let client = model.apiClient else { return }
+        if let res = try? await client.getOnlineComicCbzDefaultDir(), !res.defaultDir.isEmpty {
+            cbzTargetDir = res.defaultDir
+        }
+    }
+
+    private func cbzStageDescription(_ task: CbzPackageTask) -> String {
+        switch task.stage {
+        case "uploading":
+            return "正在上传至网盘 \(task.targetDir ?? cbzTargetDir)…"
+        case "packing", "packaging":
+            return "正在打包 CBZ 归档（\(task.total) 页）…"
+        default:
+            return "服务端拉图中：\(task.completed) / \(task.total) 页…"
+        }
+    }
+
+    private func startCbzPackage(
+        comicId: String,
+        chapter: OnlineComicChapter,
+        title: String,
+        author: String?,
+        chapterName: String? = nil,
+        uploadToCloud: Bool = true
+    ) async {
         guard let client = model.apiClient else { return }
         cbzPollTask?.cancel()
         if let started = try? await client.startOnlineComicCbz(
@@ -1820,15 +1892,21 @@ private struct OnlineComicsPaneView: View {
             comicId: comicId,
             chapterId: chapter.id,
             title: title,
-            author: author
+            author: author,
+            chapterName: chapterName,
+            targetDir: uploadToCloud && !cbzTargetDir.isEmpty ? cbzTargetDir : nil,
+            uploadToCloud: uploadToCloud
         ) {
             cbzTask = started
             let tid = started.taskId
             cbzPollTask = Task {
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(1.2))
+                    try? await Task.sleep(for: .seconds(1.0))
                     if let st = try? await client.getOnlineComicCbzStatus(taskId: tid) {
                         cbzTask = st
+                        if let td = st.targetDir, !td.isEmpty, cbzTargetDir.isEmpty {
+                            cbzTargetDir = td
+                        }
                         if st.status != "running" { break }
                     } else {
                         break

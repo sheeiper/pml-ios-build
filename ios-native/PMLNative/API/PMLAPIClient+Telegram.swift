@@ -50,7 +50,25 @@ extension PMLAPIClient {
     struct TelegramMessagesResponse: Decodable {
         let ok: Bool
         let messages: [TelegramNativeMessage]?
+        let hasMore: Bool?
+        let nextOffsetId: Int64?
+        let readInboxMaxId: Int64?
+        let firstUnreadMsgId: Int64?
         let error: String?
+
+        enum CodingKeys: String, CodingKey {
+            case ok, messages, error
+            case hasMore = "has_more"
+            case nextOffsetId = "next_offset_id"
+            case readInboxMaxId = "read_inbox_max_id"
+            case firstUnreadMsgId = "first_unread_msg_id"
+        }
+    }
+
+    struct TelegramMessagesPage {
+        let messages: [TelegramNativeMessage]
+        let hasMore: Bool
+        let nextOffsetId: Int64
     }
 
     /// 获取所有对话列表及文件夹分类（包含 `is_subscribed` 标识）
@@ -107,7 +125,7 @@ extension PMLAPIClient {
         return cfg
     }
 
-    /// 获取指定会话的过滤后纯净消息流
+    /// 获取指定会话的过滤后纯净消息流（含后端分页游标）
     func telegramUserMessages(
         chatId: Int64,
         offsetId: Int64 = 0,
@@ -115,7 +133,7 @@ extension PMLAPIClient {
         filterAds: Bool = true,
         filterDuplicates: Bool = true,
         config: TelegramNativeChannelConfig? = nil
-    ) async throws -> [TelegramNativeMessage] {
+    ) async throws -> TelegramMessagesPage {
         var args: [String: Any] = [
             "chat_id": chatId,
             "offset_id": offsetId,
@@ -134,7 +152,10 @@ extension PMLAPIClient {
         guard resp.ok else {
             throw APIError.server(resp.error ?? "获取 Telegram 消息失败")
         }
-        return resp.messages ?? []
+        let msgs = resp.messages ?? []
+        let nextOffset = resp.nextOffsetId ?? (msgs.map(\.id).min() ?? 0)
+        let hasMore = resp.hasMore ?? (msgs.count >= limit && nextOffset > 1)
+        return TelegramMessagesPage(messages: msgs, hasMore: hasMore, nextOffsetId: nextOffset)
     }
 
     /// 获取视频的原画 206 Range 流媒体直放 URL

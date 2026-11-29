@@ -2303,6 +2303,187 @@ async fn get_alist_direct_url_impl(
     Some(raw_url)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectPlaybackInfo {
+    pub remote_path: String,
+    pub alist_path: String,
+    pub direct_url: Option<String>,
+    pub alist_sign: Option<String>,
+    pub headers: HashMap<String, String>,
+    pub error: Option<String>,
+}
+
+pub async fn resolve_direct_playback_url(
+    app: AppHandle,
+    asset_id: String,
+    force_refresh: bool,
+) -> Result<DirectPlaybackInfo, String> {
+    let app_for_db = app.clone();
+    let aid_for_db = asset_id.clone();
+    let (remote_path, accel_cfg) = tokio::task::spawn_blocking(move || -> Result<(String, Option<AlistAccelConfig>), String> {
+        let connection = open_media_database(&app_for_db)?;
+        let remote_path: String = connection
+            .query_row(
+                "SELECT remote_path FROM assets WHERE id = ?1 AND missing = 0",
+                params![aid_for_db],
+                |row| row.get(0),
+            )
+            .map_err(|_| "找不到可播放的媒体文件".to_string())?;
+        let accel = get_alist_accel_config(app_for_db).ok();
+        Ok((remote_path, accel))
+    })
+    .await
+    .map_err(|e| format!("查询媒体路径失败：{e}"))??;
+
+    let cd2_prefix = accel_cfg
+        .as_ref()
+        .map(|c| c.cd2_prefix.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/115open".to_string());
+    let alist_prefix = accel_cfg
+        .as_ref()
+        .map(|c| c.alist_prefix.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/115".to_string());
+
+    let alist_path = if remote_path.starts_with(&cd2_prefix) {
+        format!("{}{}", alist_prefix, &remote_path[cd2_prefix.len()..])
+    } else {
+        remote_path.clone()
+    };
+
+    let Some(config) = accel_cfg.filter(|c| !c.api_url.trim().is_empty()) else {
+        return Ok(DirectPlaybackInfo {
+            remote_path,
+            alist_path,
+            direct_url: None,
+            alist_sign: None,
+            headers: HashMap::new(),
+            error: Some("服务端未配置 AList 直连地址".to_string()),
+        });
+    };
+
+    let base_url = config.api_url.trim().trim_end_matches('/');
+    let pass = config.password.as_deref().unwrap_or_default();
+    if force_refresh {
+        invalidate_alist_accel_url_cache(&alist_path);
+    }
+
+    let client = &*ALIST_ACCEL_CLIENT;
+    let get_url = format!("{base_url}/api/fs/get");
+
+    let mut last_err: Option<String> = None;
+    for attempt in 0..2 {
+        if attempt == 1 {
+            if let Some(lock) = ALIST_ACCEL_TOKEN_CACHE.get() {
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = None;
+                }
+            }
+        }
+        let Some(token) = get_alist_accel_token(base_url, &config.username, pass).await else {
+            last_err = Some("AList 登录失败，请检查服务端「115 直连加速」账号密码".to_string());
+            break;
+        };
+        let req_body = serde_json::json!({
+            "path": alist_path,
+            "password": "",
+            "refresh": force_refresh || attempt == 1,
+        });
+        let resp = match client
+            .post(&get_url)
+            .header(AUTHORIZATION, &token)
+            .json(&req_body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(format!("连接 AList 失败：{e}"));
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            last_err = Some(format!("AList 返回 HTTP {}", resp.status().as_u16()));
+            continue;
+        }
+        let val: serde_json::Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(format!("解析 AList 响应失败：{e}"));
+                continue;
+            }
+        };
+        let code = val.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+        if code == 401 && attempt == 0 {
+            continue;
+        }
+        if code != 200 {
+            let msg = val.get("message").and_then(|m| m.as_str()).unwrap_or("AList 获取文件失败");
+            last_err = Some(format!("AList({code}): {msg}"));
+            if attempt == 0 {
+                continue;
+            }
+            break;
+        }
+        let Some(data) = val.get("data") else {
+            last_err = Some("AList 响应缺少 data 字段".to_string());
+            break;
+        };
+        let raw_url = data
+            .get("raw_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let alist_sign = data
+            .get("sign")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let mut headers = HashMap::new();
+        if let Some(obj) = data.get("header").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    if !s.is_empty() {
+                        headers.insert(k.clone(), s.to_string());
+                    }
+                } else if let Some(arr) = v.as_array() {
+                    if let Some(first) = arr.first().and_then(|x| x.as_str()) {
+                        if !first.is_empty() {
+                            headers.insert(k.clone(), first.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref url) = raw_url {
+            if let Ok(mut guard) = ALIST_ACCEL_URL_CACHE.lock() {
+                guard.insert(alist_path.clone(), (url.clone(), Instant::now()));
+            }
+        }
+        return Ok(DirectPlaybackInfo {
+            remote_path,
+            alist_path,
+            direct_url: raw_url,
+            alist_sign,
+            headers,
+            error: None,
+        });
+    }
+
+    Ok(DirectPlaybackInfo {
+        remote_path,
+        alist_path,
+        direct_url: None,
+        alist_sign: None,
+        headers: HashMap::new(),
+        error: last_err,
+    })
+}
+
 pub fn prune_short_video_cache(directory: &std::path::Path, max_bytes: u64) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;

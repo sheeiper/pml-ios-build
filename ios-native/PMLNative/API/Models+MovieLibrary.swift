@@ -234,6 +234,20 @@ public struct MovieTranslateConfig: Codable, Hashable {
     public var model: String
 }
 
+public struct MovieTranslateTestResult: Codable, Hashable {
+    public let ok: Bool
+    public let activeEngine: String
+    public let sampleInput: String
+    public let sampleOutput: String
+    public let latencyMs: Int
+    public let llmConfigured: Bool
+    public let llmOk: Bool
+    public let llmMessage: String
+    public let googleOk: Bool
+    public let mymemoryOk: Bool
+    public let error: String?
+}
+
 public struct MovieTitleTranslationResponse: Codable {
     public let number: String
     public let translatedTitle: String

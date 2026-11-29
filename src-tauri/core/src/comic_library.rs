@@ -1297,7 +1297,29 @@ struct WorkAccumulator {
     cover_asset_id: Option<String>,
     cover_is_archive: bool,
     total_bytes: i64,
+    added_at: i64,
     volumes: Vec<ComicVolumeItem>,
+}
+
+fn parse_asset_added_ts(first_seen_at: i64, modified_at: Option<&str>, fallback: i64) -> i64 {
+    if first_seen_at > 0 {
+        return first_seen_at;
+    }
+    if let Some(raw) = modified_at.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+            let secs = dt.timestamp();
+            if secs > 0 {
+                return secs;
+            }
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+            let secs = dt.timestamp();
+            if secs > 0 {
+                return secs;
+            }
+        }
+    }
+    fallback
 }
 
 pub fn rebuild_comic_library(app: &AppHandle) -> Result<ComicLibraryStats, String> {
@@ -1343,14 +1365,16 @@ pub fn rebuild_comic_library_with_conn(conn: &mut Connection) -> Result<ComicLib
         }
     }
 
+    let ts = now();
+
     // Query all candidate assets (archives + loose pages/images)
-    let mut archives: Vec<(String, String, String, i64)> = Vec::new();
-    let mut folder_pages: BTreeMap<String, Vec<(String, String, String, i64)>> = BTreeMap::new();
+    let mut archives: Vec<(String, String, String, i64, i64)> = Vec::new();
+    let mut folder_pages: BTreeMap<String, Vec<(String, String, String, i64, i64)>> = BTreeMap::new();
 
     {
         let mut stmt = conn
             .prepare(
-                "SELECT id, file_name, remote_path, parent_path, media_type, COALESCE(size_bytes, 0)
+                "SELECT id, file_name, remote_path, parent_path, media_type, COALESCE(size_bytes, 0), COALESCE(first_seen_at, 0), modified_at
                  FROM assets
                  WHERE missing = 0 AND media_type IN ('comicArchive', 'comicPage', 'image')",
             )
@@ -1364,31 +1388,35 @@ pub fn rebuild_comic_library_with_conn(conn: &mut Connection) -> Result<ComicLib
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<String>>(7)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
 
         for row in rows.flatten() {
-            let (id, fname, rpath, ppath, mtype, sz) = row;
+            let (id, fname, rpath, ppath, mtype, sz, first_seen_at, modified_at) = row;
             if !path_matches_any(&rpath, &roots) {
                 continue;
             }
+            let added_ts = parse_asset_added_ts(first_seen_at, modified_at.as_deref(), ts);
             if mtype == "comicArchive" {
-                archives.push((id, fname, rpath, sz));
+                archives.push((id, fname, rpath, sz, added_ts));
             } else {
-                folder_pages.entry(ppath).or_default().push((id, fname, rpath, sz));
+                folder_pages.entry(ppath).or_default().push((id, fname, rpath, sz, added_ts));
             }
         }
     }
 
-    // Deduplicate identical archives by remote_path
-    archives.sort_by(|a, b| a.2.cmp(&b.2));
+    // Deduplicate identical archives by remote_path (keep latest added_ts)
+    archives.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| b.4.cmp(&a.4)));
     archives.dedup_by(|a, b| a.2 == b.2);
 
     let mut works: HashMap<String, WorkAccumulator> = HashMap::new();
+    let mut volume_added_at: HashMap<String, i64> = HashMap::new();
     let mut title_to_work_id: HashMap<String, String> = HashMap::new();
 
-    let mut insert_volume = |mut parsed: ParsedComicMeta, vol_id: String, is_archive: bool, asset_id: String, folder_path: Option<String>, file_name: String, remote_path: String, page_count: i64, size_bytes: i64| {
+    let mut insert_volume = |mut parsed: ParsedComicMeta, vol_id: String, is_archive: bool, asset_id: String, folder_path: Option<String>, file_name: String, remote_path: String, page_count: i64, size_bytes: i64, vol_added_ts: i64| {
         // Track B: Series-folder assisted clustering for `系列合集` subfolders with an explicit series title
         if let Some((folder_title, folder_circle, folder_authors)) = extract_series_folder_title(&remote_path) {
             let file_title = parsed.base_title.clone();
@@ -1452,6 +1480,7 @@ pub fn rebuild_comic_library_with_conn(conn: &mut Connection) -> Result<ComicLib
             cover_asset_id: Some(asset_id.clone()),
             cover_is_archive: is_archive,
             total_bytes: 0,
+            added_at: vol_added_ts,
             volumes: Vec::new(),
         });
 
@@ -1483,6 +1512,10 @@ pub fn rebuild_comic_library_with_conn(conn: &mut Connection) -> Result<ComicLib
         acc.is_magazine_chapter |= parsed.is_magazine_chapter;
         acc.is_cg_or_fanbox |= parsed.is_cg_or_fanbox;
         acc.total_bytes += size_bytes;
+        if vol_added_ts > acc.added_at {
+            acc.added_at = vol_added_ts;
+        }
+        volume_added_at.insert(vol_id.clone(), vol_added_ts);
 
         acc.volumes.push(ComicVolumeItem {
             id: vol_id,
@@ -1502,10 +1535,10 @@ pub fn rebuild_comic_library_with_conn(conn: &mut Connection) -> Result<ComicLib
     };
 
     // 1. Process all archives
-    for (id, fname, rpath, sz) in archives {
+    for (id, fname, rpath, sz, added_ts) in archives {
         let parsed = parse_comic_filename(&fname, &rpath, None);
         let pcount = archive_pages.get(&id).copied().unwrap_or(0);
-        insert_volume(parsed, id.clone(), true, id, None, fname, rpath, pcount, sz);
+        insert_volume(parsed, id.clone(), true, id, None, fname, rpath, pcount, sz, added_ts);
     }
 
     // 2. Process loose image folders (>= 3 images)
@@ -1516,6 +1549,7 @@ pub fn rebuild_comic_library_with_conn(conn: &mut Connection) -> Result<ComicLib
         pages.sort_by(|a, b| a.1.cmp(&b.1));
         let first = &pages[0];
         let total_sz: i64 = pages.iter().map(|p| p.3).sum();
+        let folder_added_ts = pages.iter().map(|p| p.4).max().unwrap_or(ts);
         let page_cnt = pages.len() as i64;
         let leaf_name = ppath.rsplit('/').next().unwrap_or(&ppath).to_string();
 
@@ -1539,10 +1573,10 @@ pub fn rebuild_comic_library_with_conn(conn: &mut Connection) -> Result<ComicLib
             ppath,
             page_cnt,
             total_sz,
+            folder_added_ts,
         );
     }
 
-    let ts = now();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM comic_volumes", []).map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM comic_works", []).map_err(|e| e.to_string())?;
@@ -1586,6 +1620,7 @@ pub fn rebuild_comic_library_with_conn(conn: &mut Connection) -> Result<ComicLib
             vol_count,
             &tags_vec,
         );
+        let work_added_ts = if acc.added_at > 0 { acc.added_at } else { ts };
 
         tx.execute(
             "INSERT INTO comic_works (
@@ -1613,7 +1648,7 @@ pub fn rebuild_comic_library_with_conn(conn: &mut Connection) -> Result<ComicLib
                 if acc.cover_is_archive { 1 } else { 0 },
                 vol_count,
                 acc.total_bytes,
-                ts,
+                work_added_ts,
                 category,
                 published_at,
                 cover_page_index,
@@ -1622,6 +1657,7 @@ pub fn rebuild_comic_library_with_conn(conn: &mut Connection) -> Result<ComicLib
         .map_err(|e| e.to_string())?;
 
         for v in acc.volumes {
+            let v_ts = volume_added_at.get(&v.id).copied().unwrap_or(work_added_ts);
             tx.execute(
                 "INSERT INTO comic_volumes (
                     id, work_id, volume_label, sort_index, is_archive, asset_id,
@@ -1639,7 +1675,7 @@ pub fn rebuild_comic_library_with_conn(conn: &mut Connection) -> Result<ComicLib
                     v.remote_path,
                     v.page_count,
                     v.size_bytes,
-                    ts,
+                    v_ts,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -1705,8 +1741,8 @@ pub fn set_comic_work_cover(app: &AppHandle, req: SetComicCoverRequest) -> Resul
     .map_err(|e| e.to_string())?;
 
     conn.execute(
-        "UPDATE comic_works SET cover_asset_id = ?1, cover_page_index = ?2, updated_at = ?3 WHERE id = ?4",
-        params![asset_id, page_idx, ts, req.work_id],
+        "UPDATE comic_works SET cover_asset_id = ?1, cover_page_index = ?2 WHERE id = ?3",
+        params![asset_id, page_idx, req.work_id],
     )
     .map_err(|e| e.to_string())?;
 
@@ -1990,6 +2026,10 @@ pub fn query_comic_library(app: &AppHandle, req: QueryComicLibraryRequest) -> Re
         Some("title_asc") => "ORDER BY title COLLATE NOCASE ASC",
         Some("volumes_desc") => "ORDER BY volume_count DESC, updated_at DESC, title COLLATE NOCASE ASC",
         Some("size_desc") => "ORDER BY total_bytes DESC",
+        Some("added_asc") => "ORDER BY updated_at ASC, title COLLATE NOCASE ASC",
+        Some("added_desc") | Some("updated_desc") | Some("default") | None => {
+            "ORDER BY updated_at DESC, volume_count DESC, title COLLATE NOCASE ASC"
+        }
         _ => "ORDER BY updated_at DESC, volume_count DESC, title COLLATE NOCASE ASC",
     };
 
@@ -2333,4 +2373,73 @@ pub fn list_comic_filter_options(app: &AppHandle) -> Result<ComicFilterOptions, 
         parodies: to_facets(parody_counts, 60),
         tags: to_facets(tag_counts, 60),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_asset_added_ts_prefers_first_seen_then_rfc2822_then_fallback() {
+        assert_eq!(parse_asset_added_ts(1_795_795_970, Some("Fri, 03 Apr 2026 00:20:52 GMT"), 999), 1_795_795_970);
+        let parsed = parse_asset_added_ts(0, Some("Fri, 27 Nov 2026 16:12:12 GMT"), 999);
+        assert!(parsed > 1_700_000_000 && parsed != 999);
+        assert_eq!(parse_asset_added_ts(0, None, 999), 999);
+        assert_eq!(parse_asset_added_ts(0, Some("not-a-date"), 999), 999);
+    }
+
+    #[test]
+    fn rebuild_preserves_asset_added_timestamps_for_newest_sort() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE domain_roots (domain TEXT, remote_path TEXT);
+             INSERT INTO domain_roots VALUES ('comics', '/comics');
+             CREATE TABLE assets (
+                id TEXT PRIMARY KEY,
+                file_name TEXT NOT NULL,
+                remote_path TEXT NOT NULL,
+                parent_path TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                size_bytes INTEGER,
+                first_seen_at INTEGER,
+                modified_at TEXT,
+                missing INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE comic_archives (asset_id TEXT PRIMARY KEY, page_count INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE comic_pages (archive_asset_id TEXT, page_index INTEGER, entry_name TEXT, uncompressed_size INTEGER);",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO assets VALUES ('a1', 'OldBook.zip', '/comics/OldBook.zip', '/comics', 'comicArchive', 1000, 1700000100, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO assets VALUES ('a2', 'NewBook.zip', '/comics/NewBook.zip', '/comics', 'comicArchive', 2000, 1700000900, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO assets VALUES ('a3', 'MidBook.zip', '/comics/MidBook.zip', '/comics', 'comicArchive', 1500, 0, 'Fri, 27 Nov 2026 16:12:12 GMT', 0)",
+            [],
+        )
+        .unwrap();
+
+        let stats = rebuild_comic_library_with_conn(&mut conn).unwrap();
+        assert_eq!(stats.total_works, 3);
+
+        let mut stmt = conn
+            .prepare("SELECT title, updated_at FROM comic_works ORDER BY updated_at DESC")
+            .unwrap();
+        let ordered: Vec<(String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+
+        assert_eq!(ordered[0].0, "MidBook");
+        assert_eq!(ordered[1], ("NewBook".to_string(), 1_700_000_900));
+        assert_eq!(ordered[2], ("OldBook".to_string(), 1_700_000_100));
+    }
 }
