@@ -107,6 +107,38 @@ final class MetalImageEnhancer {
     private let animePipeline: MTLComputePipelineState?
     private let photoPipeline: MTLComputePipelineState?
     private let cache = NSCache<NSString, UIImage>()
+    private let workQueue = DispatchQueue(label: "pml.metal.enhancer.serial", qos: .utility)
+    private let stateLock = NSLock()
+
+    private final class QueuedJob {
+        let key: String
+        let image: UIImage
+        let mode: ReaderEnhanceMode
+        let strength: ReaderEnhanceStrength
+        let autoCrop: Bool
+        var highPriority: Bool
+        var continuations: [(id: UUID, cont: CheckedContinuation<UIImage?, Never>)] = []
+
+        init(
+            key: String,
+            image: UIImage,
+            mode: ReaderEnhanceMode,
+            strength: ReaderEnhanceStrength,
+            autoCrop: Bool,
+            highPriority: Bool
+        ) {
+            self.key = key
+            self.image = image
+            self.mode = mode
+            self.strength = strength
+            self.autoCrop = autoCrop
+            self.highPriority = highPriority
+        }
+    }
+
+    private var pendingJobs: [QueuedJob] = []
+    private var activeJobsByKey: [String: QueuedJob] = [:]
+    private var isDraining = false
 
     private static let shaderSource = """
     #include <metal_stdlib>
@@ -270,6 +302,7 @@ final class MetalImageEnhancer {
 
     private init() {
         cache.countLimit = 28
+        cache.totalCostLimit = 110 * 1024 * 1024
         guard let dev = MTLCreateSystemDefaultDevice(),
               let q = dev.makeCommandQueue() else {
             NSLog("[MetalImageEnhancer] Metal device or queue unavailable")
@@ -294,10 +327,143 @@ final class MetalImageEnhancer {
         }
     }
 
+    private static func makeFullKey(
+        cacheKey: String,
+        mode: ReaderEnhanceMode,
+        strength: ReaderEnhanceStrength,
+        autoCrop: Bool
+    ) -> String {
+        "\(mode.rawValue)|\(strength.rawValue)|\(autoCrop ? 1 : 0)|\(cacheKey)"
+    }
+
+    private static func imageCost(_ image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            return max(1, cg.bytesPerRow * cg.height)
+        }
+        let w = Int(image.size.width * image.scale)
+        let h = Int(image.size.height * image.scale)
+        return max(1, w * h * 4)
+    }
+
     func cachedResult(cacheKey: String, mode: ReaderEnhanceMode, strength: ReaderEnhanceStrength, autoCrop: Bool) -> UIImage? {
         if mode == .off && !autoCrop { return nil }
-        let fullKey = "\(mode.rawValue)|\(strength.rawValue)|\(autoCrop ? 1 : 0)|\(cacheKey)" as NSString
+        let fullKey = Self.makeFullKey(cacheKey: cacheKey, mode: mode, strength: strength, autoCrop: autoCrop) as NSString
         return cache.object(forKey: fullKey)
+    }
+
+    /// 串行低抢占异步增强：可见页优先、同 key 去重、离屏任务可取消，避免滚动期间多个 Metal 任务争抢 GPU 造成掉帧。
+    func processAsync(
+        image: UIImage,
+        cacheKey: String,
+        mode: ReaderEnhanceMode,
+        strength: ReaderEnhanceStrength = .standard,
+        autoCrop: Bool,
+        highPriority: Bool = true
+    ) async -> UIImage? {
+        if mode == .off && !autoCrop { return image }
+        let fullKey = Self.makeFullKey(cacheKey: cacheKey, mode: mode, strength: strength, autoCrop: autoCrop)
+        if let hit = cache.object(forKey: fullKey as NSString) { return hit }
+        if Task.isCancelled { return nil }
+
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<UIImage?, Never>) in
+                stateLock.lock()
+                if Task.isCancelled {
+                    stateLock.unlock()
+                    cont.resume(returning: nil)
+                    return
+                }
+                if let hit = cache.object(forKey: fullKey as NSString) {
+                    stateLock.unlock()
+                    cont.resume(returning: hit)
+                    return
+                }
+                if let existing = activeJobsByKey[fullKey] {
+                    if highPriority { existing.highPriority = true }
+                    existing.continuations.append((waiterID, cont))
+                    stateLock.unlock()
+                    return
+                }
+                let job = QueuedJob(
+                    key: fullKey,
+                    image: image,
+                    mode: mode,
+                    strength: strength,
+                    autoCrop: autoCrop,
+                    highPriority: highPriority
+                )
+                job.continuations.append((waiterID, cont))
+                activeJobsByKey[fullKey] = job
+                pendingJobs.append(job)
+                let shouldKick = !isDraining
+                if shouldKick { isDraining = true }
+                stateLock.unlock()
+
+                if shouldKick {
+                    workQueue.async { [weak self] in
+                        self?.drainLoop()
+                    }
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.cancelWaiter(key: fullKey, waiterID: waiterID)
+        }
+    }
+
+    private func cancelWaiter(key: String, waiterID: UUID) {
+        var cancelledCont: CheckedContinuation<UIImage?, Never>?
+        stateLock.lock()
+        if let job = activeJobsByKey[key],
+           let idx = job.continuations.firstIndex(where: { $0.id == waiterID }) {
+            cancelledCont = job.continuations.remove(at: idx).cont
+            if job.continuations.isEmpty,
+               let pendingIdx = pendingJobs.firstIndex(where: { $0 === job }) {
+                pendingJobs.remove(at: pendingIdx)
+                activeJobsByKey.removeValue(forKey: key)
+            }
+        }
+        stateLock.unlock()
+        cancelledCont?.resume(returning: nil)
+    }
+
+    private func drainLoop() {
+        while true {
+            stateLock.lock()
+            let nextIdx = pendingJobs.firstIndex(where: { $0.highPriority }) ?? (pendingJobs.isEmpty ? nil : 0)
+            guard let idx = nextIdx else {
+                isDraining = false
+                stateLock.unlock()
+                return
+            }
+            let job = pendingJobs.remove(at: idx)
+            if job.continuations.isEmpty {
+                activeJobsByKey.removeValue(forKey: job.key)
+                stateLock.unlock()
+                continue
+            }
+            stateLock.unlock()
+
+            let output = autoreleasepool {
+                self.processSync(
+                    image: job.image,
+                    fullKey: job.key,
+                    mode: job.mode,
+                    strength: job.strength,
+                    autoCrop: job.autoCrop
+                )
+            }
+
+            stateLock.lock()
+            let waiters = job.continuations
+            job.continuations.removeAll()
+            activeJobsByKey.removeValue(forKey: job.key)
+            stateLock.unlock()
+
+            for waiter in waiters {
+                waiter.cont.resume(returning: output)
+            }
+        }
     }
 
     func process(
@@ -308,17 +474,32 @@ final class MetalImageEnhancer {
         autoCrop: Bool
     ) -> UIImage {
         if mode == .off && !autoCrop { return image }
-        let fullKey = "\(mode.rawValue)|\(strength.rawValue)|\(autoCrop ? 1 : 0)|\(cacheKey)" as NSString
-        if let hit = cache.object(forKey: fullKey) { return hit }
+        let fullKey = Self.makeFullKey(cacheKey: cacheKey, mode: mode, strength: strength, autoCrop: autoCrop)
+        return processSync(image: image, fullKey: fullKey, mode: mode, strength: strength, autoCrop: autoCrop)
+    }
+
+    private func processSync(
+        image: UIImage,
+        fullKey: String,
+        mode: ReaderEnhanceMode,
+        strength: ReaderEnhanceStrength,
+        autoCrop: Bool
+    ) -> UIImage {
+        if let hit = cache.object(forKey: fullKey as NSString) { return hit }
 
         var working = image
+        var didTransform = false
         if autoCrop, let cropped = detectAndCrop(working) {
             working = cropped
+            didTransform = true
         }
         if mode != .off, let enhanced = runMetal(working, mode: mode, strength: strength) {
             working = enhanced
+            didTransform = true
+        } else if didTransform {
+            working = working.preparingForDisplay() ?? working
         }
-        cache.setObject(working, forKey: fullKey)
+        cache.setObject(working, forKey: fullKey as NSString, cost: Self.imageCost(working))
         return working
     }
 
@@ -403,12 +584,17 @@ final class MetalImageEnhancer {
 
         let srcW = cg.width
         let srcH = cg.height
-        let maxDim = mode == .anime ? 2800 : 3072
-        let scale: Double = (mode == .anime && max(srcW, srcH) < 2200)
-            ? min(1.8, Double(maxDim) / Double(max(srcW, srcH)))
-            : min(1.0, Double(maxDim) / Double(max(srcW, srcH)))
-        let outW = max(1, Int(Double(srcW) * scale))
-        let outH = max(1, Int(Double(srcH) * scale))
+        let maxSrc = max(srcW, srcH)
+        // 屏幕适配上限：避免把普通漫画盲目超分到 2800px（单页 21MB 未压缩位图会导致滚动上传卡顿与内存抖动）
+        let maxDim = mode == .anime ? 1800 : 2048
+        let scale: Double
+        if mode == .anime && maxSrc < 1100 {
+            scale = min(1.35, Double(1440) / Double(maxSrc))
+        } else {
+            scale = min(1.0, Double(maxDim) / Double(maxSrc))
+        }
+        let outW = max(1, Int((Double(srcW) * scale).rounded()))
+        let outH = max(1, Int((Double(srcH) * scale).rounded()))
 
         var inBytes = [UInt8](repeating: 0, count: srcW * srcH * 4)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -427,6 +613,7 @@ final class MetalImageEnhancer {
         inDesc.usage = [.shaderRead]
         guard let inTex = dev.makeTexture(descriptor: inDesc) else { return nil }
         inTex.replace(region: MTLRegionMake2D(0, 0, srcW, srcH), mipmapLevel: 0, withBytes: inBytes, bytesPerRow: srcW * 4)
+        inBytes.removeAll(keepingCapacity: false)
 
         let outDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: outW, height: outH, mipmapped: false)
         outDesc.usage = [.shaderWrite, .shaderRead]
@@ -448,18 +635,29 @@ final class MetalImageEnhancer {
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
 
-        var outBytes = [UInt8](repeating: 0, count: outW * outH * 4)
-        outTex.getBytes(&outBytes, bytesPerRow: outW * 4, from: MTLRegionMake2D(0, 0, outW, outH), mipmapLevel: 0)
-        guard let outCtx = CGContext(
-            data: &outBytes,
-            width: outW,
-            height: outH,
-            bitsPerComponent: 8,
-            bytesPerRow: outW * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ), let outCG = outCtx.makeImage() else { return nil }
-        return UIImage(cgImage: outCG)
+        let outBytesPerRow = outW * 4
+        var outData = Data(count: outBytesPerRow * outH)
+        outData.withUnsafeMutableBytes { rawBuf in
+            if let base = rawBuf.baseAddress {
+                outTex.getBytes(base, bytesPerRow: outBytesPerRow, from: MTLRegionMake2D(0, 0, outW, outH), mipmapLevel: 0)
+            }
+        }
+        guard let provider = CGDataProvider(data: outData as CFData),
+              let outCG = CGImage(
+                  width: outW,
+                  height: outH,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: outBytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: true,
+                  intent: .defaultIntent
+              ) else { return nil }
+        let ui = UIImage(cgImage: outCG)
+        return ui.preparingForDisplay() ?? ui
     }
 }
 
@@ -552,6 +750,10 @@ struct ComicGalleryReaderView: View {
         chromeVisible && activePopover == .enhance && (enhanceMode != .off || autoCrop)
     }
 
+    private var prefetchTaskKey: String {
+        "\(currentIndex)|\(enhanceMode.rawValue)|\(enhanceStrength.rawValue)|\(autoCrop ? 1 : 0)"
+    }
+
     var body: some View {
         ZStack {
             (warmBg ? Color(red: 0.96, green: 0.95, blue: 0.92) : Color.black)
@@ -621,14 +823,18 @@ struct ComicGalleryReaderView: View {
         }
         .statusBarHidden(!chromeVisible)
         .onAppear { loadPrefs() }
-        .task(id: currentIndex) {
+        .task(id: prefetchTaskKey) {
             await prefetchNeighbors(around: currentIndex)
         }
         .onChange(of: activePopover) { _, newVal in
             if newVal != .enhance { peekingOriginal = false }
         }
         .onChange(of: chromeVisible) { _, vis in
-            if !vis { peekingOriginal = false }
+            if vis {
+                sliderValue = Double(currentIndex + 1)
+            } else {
+                peekingOriginal = false
+            }
         }
     }
 
@@ -642,12 +848,18 @@ struct ComicGalleryReaderView: View {
                                 source: src,
                                 enhanceMode: peekingOriginal ? .off : enhanceMode,
                                 enhanceStrength: enhanceStrength,
-                                autoCrop: peekingOriginal ? false : autoCrop
+                                autoCrop: peekingOriginal ? false : autoCrop,
+                                animateReveal: false
                             )
+                            .equatable()
                             .id(idx)
                             .onAppear {
-                                currentIndex = idx
-                                sliderValue = Double(idx + 1)
+                                if currentIndex != idx {
+                                    currentIndex = idx
+                                    if chromeVisible {
+                                        sliderValue = Double(idx + 1)
+                                    }
+                                }
                             }
                         }
                     }
@@ -1053,27 +1265,49 @@ struct ComicGalleryReaderView: View {
     }
 
     private func prefetchNeighbors(around center: Int) async {
+        // 轻微防抖：快速甩动翻页时自动取消旧预取，不堆积无效 GPU 任务
+        try? await Task.sleep(for: .milliseconds(40))
+        guard !Task.isCancelled else { return }
+
+        let needEnhance = (enhanceMode != .off || autoCrop)
+        let mode = enhanceMode
+        let strength = enhanceStrength
+        let crop = autoCrop
+
         for offset in [1, 2, 3, -1] {
+            guard !Task.isCancelled else { return }
             let idx = center + offset
             guard sources.indices.contains(idx) else { continue }
-            switch sources[idx] {
-            case .url(let u):
-                Task { _ = await ImageCache.shared.cachedOrLoad(u, maxPixel: 2048) }
-            case .comicArchivePage(let aid, let pIdx, let fallbackURL):
-                if let direct = model.apiClient != nil ? ComicDirectStore.shared.cachedImage(assetId: aid, index: pIdx) : nil {
-                    _ = direct
-                } else {
-                    ComicDirectStore.shared.prefetch(assetId: aid, index: pIdx, model: model)
-                    Task { _ = await ImageCache.shared.cachedOrLoad(fallbackURL, maxPixel: 2048) }
-                }
-            case .remoteAsset(let aid, let rp, let fallbackURL):
-                Task {
-                    if let resolved = await model.imageSource(assetId: aid, remotePath: rp)?.url {
-                        _ = await ImageCache.shared.cachedOrLoad(resolved, maxPixel: 2048)
-                    } else {
-                        _ = await ImageCache.shared.cachedOrLoad(fallbackURL, maxPixel: 2048)
-                    }
-                }
+            let src = sources[idx]
+
+            // 若目标增强版本已在 Metal 缓存中，直接跳过
+            if needEnhance,
+               MetalImageEnhancer.shared.cachedResult(
+                   cacheKey: src.cacheKey,
+                   mode: mode,
+                   strength: strength,
+                   autoCrop: crop
+               ) != nil {
+                continue
+            }
+
+            if case .comicArchivePage(let aid, let pIdx, _) = src,
+               ComicDirectStore.shared.cachedImage(assetId: aid, index: pIdx) == nil {
+                ComicDirectStore.shared.prefetch(assetId: aid, index: pIdx, model: model)
+            }
+
+            guard let raw = await ReaderSourceLoader.loadRaw(source: src, model: model) else { continue }
+            guard !Task.isCancelled else { return }
+
+            if needEnhance {
+                _ = await MetalImageEnhancer.shared.processAsync(
+                    image: raw,
+                    cacheKey: src.cacheKey,
+                    mode: mode,
+                    strength: strength,
+                    autoCrop: crop,
+                    highPriority: false
+                )
             }
         }
     }
@@ -1164,11 +1398,20 @@ private struct EnhanceRevealSweepOverlay: View {
     }
 }
 
-private struct EnhancedReaderPageView: View {
+private struct EnhancedReaderPageView: View, Equatable {
     let source: ReaderPageSource
     let enhanceMode: ReaderEnhanceMode
     let enhanceStrength: ReaderEnhanceStrength
     let autoCrop: Bool
+    var animateReveal: Bool = true
+
+    static func == (lhs: EnhancedReaderPageView, rhs: EnhancedReaderPageView) -> Bool {
+        lhs.source == rhs.source &&
+        lhs.enhanceMode == rhs.enhanceMode &&
+        lhs.enhanceStrength == rhs.enhanceStrength &&
+        lhs.autoCrop == rhs.autoCrop &&
+        lhs.animateReveal == rhs.animateReveal
+    }
 
     @EnvironmentObject private var model: AppModel
     @State private var rawImage: UIImage?
@@ -1179,20 +1422,44 @@ private struct EnhancedReaderPageView: View {
         "\(source.cacheKey)|\(enhanceMode.rawValue)|\(enhanceStrength.rawValue)|\(autoCrop ? 1 : 0)"
     }
 
+    /// 优先同步命中增强缓存，让条漫滑入首帧即直出增强图（零闪屏、零布局跳动）
+    private var resolvedImage: UIImage? {
+        if enhanceMode != .off || autoCrop {
+            if let hit = MetalImageEnhancer.shared.cachedResult(
+                cacheKey: source.cacheKey,
+                mode: enhanceMode,
+                strength: enhanceStrength,
+                autoCrop: autoCrop
+            ) {
+                return hit
+            }
+            return displayImage ?? rawImage
+        }
+        return rawImage ?? displayImage
+    }
+
     var body: some View {
         ZStack {
-            if let img = displayImage ?? rawImage {
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFit()
-                    .transition(.opacity)
+            if let img = resolvedImage {
+                if animateReveal {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity)
+                        .transition(.opacity)
+                } else {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity)
+                }
             } else {
                 ProgressView()
                     .tint(.white.opacity(0.6))
-                    .frame(maxWidth: .infinity, minHeight: 320)
+                    .frame(maxWidth: .infinity, minHeight: 360)
             }
 
-            if showRevealAnimation {
+            if animateReveal && showRevealAnimation {
                 EnhanceRevealSweepOverlay()
                 VStack {
                     HStack {
@@ -1212,25 +1479,42 @@ private struct EnhancedReaderPageView: View {
                 .allowsHitTesting(false)
             }
         }
-        .task(id: source.id) {
-            if let ui = await ReaderSourceLoader.loadRaw(source: source, model: model) {
-                rawImage = ui
-                await applyEnhancement(ui)
-            }
-        }
         .task(id: enhanceKey) {
-            if let ui = rawImage {
-                await applyEnhancement(ui)
-            }
+            await loadAndEnhance()
         }
     }
 
-    private func applyEnhancement(_ base: UIImage) async {
-        if enhanceMode == .off && !autoCrop {
+    private func loadAndEnhance() async {
+        let needEnhance = (enhanceMode != .off || autoCrop)
+        if needEnhance,
+           let hit = MetalImageEnhancer.shared.cachedResult(
+               cacheKey: source.cacheKey,
+               mode: enhanceMode,
+               strength: enhanceStrength,
+               autoCrop: autoCrop
+           ) {
+            displayImage = hit
+            showRevealAnimation = false
+            return
+        }
+
+        let base: UIImage
+        if let existing = rawImage {
+            base = existing
+        } else if let loaded = await ReaderSourceLoader.loadRaw(source: source, model: model) {
+            guard !Task.isCancelled else { return }
+            rawImage = loaded
+            base = loaded
+        } else {
+            return
+        }
+
+        if !needEnhance {
             displayImage = base
             showRevealAnimation = false
             return
         }
+
         if let hit = MetalImageEnhancer.shared.cachedResult(
             cacheKey: source.cacheKey,
             mode: enhanceMode,
@@ -1240,25 +1524,35 @@ private struct EnhancedReaderPageView: View {
             displayImage = hit
             return
         }
-        try? await Task.sleep(for: .milliseconds(70))
-        guard !Task.isCancelled else { return }
-        let key = source.cacheKey
-        let m = enhanceMode
-        let st = enhanceStrength
-        let c = autoCrop
-        let processed = await Task.detached(priority: .utility) {
-            MetalImageEnhancer.shared.process(image: base, cacheKey: key, mode: m, strength: st, autoCrop: c)
-        }.value
-        guard !Task.isCancelled else { return }
-        withAnimation(.easeInOut(duration: 0.30)) {
-            displayImage = processed
-            showRevealAnimation = true
+
+        if animateReveal {
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
         }
-        try? await Task.sleep(for: .milliseconds(1100))
-        if !Task.isCancelled {
-            withAnimation(.easeOut(duration: 0.3)) {
-                showRevealAnimation = false
+
+        guard let processed = await MetalImageEnhancer.shared.processAsync(
+            image: base,
+            cacheKey: source.cacheKey,
+            mode: enhanceMode,
+            strength: enhanceStrength,
+            autoCrop: autoCrop,
+            highPriority: true
+        ), !Task.isCancelled else { return }
+
+        if animateReveal {
+            withAnimation(.easeInOut(duration: 0.28)) {
+                displayImage = processed
+                showRevealAnimation = true
             }
+            try? await Task.sleep(for: .milliseconds(1000))
+            if !Task.isCancelled {
+                withAnimation(.easeOut(duration: 0.25)) {
+                    showRevealAnimation = false
+                }
+            }
+        } else {
+            // 条漫滚动模式静默无动画替换，绝不触发 LazyVStack 隐式布局动画卡顿
+            displayImage = processed
         }
     }
 }
@@ -1380,16 +1674,16 @@ private struct ZoomableReaderPageView: View {
             displayImage = hit
             return
         }
-        try? await Task.sleep(for: .milliseconds(70))
+        try? await Task.sleep(for: .milliseconds(60))
         guard !Task.isCancelled else { return }
-        let key = source.cacheKey
-        let m = enhanceMode
-        let st = enhanceStrength
-        let c = autoCrop
-        let processed = await Task.detached(priority: .utility) {
-            MetalImageEnhancer.shared.process(image: base, cacheKey: key, mode: m, strength: st, autoCrop: c)
-        }.value
-        guard !Task.isCancelled else { return }
+        guard let processed = await MetalImageEnhancer.shared.processAsync(
+            image: base,
+            cacheKey: source.cacheKey,
+            mode: enhanceMode,
+            strength: enhanceStrength,
+            autoCrop: autoCrop,
+            highPriority: true
+        ), !Task.isCancelled else { return }
         withAnimation(.easeInOut(duration: 0.30)) {
             displayImage = processed
             showRevealAnimation = true
