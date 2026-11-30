@@ -411,37 +411,6 @@ extension PMLAPIClient {
         try await command("clear_finished_inbox_clean_jobs")
     }
 
-    func listInboxCleanRules() async throws -> [InboxCleanRule] {
-        try await command("list_inbox_clean_rules")
-    }
-
-    func saveInboxCleanRule(
-        id: String? = nil,
-        ruleType: String,
-        pattern: String,
-        replacement: String = "",
-        isRegex: Bool = false,
-        maxSizeMb: Double? = nil,
-        enabled: Bool = true,
-        note: String = ""
-    ) async throws -> InboxCleanRule {
-        var args: [String: Any] = [
-            "ruleType": ruleType,
-            "pattern": pattern,
-            "replacement": replacement,
-            "isRegex": isRegex,
-            "enabled": enabled,
-            "note": note,
-        ]
-        if let id, !id.isEmpty { args["id"] = id }
-        if let maxSizeMb, maxSizeMb > 0 { args["maxSizeMb"] = maxSizeMb }
-        return try await command("save_inbox_clean_rule", arguments: args)
-    }
-
-    func deleteInboxCleanRule(id: String) async throws -> DeleteInboxCleanRuleResponse {
-        try await command("delete_inbox_clean_rule", arguments: ["id": id])
-    }
-
     func executeInboxClean(
         itemPath: String,
         trashPaths: [String],

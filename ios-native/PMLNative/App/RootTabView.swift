@@ -803,7 +803,7 @@ struct MagnetSearchView: View {
                                                 .foregroundStyle(.secondary)
                                         }
                                         if let mb = rule.maxSizeMb, rule.ruleType == "junk_delete" {
-                                            Text("≤ \(Int(mb))MB")
+                                            Text("≤ \(mb)MB")
                                                 .font(.caption2)
                                                 .foregroundStyle(.secondary)
                                         }
@@ -811,8 +811,8 @@ struct MagnetSearchView: View {
                                     Text(rule.pattern)
                                         .font(.caption.monospaced())
                                         .lineLimit(2)
-                                    if !rule.note.isEmpty {
-                                        Text(rule.note)
+                                    if let note = rule.note, !note.isEmpty {
+                                        Text(note)
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                     }
@@ -2380,7 +2380,7 @@ struct MagnetSearchView: View {
         rulesError = ""
         defer { rulesSaving = false }
         do {
-            let maxMb = Double(ruleFormMaxSizeMb.trimmingCharacters(in: .whitespacesAndNewlines))
+            let maxMb = UInt64(ruleFormMaxSizeMb.trimmingCharacters(in: .whitespacesAndNewlines))
             _ = try await client.saveInboxCleanRule(
                 ruleType: ruleFormType,
                 pattern: pattern,
@@ -2414,7 +2414,7 @@ struct MagnetSearchView: View {
                 isRegex: rule.isRegex,
                 maxSizeMb: rule.maxSizeMb,
                 enabled: !rule.enabled,
-                note: rule.note
+                note: rule.note ?? ""
             )
             await loadCleanRules()
             await loadInboxOrganizeState(autoScanIfEmpty: false, preserveEdits: false, silent: true)
@@ -2427,7 +2427,7 @@ struct MagnetSearchView: View {
         guard let client = model.apiClient else { return }
         rulesError = ""
         do {
-            _ = try await client.deleteInboxCleanRule(id: rule.id)
+            try await client.deleteInboxCleanRule(id: rule.id)
             await loadCleanRules()
             await loadInboxOrganizeState(autoScanIfEmpty: false, preserveEdits: false, silent: true)
         } catch {

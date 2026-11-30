@@ -1132,23 +1132,6 @@ struct InboxOrganizeState: Decodable {
     let activeCleanCount: Int
 }
 
-struct InboxCleanRule: Decodable, Identifiable, Hashable {
-    let id: String
-    let name: String?
-    let ruleType: String
-    let pattern: String
-    let replacement: String
-    let isRegex: Bool
-    let maxSizeMb: Double?
-    let enabled: Bool
-    let note: String
-    let createdAt: Int64
-}
-
-struct DeleteInboxCleanRuleResponse: Decodable {
-    let ok: Bool
-}
-
 struct InboxScanResponse: Decodable {
     let inboxPath: String
     let trashPath: String
