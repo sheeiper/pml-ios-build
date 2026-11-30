@@ -1420,7 +1420,11 @@ pub fn save_movie_translate_config(app: &crate::AppHandle, cfg: &MovieTranslateC
     Ok(())
 }
 
-async fn translate_batch_via_llm(cfg: &MovieTranslateConfig, texts: &[String]) -> Result<Vec<Option<String>>, String> {
+async fn translate_batch_via_llm(
+    cfg: &MovieTranslateConfig,
+    texts: &[String],
+    domain: &str,
+) -> Result<Vec<Option<String>>, String> {
     let key = cfg.api_key.trim();
     if key.is_empty() {
         return Err("未配置大模型 API Key".to_string());
@@ -1444,17 +1448,26 @@ async fn translate_batch_via_llm(cfg: &MovieTranslateConfig, texts: &[String]) -
         .enumerate()
         .map(|(i, t)| serde_json::json!({ "i": i, "t": t }))
         .collect();
-    let prompt = format!(
-        "将下列日文影片标题翻译为自然流畅的简体中文，保留人名、品牌与关键意象，勿输出解释，仅返回严格 JSON 数组，每项形如 {{\"i\":0,\"t\":\"译文\"}}：\n{}",
-        serde_json::to_string(&numbered_input).unwrap_or_default()
-    );
+    let (system_prompt, instructions) = if domain == "comic" {
+        (
+            "你是漫画与同人志标题翻译助手，擅长将多语种标题译为简体中文，仅输出严格 JSON 数组。",
+            r#"将下列日文、英文、韩文等外语漫画或同人志标题翻译为自然流畅的简体中文。保留原作者姓名、系列名及其关联、卷号和上下册等分册信息。原文已是自然中文时尽量保持原样。仅返回严格 JSON 数组，不要附加解释或代码围栏。每项形如 {"i":0,"t":"译文"}，逐项保留原输入的索引和顺序，不得遗漏或新增索引："#,
+        )
+    } else {
+        (
+            "你是精准的日中标题翻译助手，仅输出 JSON 数组。",
+            r#"将下列日文影片标题翻译为自然流畅的简体中文，保留人名、品牌与关键意象，勿输出解释，仅返回严格 JSON 数组，每项形如 {"i":0,"t":"译文"}："#,
+        )
+    };
+    let input = serde_json::to_string(&numbered_input).unwrap_or_default();
+    let prompt = format!("{instructions}\n{input}");
 
     let client = shared_http_client()?;
     let body = serde_json::json!({
         "model": model,
         "temperature": 0.2,
         "messages": [
-            { "role": "system", "content": "你是精准的日中标题翻译助手，仅输出 JSON 数组。" },
+            { "role": "system", "content": system_prompt },
             { "role": "user", "content": prompt }
         ]
     });
@@ -1524,11 +1537,25 @@ async fn translate_one_via_google(client: &Client, text: &str) -> Option<String>
     if clean.is_empty() { None } else { Some(clean) }
 }
 
-async fn translate_one_via_mymemory(client: &Client, text: &str) -> Option<String> {
+fn comic_mymemory_langpair(text: &str) -> &'static str {
+    if text.chars().any(|ch| {
+        matches!(ch, '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}' | '\u{FF66}'..='\u{FF9D}')
+    }) {
+        "ja|zh-CN"
+    } else if text.chars().any(|ch| matches!(ch, '\u{AC00}'..='\u{D7AF}')) {
+        "ko|zh-CN"
+    } else if text.chars().any(|ch| ch.is_ascii_alphabetic()) {
+        "en|zh-CN"
+    } else {
+        "ja|zh-CN"
+    }
+}
+
+async fn translate_one_via_mymemory(client: &Client, text: &str, langpair: &str) -> Option<String> {
     let mut url = reqwest::Url::parse("https://api.mymemory.translated.net/get").ok()?;
     url.query_pairs_mut()
         .append_pair("q", text)
-        .append_pair("langpair", "ja|zh-CN");
+        .append_pair("langpair", langpair);
     let resp = client.get(url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
@@ -1579,7 +1606,7 @@ pub async fn test_movie_translate_engine(cfg: &MovieTranslateConfig) -> Translat
         }
         match tokio::time::timeout(
             Duration::from_secs(10),
-            translate_batch_via_llm(cfg, &[sample_input.clone()]),
+            translate_batch_via_llm(cfg, &[sample_input.clone()], "movie"),
         )
         .await
         {
@@ -1605,7 +1632,10 @@ pub async fn test_movie_translate_engine(cfg: &MovieTranslateConfig) -> Translat
 
     let mymemory_fut = async {
         let Some(ref c) = probe_client else { return None; };
-        tokio::time::timeout(Duration::from_secs(5), translate_one_via_mymemory(c, &sample_input))
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            translate_one_via_mymemory(c, &sample_input, "ja|zh-CN"),
+        )
             .await
             .ok()
             .flatten()
@@ -1675,6 +1705,14 @@ pub async fn translate_titles_with_fallback(
     cfg: &MovieTranslateConfig,
     texts: &[String],
 ) -> Result<(Vec<String>, String), String> {
+    translate_titles_with_domain(cfg, texts, "movie").await
+}
+
+pub async fn translate_titles_with_domain(
+    cfg: &MovieTranslateConfig,
+    texts: &[String],
+    domain: &str,
+) -> Result<(Vec<String>, String), String> {
     if texts.is_empty() {
         return Ok((Vec::new(), "none".to_string()));
     }
@@ -1682,7 +1720,7 @@ pub async fn translate_titles_with_fallback(
     let mut engines: Vec<&'static str> = Vec::new();
 
     if !cfg.api_key.trim().is_empty() {
-        if let Ok(llm_out) = translate_batch_via_llm(cfg, texts).await {
+        if let Ok(llm_out) = translate_batch_via_llm(cfg, texts, domain).await {
             if llm_out.iter().any(|x| x.is_some()) {
                 engines.push("LLM");
             }
@@ -1711,7 +1749,12 @@ pub async fn translate_titles_with_fallback(
                 if let Some(g) = translate_one_via_google(&c, &text).await {
                     return (idx, Some(g), "google");
                 }
-                if let Some(m) = translate_one_via_mymemory(&c, &text).await {
+                let langpair = if domain == "comic" {
+                    comic_mymemory_langpair(&text)
+                } else {
+                    "ja|zh-CN"
+                };
+                if let Some(m) = translate_one_via_mymemory(&c, &text, langpair).await {
                     return (idx, Some(m), "mymemory");
                 }
                 (idx, None, "")
@@ -1749,6 +1792,15 @@ pub async fn translate_titles_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comic_mymemory_langpair_prefers_kana_then_hangul_then_ascii() {
+        assert_eq!(comic_mymemory_langpair("A 海の本"), "ja|zh-CN");
+        assert_eq!(comic_mymemory_langpair("A カモメ 만화"), "ja|zh-CN");
+        assert_eq!(comic_mymemory_langpair("A 만화"), "ko|zh-CN");
+        assert_eq!(comic_mymemory_langpair("Book 2"), "en|zh-CN");
+        assert_eq!(comic_mymemory_langpair("山海"), "ja|zh-CN");
+    }
 
     #[test]
     fn standard_jav_codes_strip_maker_and_dmm_prefixes() {

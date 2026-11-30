@@ -28,6 +28,7 @@ fn stable_hash(key: &str) -> String {
 pub struct ComicWorkItem {
     pub id: String,
     pub title: String,
+    pub translated_title: Option<String>,
     pub authors: Vec<String>,
     pub circle: Option<String>,
     pub parody: Option<String>,
@@ -281,32 +282,43 @@ pub fn ensure_comic_library_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("初始化漫画库表结构失败：{e}"))?;
 
     // Additive column migrations on comic_works & comic_external_meta
-    let ensure_col = |table: &str, col: &str, def: &str| {
-        let mut found = false;
-        if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) {
-            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
-                for c in rows.flatten() {
-                    if c == col {
-                        found = true;
-                    }
-                }
-            }
+    let ensure_col = |table: &str, col: &str, def: &str| -> Result<(), String> {
+        let found: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE)",
+                params![table, col],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if found {
+            return Ok(());
         }
-        if !found {
-            let _ = conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), []);
+        match conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), []) {
+            Ok(_) => Ok(()),
+            // Another connection may have added the column since the schema check.
+            Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+                if message == format!("duplicate column name: {col}") => Ok(()),
+            Err(e) => Err(e.to_string()),
         }
     };
-    ensure_col("comic_works", "rating", "REAL");
-    ensure_col("comic_works", "category", "TEXT NOT NULL DEFAULT ''");
-    ensure_col("comic_works", "published_at", "TEXT");
-    ensure_col("comic_works", "cover_page_index", "INTEGER NOT NULL DEFAULT 0");
-    ensure_col("comic_external_meta", "published_at", "TEXT");
+    ensure_col("comic_works", "rating", "REAL")?;
+    ensure_col("comic_works", "category", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_col("comic_works", "published_at", "TEXT")?;
+    ensure_col("comic_works", "cover_page_index", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_col("comic_works", "translated_title", "TEXT")?;
+    ensure_col("comic_external_meta", "published_at", "TEXT")?;
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS comic_cover_overrides (
             work_id TEXT PRIMARY KEY,
             cover_asset_id TEXT NOT NULL,
             cover_page_index INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS comic_title_overrides (
+            work_id TEXT PRIMARY KEY,
+            translated_title TEXT NOT NULL,
+            engine TEXT NOT NULL DEFAULT '',
             updated_at INTEGER NOT NULL
         );
         "#,
@@ -1706,6 +1718,13 @@ pub fn rebuild_comic_library_with_conn(conn: &mut Connection) -> Result<ComicLib
          WHERE EXISTS (SELECT 1 FROM comic_cover_overrides o WHERE o.work_id = comic_works.id)",
         [],
     );
+    tx.execute(
+        "UPDATE comic_works SET translated_title = (
+            SELECT o.translated_title FROM comic_title_overrides o WHERE o.work_id = comic_works.id
+         ) WHERE id IN (SELECT work_id FROM comic_title_overrides)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
 
     tx.commit().map_err(|e| e.to_string())?;
     get_comic_library_stats_with_conn(conn)
@@ -1751,6 +1770,82 @@ pub fn set_comic_work_cover(app: &AppHandle, req: SetComicCoverRequest) -> Resul
         .map_err(|e| e.to_string())
 }
 
+pub fn set_comic_translated_title(
+    app: &AppHandle,
+    work_id: &str,
+    translated_title: Option<&str>,
+    engine: &str,
+) -> Result<Option<String>, String> {
+    four_domains::ensure_v2(app)?;
+    let mut conn = four_domains::open_v2(app)?;
+    ensure_comic_library_schema(&conn)?;
+    let translated_title = translated_title.map(str::trim).filter(|title| !title.is_empty());
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    if let Some(title) = translated_title {
+        tx.execute(
+            "INSERT INTO comic_title_overrides (work_id, translated_title, engine, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(work_id) DO UPDATE SET
+                translated_title = excluded.translated_title,
+                engine = excluded.engine,
+                updated_at = excluded.updated_at",
+            params![work_id, title, engine, now()],
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        tx.execute("DELETE FROM comic_title_overrides WHERE work_id = ?1", [work_id])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.execute(
+        "UPDATE comic_works SET translated_title = ?1 WHERE id = ?2",
+        params![translated_title, work_id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(translated_title.map(str::to_owned))
+}
+
+pub fn get_comic_work_title(app: &AppHandle, work_id: &str) -> Result<(String, Option<String>), String> {
+    four_domains::ensure_v2(app)?;
+    let conn = four_domains::open_v2(app)?;
+    ensure_comic_library_schema(&conn)?;
+    conn.query_row(
+        "SELECT title, translated_title FROM comic_works WHERE id = ?1",
+        [work_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| format!("未找到漫画作品：{work_id}"))
+}
+
+pub fn get_comic_works_titles_batch(
+    app: &AppHandle,
+    work_ids: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    if work_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    four_domains::ensure_v2(app)?;
+    let conn = four_domains::open_v2(app)?;
+    ensure_comic_library_schema(&conn)?;
+    let ids_json = serde_json::to_string(work_ids).map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT w.id, w.title
+             FROM json_each(?1) AS requested
+             JOIN comic_works w ON w.id = requested.value
+             ORDER BY requested.key",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([ids_json], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+}
+
 // ============================================================================
 // Query / Stats / Authors / Detail APIs
 // ============================================================================
@@ -1762,6 +1857,7 @@ fn map_work_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ComicWorkItem> {
     Ok(ComicWorkItem {
         id: row.get(0)?,
         title: row.get(1)?,
+        translated_title: row.get(25)?,
         authors: serde_json::from_str(&authors_raw).unwrap_or_default(),
         circle: row.get(4)?,
         parody: row.get(5)?,
@@ -1926,7 +2022,7 @@ pub fn list_continue_reading_comics(app: &AppHandle, limit: Option<i64>) -> Resu
     Ok(items)
 }
 
-const WORK_SELECT_COLS: &str = "id, title, raw_title, authors_json, circle, parody, event_tag, translators_json, tags_json, language, is_uncensored, is_full_color, is_dl, is_ongoing, cover_asset_id, cover_is_archive, volume_count, total_bytes, source, summary, updated_at, rating, category, published_at, cover_page_index";
+const WORK_SELECT_COLS: &str = "id, title, raw_title, authors_json, circle, parody, event_tag, translators_json, tags_json, language, is_uncensored, is_full_color, is_dl, is_ongoing, cover_asset_id, cover_is_archive, volume_count, total_bytes, source, summary, updated_at, rating, category, published_at, cover_page_index, translated_title";
 
 fn load_work_pages_map(conn: &Connection) -> HashMap<String, i64> {
     let mut map = HashMap::new();
@@ -2125,7 +2221,12 @@ pub fn query_comic_library(app: &AppHandle, req: QueryComicLibraryRequest) -> Re
                 item.translators.join(" ")
             )
             .to_lowercase();
-            if !hay.contains(&q_lower) {
+            if !hay.contains(&q_lower)
+                && !item
+                    .translated_title
+                    .as_deref()
+                    .is_some_and(|title| title.to_lowercase().contains(&q_lower))
+            {
                 continue;
             }
         }
@@ -2388,9 +2489,8 @@ mod tests {
         assert_eq!(parse_asset_added_ts(0, Some("not-a-date"), 999), 999);
     }
 
-    #[test]
-    fn rebuild_preserves_asset_added_timestamps_for_newest_sort() {
-        let mut conn = Connection::open_in_memory().unwrap();
+    fn rebuild_test_connection() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE domain_roots (domain TEXT, remote_path TEXT);
              INSERT INTO domain_roots VALUES ('comics', '/comics');
@@ -2409,7 +2509,12 @@ mod tests {
              CREATE TABLE comic_pages (archive_asset_id TEXT, page_index INTEGER, entry_name TEXT, uncompressed_size INTEGER);",
         )
         .unwrap();
+        conn
+    }
 
+    #[test]
+    fn rebuild_preserves_asset_added_timestamps_for_newest_sort() {
+        let mut conn = rebuild_test_connection();
         conn.execute(
             "INSERT INTO assets VALUES ('a1', 'OldBook.zip', '/comics/OldBook.zip', '/comics', 'comicArchive', 1000, 1700000100, NULL, 0)",
             [],
@@ -2441,5 +2546,29 @@ mod tests {
         assert_eq!(ordered[0].0, "MidBook");
         assert_eq!(ordered[1], ("NewBook".to_string(), 1_700_000_900));
         assert_eq!(ordered[2], ("OldBook".to_string(), 1_700_000_100));
+    }
+
+    #[test]
+    fn rebuild_restores_translated_title_from_override() {
+        let mut conn = rebuild_test_connection();
+        conn.execute(
+            "INSERT INTO assets VALUES ('a1', 'Reef.zip', '/comics/Reef.zip', '/comics', 'comicArchive', 1000, 1700000100, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        rebuild_comic_library_with_conn(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO comic_title_overrides (work_id, translated_title, engine, updated_at)
+             SELECT id, '珊瑚礁', 'manual', 1700000200 FROM comic_works WHERE title = 'Reef'",
+            [],
+        )
+        .unwrap();
+
+        rebuild_comic_library_with_conn(&mut conn).unwrap();
+        let sql = format!("SELECT {WORK_SELECT_COLS} FROM comic_works");
+        let work = conn.query_row(&sql, [], map_work_row).unwrap();
+        assert_eq!(work.title, "Reef");
+        assert_eq!(work.translated_title.as_deref(), Some("珊瑚礁"));
+        assert_eq!(serde_json::to_value(work).unwrap()["translatedTitle"], "珊瑚礁");
     }
 }

@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -99,6 +100,138 @@ fn is_archive_name(name: &str) -> bool {
         || lower.ends_with(".pdf")
 }
 
+fn trim_media_wrappers(mut name: &str) -> &str {
+    const BRACKETS: [(char, char); 9] = [
+        ('[', ']'),
+        ('【', '】'),
+        ('「', '」'),
+        ('『', '』'),
+        ('(', ')'),
+        ('（', '）'),
+        ('［', '］'),
+        ('{', '}'),
+        ('〔', '〕'),
+    ];
+    loop {
+        name = name.trim();
+        let outer = BRACKETS.iter().find_map(|&(open, close)| {
+            let inner = name.strip_prefix(open)?.strip_suffix(close)?;
+            let mut depth = 1;
+            for ch in inner.chars() {
+                if ch == open {
+                    depth += 1;
+                } else if ch == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return None;
+                    }
+                }
+            }
+            (depth == 1).then_some(inner)
+        });
+        match outer {
+            Some(inner) => name = inner,
+            None => return name,
+        }
+    }
+}
+
+fn is_random_media_code(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() < 8
+        || !bytes.iter().all(u8::is_ascii_alphanumeric)
+        || !bytes.iter().any(u8::is_ascii_alphabetic)
+        || !bytes.iter().any(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let transitions = bytes
+        .windows(2)
+        .filter(|pair| pair[0].is_ascii_alphabetic() != pair[1].is_ascii_alphabetic())
+        .count();
+    if transitions >= 2 {
+        return true;
+    }
+    let digit_suffix = bytes
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let prefix = &bytes[..bytes.len() - digit_suffix];
+    bytes.len() >= 10
+        && digit_suffix >= 4
+        && prefix.len() >= 7
+        && (prefix
+            .iter()
+            .all(|b| !b"aeiou".contains(&b.to_ascii_lowercase()))
+            || prefix
+                .iter()
+                .filter(|b| b"qxzj".contains(&b.to_ascii_lowercase()))
+                .count() >= 2)
+}
+
+fn is_noise_wrapper_dir(name: &str) -> bool {
+    let name = trim_media_wrappers(name).to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "视图"
+            | "p"
+            | "v"
+            | "图片"
+            | "视频"
+            | "photo"
+            | "photos"
+            | "pic"
+            | "pics"
+            | "picture"
+            | "pictures"
+            | "image"
+            | "images"
+            | "video"
+            | "videos"
+            | "img"
+            | "imgs"
+            | "media"
+            | "视频分段"
+            | "单独文件夹"
+            | "新建文件夹"
+            | "有日期"
+            | "原档"
+            | "无水印"
+            | "正片"
+            | "预告"
+            | "花絮"
+            | "合集"
+            | "整合"
+            | "资源"
+            | "打包"
+            | "福利"
+            | "直播"
+    ) || name.bytes().all(|b| b.is_ascii_digit())
+        || (name.len() == 1 && name.as_bytes()[0].is_ascii_alphabetic())
+        || name.starts_with("www.")
+        || name.starts_with('@')
+        || is_random_media_code(&name)
+}
+
+fn is_meaningless_media_stem(stem: &str) -> bool {
+    let stem = trim_media_wrappers(stem).to_ascii_lowercase();
+    let sequence = |name: &str| {
+        name.chars().any(|c| c.is_ascii_digit())
+            && name.chars().all(|c| {
+                c.is_ascii_digit() || c.is_whitespace() || "_-.:()（）[]年月日".contains(c)
+            })
+    };
+    stem.is_empty()
+        || sequence(&stem)
+        || is_random_media_code(&stem)
+        || [
+            "vid", "video", "img", "image", "pic", "photo", "dsc", "dscf", "mvi", "mov", "pxl",
+        ]
+        .iter()
+        .any(|prefix| stem.strip_prefix(prefix).is_some_and(sequence))
+}
+
 fn strip_extension(name: &str) -> String {
     if let Some((stem, ext)) = name.rsplit_once('.') {
         if !stem.is_empty() && ext.len() <= 5 {
@@ -170,6 +303,12 @@ pub(crate) fn ensure_module_schema(conn: &Connection) -> Result<(), String> {
         );
         CREATE INDEX IF NOT EXISTS idx_collection_albums_channel
             ON collection_albums(channel, item_count DESC);
+
+        CREATE TABLE IF NOT EXISTS collection_cover_overrides (
+            album_id TEXT PRIMARY KEY,
+            cover_asset_id TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS collection_items (
             asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
@@ -731,12 +870,13 @@ fn rebuild_creators_index(
             continue;
         };
         let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-        // Expect at least: studio / author / file (len >= 3)
-        if parts.len() < 3 {
-            continue;
-        }
-        let studio_name = clean_bracket_name(parts[0]);
-        let author_name = clean_bracket_name(parts[1]);
+        let (studio_name, author_name) = match parts.as_slice() {
+            [author, _file] => ("未分厂牌".to_string(), clean_bracket_name(author)),
+            [studio, author, ..] if parts.len() >= 3 => {
+                (clean_bracket_name(studio), clean_bracket_name(author))
+            }
+            _ => continue,
+        };
         if studio_name.is_empty() || author_name.is_empty() {
             continue;
         }
@@ -799,7 +939,7 @@ fn rebuild_collections_index(
                 "SELECT id, remote_path, media_type, size_bytes, thumbnail_asset_id
                  FROM assets
                  WHERE module_id = ?1 AND missing = 0
-                 ORDER BY remote_path ASC",
+                 ORDER BY remote_path ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -894,7 +1034,8 @@ fn rebuild_collections_index(
         tx.execute(
             "INSERT INTO collection_albums
              (id, channel, name, remote_path, is_direct, cover_asset_id, item_count, video_count, image_count, total_bytes, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+                     ?7, ?8, ?9, ?10, ?11)",
             params![
                 agg.id,
                 agg.channel,
@@ -921,6 +1062,25 @@ fn rebuild_collections_index(
         )
         .map_err(|e| e.to_string())?;
     }
+
+    tx.execute(
+        "UPDATE collection_albums
+         SET cover_asset_id = (
+             SELECT o.cover_asset_id FROM collection_cover_overrides o
+             WHERE o.album_id = collection_albums.id
+         ), updated_at = ?1
+         WHERE EXISTS (
+             SELECT 1 FROM collection_cover_overrides o
+             WHERE o.album_id = collection_albums.id
+               AND EXISTS (
+                   SELECT 1 FROM collection_items ci JOIN assets a ON a.id = ci.asset_id
+                   WHERE ci.album_id = collection_albums.id AND a.missing = 0
+                     AND (a.id = o.cover_asset_id OR a.thumbnail_asset_id = o.cover_asset_id)
+               )
+         )",
+        params![ts],
+    )
+    .map_err(|e| e.to_string())?;
 
     Ok((album_count, item_count))
 }
@@ -2289,6 +2449,141 @@ pub struct CollectionItemsPage {
     pub total: i64,
 }
 
+fn collection_album_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CollectionAlbumV2> {
+    Ok(CollectionAlbumV2 {
+        id: r.get(0)?,
+        channel: r.get(1)?,
+        name: r.get(2)?,
+        remote_path: r.get(3)?,
+        is_direct: r.get::<_, i64>(4)? != 0,
+        cover_asset_id: r.get(5)?,
+        preview_asset_ids: Vec::new(),
+        item_count: r.get(6)?,
+        video_count: r.get(7)?,
+        image_count: r.get(8)?,
+        total_bytes: r.get(9)?,
+        updated_at: r.get(10)?,
+    })
+}
+
+fn load_collection_album(conn: &Connection, album_id: &str) -> Result<CollectionAlbumV2, String> {
+    conn.query_row(
+        "SELECT id, channel, name, remote_path, is_direct, cover_asset_id,
+                item_count, video_count, image_count, total_bytes, updated_at
+         FROM collection_albums WHERE id = ?1",
+        params![album_id],
+        collection_album_from_row,
+    )
+    .optional()
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| format!("未找到合集：{album_id}"))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCollectionCoverRequest {
+    pub album_id: String,
+    pub asset_id: Option<String>,
+}
+
+pub fn set_collection_cover(
+    app: &AppHandle,
+    album_id: &str,
+    asset_id: Option<&str>,
+) -> Result<CollectionAlbumV2, String> {
+    four_domains::ensure_v2(app)?;
+    let mut conn = four_domains::open_v2(app)?;
+    set_collection_cover_with_conn(&mut conn, album_id, asset_id)
+}
+
+fn set_collection_cover_with_conn(
+    conn: &mut Connection,
+    album_id: &str,
+    asset_id: Option<&str>,
+) -> Result<CollectionAlbumV2, String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let album_id = album_id.trim();
+    let mut album = load_collection_album(&tx, album_id)?;
+    let updated_at = now();
+    let cover = if let Some(asset_id) = asset_id.map(str::trim).filter(|id| !id.is_empty()) {
+        let belongs_to_album: bool = tx
+            .query_row(
+                "SELECT EXISTS (
+                 SELECT 1 FROM collection_items ci JOIN assets a ON a.id = ci.asset_id
+                 WHERE ci.album_id = ?1 AND a.missing = 0
+                   AND ((a.id = ?2 AND a.media_type IN ('image', 'video'))
+                        OR a.thumbnail_asset_id = ?2)
+             )",
+                params![album_id, asset_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !belongs_to_album {
+            return Err(format!("未找到该合集的封面资源：{asset_id}"));
+        }
+        tx.execute(
+            "INSERT INTO collection_cover_overrides (album_id, cover_asset_id, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(album_id) DO UPDATE SET
+                 cover_asset_id = excluded.cover_asset_id, updated_at = excluded.updated_at",
+            params![album_id, asset_id, updated_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Some(asset_id.to_string())
+    } else {
+        tx.execute(
+            "DELETE FROM collection_cover_overrides WHERE album_id = ?1",
+            params![album_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.query_row(
+            "SELECT COALESCE(a.thumbnail_asset_id, a.id)
+             FROM collection_items ci JOIN assets a ON a.id = ci.asset_id
+             WHERE ci.album_id = ?1 AND a.missing = 0
+             ORDER BY (a.media_type = 'video') DESC, a.remote_path ASC, a.id ASC LIMIT 1",
+            params![album_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+    };
+    tx.execute(
+        "UPDATE collection_albums SET cover_asset_id = ?1, updated_at = ?2 WHERE id = ?3",
+        params![cover, updated_at, album_id],
+    )
+    .map_err(|e| e.to_string())?;
+    album.cover_asset_id = cover;
+    album.updated_at = updated_at;
+    album.preview_asset_ids = collection_preview_ids(&mut collection_preview_stmt(&tx)?, album_id)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(album)
+}
+
+fn collection_preview_stmt(conn: &Connection) -> Result<rusqlite::Statement<'_>, String> {
+    conn.prepare(
+        "SELECT COALESCE(a.thumbnail_asset_id, a.id)
+         FROM collection_items ci
+         CROSS JOIN assets a ON a.id = ci.asset_id
+         WHERE ci.album_id = ?1 AND a.missing = 0
+         ORDER BY CASE WHEN a.media_type = 'video' THEN 0 ELSE 1 END ASC, a.id ASC
+         LIMIT 4",
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn collection_preview_ids(
+    stmt: &mut rusqlite::Statement<'_>,
+    album_id: &str,
+) -> Result<Vec<String>, String> {
+    let rows = stmt
+        .query_map(params![album_id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(|e| e.to_string())
+}
+
 pub fn list_collection_channels(app: &AppHandle) -> Result<Vec<CollectionChannelStat>, String> {
     four_domains::ensure_v2(app)?;
     let conn = four_domains::open_v2(app)?;
@@ -2380,22 +2675,7 @@ pub fn list_collection_albums(
 
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(refs.as_slice(), |r| {
-            Ok(CollectionAlbumV2 {
-                id: r.get(0)?,
-                channel: r.get(1)?,
-                name: r.get(2)?,
-                remote_path: r.get(3)?,
-                is_direct: r.get::<_, i64>(4)? != 0,
-                cover_asset_id: r.get(5)?,
-                preview_asset_ids: Vec::new(),
-                item_count: r.get(6)?,
-                video_count: r.get(7)?,
-                image_count: r.get(8)?,
-                total_bytes: r.get(9)?,
-                updated_at: r.get(10)?,
-            })
-        })
+        .query_map(refs.as_slice(), collection_album_from_row)
         .map_err(|e| e.to_string())?;
 
     let mut albums = Vec::new();
@@ -2404,24 +2684,10 @@ pub fn list_collection_albums(
     }
 
     // Fetch up to 4 preview thumbnails per album using indexed lookup on collection_items(album_id).
-    let mut prev_stmt = conn
-        .prepare(
-            "SELECT COALESCE(a.thumbnail_asset_id, a.id)
-             FROM collection_items ci
-             CROSS JOIN assets a ON a.id = ci.asset_id
-             WHERE ci.album_id = ?1 AND a.missing = 0
-             ORDER BY CASE WHEN a.media_type = 'video' THEN 0 ELSE 1 END ASC, a.id ASC
-             LIMIT 4",
-        )
-        .map_err(|e| e.to_string())?;
+    let mut prev_stmt = collection_preview_stmt(&conn)?;
 
     for alb in &mut albums {
-        let ids: Vec<String> = prev_stmt
-            .query_map(params![&alb.id], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .collect();
-        alb.preview_asset_ids = ids;
+        alb.preview_asset_ids = collection_preview_ids(&mut prev_stmt, &alb.id)?;
     }
 
     Ok(CollectionAlbumsPage { albums, total })
@@ -2816,6 +3082,532 @@ pub fn get_gallery_set_items(
     Ok(out)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartWorkMediaItem {
+    pub asset_id: String,
+    pub name: String,
+    pub display_title: String,
+    pub remote_path: String,
+    pub media_type: String,
+    pub size_bytes: i64,
+    pub duration_sec: Option<f64>,
+    pub thumbnail_asset_id: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartWorkItem {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub group_name: Option<String>,
+    pub studio_name: Option<String>,
+    pub folder_path: String,
+    pub video_count: i64,
+    pub image_count: i64,
+    pub total_size_bytes: i64,
+    pub latest_updated_at: i64,
+    pub cover_asset_id: Option<String>,
+    pub preview_asset_ids: Vec<String>,
+    pub primary_video: Option<SmartWorkMediaItem>,
+    pub videos: Vec<SmartWorkMediaItem>,
+    pub images: Vec<SmartWorkMediaItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartWorkGroupCount {
+    pub name: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartWorksStats {
+    pub total_works: i64,
+    pub single_video_count: i64,
+    pub album_count: i64,
+    pub total_video_count: i64,
+    pub total_image_count: i64,
+    pub archive_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartWorksPage {
+    pub items: Vec<SmartWorkItem>,
+    pub total: i64,
+    pub has_more: bool,
+    pub groups: Vec<SmartWorkGroupCount>,
+    pub archives: Vec<SmartWorkMediaItem>,
+    pub all_videos: Vec<SmartWorkMediaItem>,
+    pub stats: SmartWorksStats,
+}
+
+#[derive(Default, Deserialize)]
+pub struct SmartWorksOptions {
+    filter: Option<String>,
+    group: Option<String>,
+    q: Option<String>,
+    sort: Option<String>,
+    offset: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowseCreatorWorksRequest {
+    pub author_id: String,
+    pub studio: Option<String>,
+    #[serde(flatten)]
+    pub options: SmartWorksOptions,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowseCollectionWorksRequest {
+    pub album_id: Option<String>,
+    pub channel: Option<String>,
+    #[serde(flatten)]
+    pub options: SmartWorksOptions,
+}
+
+struct SmartWorkSource {
+    root: String,
+    studio_name: Option<String>,
+    media: SmartWorkMediaItem,
+}
+
+fn natural_media_name_cmp(mut left: &str, mut right: &str) -> Ordering {
+    while let (Some(a), Some(b)) = (left.chars().next(), right.chars().next()) {
+        if a.is_ascii_digit() && b.is_ascii_digit() {
+            let a_len = left.bytes().take_while(u8::is_ascii_digit).count();
+            let b_len = right.bytes().take_while(u8::is_ascii_digit).count();
+            let a_digits = left[..a_len].trim_start_matches('0');
+            let b_digits = right[..b_len].trim_start_matches('0');
+            let order = a_digits
+                .len()
+                .cmp(&b_digits.len())
+                .then_with(|| a_digits.cmp(b_digits));
+            if order != Ordering::Equal {
+                return order;
+            }
+            left = &left[a_len..];
+            right = &right[b_len..];
+        } else {
+            let order = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
+            if order != Ordering::Equal {
+                return order;
+            }
+            left = &left[a.len_utf8()..];
+            right = &right[b.len_utf8()..];
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+fn smart_media_cmp(a: &SmartWorkMediaItem, b: &SmartWorkMediaItem) -> Ordering {
+    natural_media_name_cmp(&a.name, &b.name)
+        .then_with(|| a.remote_path.cmp(&b.remote_path))
+        .then_with(|| a.asset_id.cmp(&b.asset_id))
+}
+
+fn remote_parent(remote_path: &str) -> &str {
+    remote_path.rsplit_once('/').map_or(
+        remote_path,
+        |(parent, _)| {
+            if parent.is_empty() {
+                "/"
+            } else {
+                parent
+            }
+        },
+    )
+}
+
+/// Find the closest semantic directory and the outermost semantic ancestor inside the scope.
+fn smart_work_dirs<'a>(root: &str, remote_path: &'a str) -> (Option<&'a str>, Option<&'a str>) {
+    let Some(relative_path) = remote_path
+        .strip_prefix(root.trim_end_matches('/'))
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return (None, None);
+    };
+    let Some((mut parent, _)) = relative_path.rsplit_once('/') else {
+        return (None, None);
+    };
+    let (mut owner, mut group, mut numeric_fallback) = (None, None, None);
+    while !parent.is_empty() {
+        let (higher, name) = parent.rsplit_once('/').unwrap_or(("", parent));
+        if !is_noise_wrapper_dir(name) {
+            if owner.is_none() {
+                owner = Some(parent);
+            } else {
+                group = Some(trim_media_wrappers(name));
+            }
+        } else if numeric_fallback.is_none() {
+            let name = trim_media_wrappers(name);
+            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+                numeric_fallback = Some(parent);
+            }
+        }
+        parent = higher;
+    }
+    (owner.or(numeric_fallback), group)
+}
+
+fn build_smart_works_page(
+    entries: Vec<SmartWorkSource>,
+    options: SmartWorksOptions,
+) -> SmartWorksPage {
+    let group = options.group.as_deref().filter(|s| !s.is_empty());
+    let query = options.q.as_deref().unwrap_or("").trim().to_lowercase();
+    let matches_query = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
+    let mut archives = Vec::new();
+    let mut buckets: HashMap<String, SmartWorkItem> = HashMap::new();
+
+    for SmartWorkSource {
+        root,
+        studio_name,
+        media,
+    } in entries
+    {
+        let (owner, group_name) = smart_work_dirs(&root, &media.remote_path);
+        if media.media_type == "comicArchive" || is_archive_name(&media.name) {
+            if group.is_none_or(|selected| group_name == Some(selected))
+                && (matches_query(&media.name) || group_name.is_some_and(matches_query))
+            {
+                archives.push(media);
+            }
+            continue;
+        }
+        let is_video = media.media_type == "video";
+        if !is_video && media.media_type != "image" {
+            continue;
+        }
+
+        let (id, title, folder_path) = if let Some(owner) = owner {
+            let folder_path = format!("{}/{owner}", root.trim_end_matches('/'));
+            let name = owner.rsplit('/').next().unwrap_or(owner);
+            (
+                stable_id("work-folder", &folder_path),
+                trim_media_wrappers(name).to_string(),
+                folder_path,
+            )
+        } else if is_video {
+            let id = stable_id("work-file", &media.asset_id);
+            (
+                id,
+                media.display_title.clone(),
+                remote_parent(&media.remote_path).to_string(),
+            )
+        } else {
+            (
+                stable_id("work-images", &root),
+                "直属图集".to_string(),
+                root,
+            )
+        };
+        let bucket = buckets.entry(id.clone()).or_insert_with(|| SmartWorkItem {
+            id,
+            kind: "album".to_string(),
+            title,
+            group_name: group_name.map(str::to_string),
+            studio_name,
+            folder_path,
+            video_count: 0,
+            image_count: 0,
+            total_size_bytes: 0,
+            latest_updated_at: media.updated_at,
+            cover_asset_id: None,
+            preview_asset_ids: Vec::new(),
+            primary_video: None,
+            videos: Vec::new(),
+            images: Vec::new(),
+        });
+        bucket.total_size_bytes += media.size_bytes;
+        bucket.latest_updated_at = bucket.latest_updated_at.max(media.updated_at);
+        if is_video {
+            bucket.videos.push(media);
+        } else {
+            bucket.images.push(media);
+        }
+    }
+
+    let mut groups = HashMap::<String, i64>::new();
+    let mut works = Vec::new();
+    let mut stats = SmartWorksStats {
+        archive_count: archives.len() as i64,
+        ..Default::default()
+    };
+    for mut work in buckets.into_values() {
+        work.video_count = work.videos.len() as i64;
+        work.image_count = work.images.len() as i64;
+        let single_video = work.video_count == 1 && work.image_count <= 3;
+        if single_video {
+            work.kind = "video".to_string();
+            let video = &work.videos[0];
+            if !is_meaningless_media_stem(&video.display_title) {
+                work.title.clone_from(&video.display_title);
+            }
+        }
+        let matches_kind = match options.filter.as_deref() {
+            Some("video") => single_video,
+            Some("album") => !single_video,
+            Some("image") => work.image_count > 0,
+            _ => true,
+        };
+        if !matches_kind
+            || !(matches_query(&work.title)
+                || work.group_name.as_deref().is_some_and(matches_query)
+                || work.videos.iter().any(|video| matches_query(&video.name)))
+        {
+            continue;
+        }
+        if let Some(name) = &work.group_name {
+            *groups.entry(name.clone()).or_default() += 1;
+        }
+        if group.is_some_and(|name| work.group_name.as_deref() != Some(name)) {
+            continue;
+        }
+
+        if single_video {
+            stats.single_video_count += 1;
+        } else {
+            stats.album_count += 1;
+        }
+        stats.total_video_count += work.video_count;
+        stats.total_image_count += work.image_count;
+        works.push(work);
+    }
+
+    works.sort_by(|a, b| {
+        let order = match options.sort.as_deref() {
+            Some("size") => b.total_size_bytes.cmp(&a.total_size_bytes),
+            Some("videos") => b.video_count.cmp(&a.video_count),
+            Some("images") => b.image_count.cmp(&a.image_count),
+            Some("name") => Ordering::Equal,
+            _ => b.latest_updated_at.cmp(&a.latest_updated_at),
+        };
+        order
+            .then_with(|| natural_media_name_cmp(&a.title, &b.title))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut groups: Vec<_> = groups
+        .into_iter()
+        .map(|(name, count)| SmartWorkGroupCount { name, count })
+        .collect();
+    groups
+        .sort_by(|a, b| natural_media_name_cmp(&a.name, &b.name).then_with(|| a.name.cmp(&b.name)));
+    archives.sort_by(smart_media_cmp);
+    stats.total_works = works.len() as i64;
+    let offset = options.offset.unwrap_or(0).clamp(0, stats.total_works) as usize;
+    let limit = options.limit.unwrap_or(60).clamp(1, 200) as usize;
+    let page_end = (offset + limit).min(works.len());
+    let mut all_videos = Vec::new();
+    for (index, work) in works.iter_mut().enumerate() {
+        let on_page = (offset..page_end).contains(&index);
+        // Off-page videos still contribute to the global video list until it is full.
+        if !on_page && all_videos.len() == 2000 {
+            continue;
+        }
+        work.videos.sort_by(smart_media_cmp);
+        if on_page {
+            work.images.sort_by(smart_media_cmp);
+            for media in work.images.iter().chain(&work.videos) {
+                let preview_id = if media.media_type == "image" {
+                    &media.asset_id
+                } else {
+                    media.thumbnail_asset_id.as_ref().unwrap_or(&media.asset_id)
+                };
+                if !work.preview_asset_ids.contains(preview_id) {
+                    work.preview_asset_ids.push(preview_id.clone());
+                }
+                if work.preview_asset_ids.len() == 4 {
+                    break;
+                }
+            }
+            work.cover_asset_id = work.preview_asset_ids.first().cloned();
+        }
+        if work.video_count == 1 && work.image_count <= 3 {
+            let mut video = work
+                .videos
+                .pop()
+                .expect("single-video work contains one video");
+            video.display_title.clone_from(&work.title);
+            work.primary_video = Some(video);
+        } else {
+            for (index, video) in work.videos.iter_mut().enumerate() {
+                if is_meaningless_media_stem(&video.display_title) {
+                    video.display_title = format!("{} · 视频 {}", work.title, index + 1);
+                }
+            }
+        }
+        all_videos.extend(
+            work.primary_video
+                .iter()
+                .chain(&work.videos)
+                .take(2000 - all_videos.len())
+                .cloned(),
+        );
+    }
+    SmartWorksPage {
+        has_more: offset + limit < works.len(),
+        items: works.into_iter().skip(offset).take(limit).collect(),
+        total: stats.total_works,
+        groups,
+        archives,
+        all_videos,
+        stats,
+    }
+}
+
+const SMART_MEDIA_COLUMNS: &str = "a.id, a.file_name, a.remote_path, a.media_type,
+    a.size_bytes, a.duration_seconds, a.thumbnail_asset_id,
+    COALESCE(CAST(strftime('%s', a.modified_at) AS INTEGER), a.last_seen_at)";
+
+fn smart_media_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SmartWorkMediaItem> {
+    let name: String = row.get(1)?;
+    Ok(SmartWorkMediaItem {
+        asset_id: row.get(0)?,
+        display_title: strip_extension(&name),
+        name,
+        remote_path: row.get(2)?,
+        media_type: row.get(3)?,
+        size_bytes: row.get(4)?,
+        duration_sec: row.get(5)?,
+        thumbnail_asset_id: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn creator_root(conn: &Connection) -> Result<String, String> {
+    conn.query_row(
+        "SELECT remote_path FROM library_modules WHERE id = 'creators'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(|root| root.unwrap_or_else(|| "/115open/文件/创作者".to_string()))
+    .map_err(|e| e.to_string())
+}
+
+fn creator_relative_path<'a>(root_prefix: &str, remote_path: &'a str) -> Option<&'a str> {
+    let (_, after_first) = remote_path.strip_prefix(root_prefix)?.split_once('/')?;
+    // The two-level layout contains only an author name and the file.
+    Some(
+        after_first
+            .split_once('/')
+            .map_or(after_first, |(_, rest)| rest),
+    )
+}
+
+pub fn browse_creator_works(
+    app: &AppHandle,
+    req: BrowseCreatorWorksRequest,
+) -> Result<SmartWorksPage, String> {
+    let author_id = req.author_id.trim();
+    if author_id.is_empty() {
+        return Err("缺少 authorId".to_string());
+    }
+    four_domains::ensure_v2(app)?;
+    let conn = four_domains::open_v2(app)?;
+    let root = creator_root(&conn)?;
+    let root_prefix = format!("{}/", root.trim_end_matches('/'));
+    let studio = req
+        .studio
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let studio_clause = if studio.is_some() {
+        "AND aa.studio_name = ?2"
+    } else {
+        ""
+    };
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {SMART_MEDIA_COLUMNS}, aa.studio_name
+         FROM author_assets aa JOIN assets a ON a.id = aa.asset_id
+         WHERE aa.author_id = ?1 AND a.missing = 0 {studio_clause}"
+        ))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params_from_iter(std::iter::once(author_id).chain(studio)),
+            |r| {
+                let media = smart_media_from_row(r)?;
+                let root = creator_relative_path(&root_prefix, &media.remote_path)
+                    .and_then(|relative| media.remote_path.strip_suffix(relative))
+                    .and_then(|prefix| prefix.strip_suffix('/'))
+                    .unwrap_or_else(|| remote_parent(&media.remote_path))
+                    .to_string();
+                Ok(SmartWorkSource {
+                    root,
+                    studio_name: Some(r.get(8)?),
+                    media,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let entries = rows
+        .collect::<rusqlite::Result<_>>()
+        .map_err(|e| e.to_string())?;
+    Ok(build_smart_works_page(entries, req.options))
+}
+
+pub fn browse_collection_works(
+    app: &AppHandle,
+    req: BrowseCollectionWorksRequest,
+) -> Result<SmartWorksPage, String> {
+    four_domains::ensure_v2(app)?;
+    let conn = four_domains::open_v2(app)?;
+    let album_id = req
+        .album_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let channel = req
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let scope_clause = match (album_id, channel) {
+        (Some(_), _) => "AND ci.album_id = ?1",
+        (_, Some(_)) => "AND ci.channel = ?1",
+        _ => "",
+    };
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {SMART_MEDIA_COLUMNS}, ca.remote_path, ca.is_direct
+         FROM collection_items ci JOIN assets a ON a.id = ci.asset_id
+         JOIN collection_albums ca ON ca.id = ci.album_id
+         WHERE a.missing = 0 {scope_clause}"
+        ))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(album_id.or(channel)), |r| {
+            let album_path: String = r.get(8)?;
+            let is_direct: bool = r.get(9)?;
+            let root = if album_id.is_some() || is_direct {
+                album_path
+            } else {
+                remote_parent(&album_path).to_string()
+            };
+            Ok(SmartWorkSource {
+                root,
+                studio_name: None,
+                media: smart_media_from_row(r)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let entries = rows
+        .collect::<rusqlite::Result<_>>()
+        .map_err(|e| e.to_string())?;
+    Ok(build_smart_works_page(entries, req.options))
+}
+
 // ============================================================================
 // Folder-Hierarchy Browsing + Single-Video Folder Auto-Unwrap (Creators & Collections)
 // ============================================================================
@@ -2895,11 +3687,13 @@ fn build_folder_browse_page(
         item_count: i64,
         video_count: i64,
         image_count: i64,
+        archive_count: i64,
         total_bytes: i64,
         cover_asset_id: Option<String>,
         cover_is_video: bool,
         preview_asset_ids: Vec<String>,
-        single_asset: Option<CreatorAssetV2>,
+        first_image: Option<(String, String)>,
+        single_video: Option<CreatorAssetV2>,
     }
 
     let mut folder_map: HashMap<(String, String), FolderAgg> = HashMap::new();
@@ -2935,19 +3729,27 @@ fn build_folder_browse_page(
                 item_count: 0,
                 video_count: 0,
                 image_count: 0,
+                archive_count: 0,
                 total_bytes: 0,
                 cover_asset_id: None,
                 cover_is_video: false,
                 preview_asset_ids: Vec::new(),
-                single_asset: None,
+                first_image: None,
+                single_video: None,
             });
             agg.item_count += 1;
             agg.total_bytes += asset.size_bytes;
-            let is_video = asset.media_type == "video";
-            if is_video {
+            let is_archive = asset.media_type == "comicArchive" || is_archive_name(&asset.file_name);
+            let is_video = asset.media_type == "video" && !is_archive;
+            if is_archive {
+                agg.archive_count += 1;
+            } else if is_video {
                 agg.video_count += 1;
             } else if asset.media_type == "image" {
                 agg.image_count += 1;
+                if agg.first_image.as_ref().is_none_or(|(path, _)| asset.remote_path < *path) {
+                    agg.first_image = Some((asset.remote_path.clone(), asset.id.clone()));
+                }
             }
             let thumb = asset
                 .thumbnail_asset_id
@@ -2960,10 +3762,8 @@ fn build_folder_browse_page(
             if agg.preview_asset_ids.len() < 4 && !agg.preview_asset_ids.contains(&thumb) {
                 agg.preview_asset_ids.push(thumb);
             }
-            if agg.item_count == 1 {
-                agg.single_asset = Some(asset);
-            } else {
-                agg.single_asset = None;
+            if is_video {
+                agg.single_video = (agg.video_count == 1).then_some(asset);
             }
         } else {
             direct_files.push(asset);
@@ -2973,10 +3773,13 @@ fn build_folder_browse_page(
     let mut folders: Vec<FolderCardV2> = Vec::with_capacity(folder_map.len());
     for agg in folder_map.into_values() {
         // Single-video wrapper folder auto-unwrap: play directly with 1 click!
-        if agg.item_count == 1 && agg.video_count == 1 {
-            if let Some(mut single) = agg.single_asset {
+        if agg.video_count == 1 && agg.image_count <= 3 && agg.archive_count == 0 {
+            if let Some(mut single) = agg.single_video {
                 // Keep folder name as display title since wrapper folder names are usually descriptive.
                 single.file_name = agg.name;
+                if let Some((_, cover_id)) = agg.first_image {
+                    single.thumbnail_asset_id = Some(cover_id);
+                }
                 direct_files.push(single);
                 continue;
             }
@@ -3094,13 +3897,7 @@ pub fn browse_creator_folder(
         .next()
         .ok_or_else(|| format!("未找到创作者：{author_id}"))?;
 
-    let creators_root: String = conn
-        .query_row(
-            "SELECT remote_path FROM library_modules WHERE id = 'creators'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or_else(|_| "/115open/文件/创作者".to_string());
+    let creators_root = creator_root(&conn)?;
     let root_prefix = format!("{}/", creators_root.trim_end_matches('/'));
 
     let studio_filter = studio.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
@@ -3126,23 +3923,14 @@ pub fn browse_creator_folder(
     let map_row = |r: &rusqlite::Row| -> rusqlite::Result<(String, String, CreatorAssetV2)> {
         let remote_path: String = r.get(2)?;
         let studio_name: String = r.get(9)?;
-        let rel = if let Some(after_root) = remote_path.strip_prefix(&root_prefix) {
-            // Strip first 2 segments: studio / author_dir
-            let segs: Vec<&str> = after_root.split('/').filter(|s| !s.is_empty()).collect();
-            if segs.len() >= 3 {
-                segs[2..].join("/")
-            } else {
-                r.get::<_, String>(3)?
-            }
-        } else {
-            r.get::<_, String>(3)?
-        };
+        let file_name: String = r.get(3)?;
+        let rel = creator_relative_path(&root_prefix, &remote_path).unwrap_or(&file_name).to_string();
         let asset = CreatorAssetV2 {
             id: r.get(0)?,
             root_id: r.get(1)?,
             root_kind: "media".to_string(),
             remote_path,
-            file_name: r.get(3)?,
+            file_name,
             parent_path: r.get(4)?,
             media_type: r.get(5)?,
             size_bytes: r.get(6)?,
@@ -3187,32 +3975,7 @@ pub fn browse_collection_folder(
 ) -> Result<CollectionFolderResponse, String> {
     four_domains::ensure_v2(app)?;
     let conn = four_domains::open_v2(app)?;
-    let album: CollectionAlbumV2 = conn
-        .query_row(
-            "SELECT id, channel, name, remote_path, is_direct, cover_asset_id,
-                    item_count, video_count, image_count, total_bytes, updated_at
-             FROM collection_albums WHERE id = ?1",
-            params![album_id],
-            |r| {
-                Ok(CollectionAlbumV2 {
-                    id: r.get(0)?,
-                    channel: r.get(1)?,
-                    name: r.get(2)?,
-                    remote_path: r.get(3)?,
-                    is_direct: r.get::<_, i64>(4)? != 0,
-                    cover_asset_id: r.get(5)?,
-                    preview_asset_ids: Vec::new(),
-                    item_count: r.get(6)?,
-                    video_count: r.get(7)?,
-                    image_count: r.get(8)?,
-                    total_bytes: r.get(9)?,
-                    updated_at: r.get(10)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("未找到合集：{album_id}"))?;
+    let album = load_collection_album(&conn, album_id)?;
 
     let album_prefix = format!("{}/", album.remote_path.trim_end_matches('/'));
     let channel_name = album.channel.clone();
@@ -3261,4 +4024,314 @@ pub fn browse_collection_folder(
 
     let page = build_folder_browse_page(entries, sub_path, query, sort, limit, offset);
     Ok(CollectionFolderResponse { album, page })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_noise_wrapper_dirs() {
+        for name in [
+            "  【（ V ）】 ",
+            "视图",
+            "P",
+            "图片",
+            "视频",
+            "photo",
+            "photos",
+            "pic",
+            "pics",
+            "picture",
+            "pictures",
+            "image",
+            "images",
+            "video",
+            "videos",
+            "img",
+            "imgs",
+            "media",
+            "视频分段",
+            "单独文件夹",
+            "新建文件夹",
+            "有日期",
+            "原档",
+            "无水印",
+            "正片",
+            "预告",
+            "花絮",
+            "合集",
+            "整合",
+            "资源",
+            "打包",
+            "福利",
+            "直播",
+            "01",
+            "2026",
+            "B",
+            "WWW.example.com",
+            "[@account]",
+            "b51x66H4",
+            "oiufjnhqw1260",
+        ] {
+            assert!(is_noise_wrapper_dir(name), "{name}");
+        }
+        for name in [
+            "夏日合集",
+            "摄影作品",
+            "AB-12345",
+            "Season 2026",
+            "a1234",
+            "a50",
+            "photosynthesis",
+        ] {
+            assert!(!is_noise_wrapper_dir(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn preserves_unbalanced_media_brackets_and_semantic_year_names() {
+        assert_eq!(
+            trim_media_wrappers("【2025】夏日海滩【4K】"),
+            "【2025】夏日海滩【4K】"
+        );
+        assert_eq!(trim_media_wrappers("【夏日海滩】"), "夏日海滩");
+        assert!(!is_noise_wrapper_dir("Summer2026"));
+        assert!(!is_noise_wrapper_dir("Cosplay2025"));
+        assert!(!is_noise_wrapper_dir("Episode01"));
+        assert!(!is_noise_wrapper_dir("C104"));
+        assert!(!is_noise_wrapper_dir("S01"));
+        assert!(!is_noise_wrapper_dir("E001"));
+        assert_eq!(
+            smart_work_dirs("/作者", "/作者/2025/01/P/01.jpg"),
+            (Some("2025/01"), None)
+        );
+    }
+
+    #[test]
+    fn detects_meaningless_media_stems() {
+        for stem in [
+            "1",
+            "1 (1)",
+            "(1)",
+            "001",
+            "5_6181350473325773930290",
+            "VID_01",
+            "img_001",
+            "dsc001",
+            "2026-08-28 12.00.00",
+            "oiufjnhqw1260",
+        ] {
+            assert!(is_meaningless_media_stem(stem), "{stem}");
+        }
+        for stem in ["夏日影片", "My video 1", "Videos from 2026", "Chapter 10"] {
+            assert!(!is_meaningless_media_stem(stem), "{stem}");
+        }
+    }
+
+    fn source(id: &str, path: &str, media_type: &str, size_bytes: i64) -> SmartWorkSource {
+        let name = path.rsplit('/').next().unwrap();
+        SmartWorkSource {
+            root: "/创作者/厂牌/作者".to_string(),
+            studio_name: Some("厂牌".to_string()),
+            media: SmartWorkMediaItem {
+                asset_id: id.to_string(),
+                name: name.to_string(),
+                display_title: strip_extension(name),
+                remote_path: format!("/创作者/厂牌/作者/{path}"),
+                media_type: media_type.to_string(),
+                size_bytes,
+                duration_sec: (media_type == "video").then_some(12.5),
+                thumbnail_asset_id: (media_type == "video").then(|| format!("thumb-{id}")),
+                updated_at: size_bytes * 10,
+            },
+        }
+    }
+
+    #[test]
+    fn smart_works_flattens_noise_and_merges_media_into_semantic_albums() {
+        let page = build_smart_works_page(
+            vec![
+                source(
+                    "clip10",
+                    "大包/资源/旅行作品/V/2026/@user/oiufjnhqw1260/10.mp4",
+                    "video",
+                    20,
+                ),
+                source(
+                    "clip2",
+                    "大包/资源/旅行作品/V/2026/【原档】/x7b19a88/2.mp4",
+                    "video",
+                    10,
+                ),
+                source("img10", "大包/资源/旅行作品/P/10.jpg", "image", 3),
+                source("img2", "大包/资源/旅行作品/P/02.jpg", "image", 2),
+                source("zip", "大包/资源/旅行作品/V/备份.ZIP", "video", 999),
+                source(
+                    "archive",
+                    "大包/资源/旅行作品/原档/原始包.data",
+                    "comicArchive",
+                    999,
+                ),
+            ],
+            SmartWorksOptions::default(),
+        );
+
+        assert_eq!(page.total, 1);
+        assert_eq!(page.groups[0].name, "大包");
+        assert_eq!(page.groups[0].count, 1);
+        let album = &page.items[0];
+        assert_eq!(album.kind, "album");
+        assert_eq!(album.title, "旅行作品");
+        assert_eq!(album.folder_path, "/创作者/厂牌/作者/大包/资源/旅行作品");
+        assert_eq!(album.studio_name.as_deref(), Some("厂牌"));
+        assert_eq!(
+            (album.video_count, album.image_count, album.total_size_bytes),
+            (2, 2, 35)
+        );
+        assert_eq!(album.latest_updated_at, 200);
+        assert_eq!(album.cover_asset_id.as_deref(), Some("img2"));
+        assert_eq!(
+            album.preview_asset_ids,
+            ["img2", "img10", "thumb-clip2", "thumb-clip10"]
+        );
+        assert!(album.primary_video.is_none());
+        assert_eq!(album.videos[0].asset_id, "clip2");
+        assert_eq!(album.videos[0].display_title, "旅行作品 · 视频 1");
+        assert_eq!(album.videos[1].display_title, "旅行作品 · 视频 2");
+        assert_eq!(page.archives.len(), 2);
+        assert_eq!(page.stats.archive_count, 2);
+        assert_eq!(page.stats.album_count, 1);
+        assert_eq!(page.stats.total_video_count, 2);
+        assert_eq!(page.stats.total_image_count, 2);
+        assert_eq!(page.all_videos.len(), 2);
+    }
+
+    #[test]
+    fn smart_works_promotes_one_video_with_two_cover_images() {
+        let page = build_smart_works_page(
+            vec![
+                source("main", "独立作品/视图/V/vid_01.mp4", "video", 20),
+                source("cover10", "独立作品/视图/P/10.jpg", "image", 2),
+                source("cover2", "独立作品/视图/P/02.jpg", "image", 2),
+                source("bonus", "独立作品/备份.rar", "comicArchive", 5),
+            ],
+            SmartWorksOptions::default(),
+        );
+
+        assert_eq!(page.total, 1);
+        let work = &page.items[0];
+        assert_eq!(work.kind, "video");
+        assert_eq!(work.title, "独立作品");
+        assert_eq!(work.cover_asset_id.as_deref(), Some("cover2"));
+        assert_eq!(work.image_count, 2);
+        assert_eq!(
+            work.primary_video.as_ref().unwrap().display_title,
+            "独立作品"
+        );
+        assert_eq!(page.all_videos[0].asset_id, "main");
+        assert_eq!(page.stats.single_video_count, 1);
+        assert_eq!(page.archives[0].asset_id, "bonus");
+    }
+
+    #[test]
+    fn smart_works_filters_sorts_and_paginates_across_work_kinds() {
+        let entries = || {
+            vec![
+                source("direct-one", "Direct 1.mp4", "video", 10),
+                source("direct-two", "Direct 2.mp4", "video", 20),
+                source("direct-photo", "loose.jpg", "image", 3),
+                source("one", "箱包/少量图片/V/Beach.mp4", "video", 20),
+                source("cover", "箱包/少量图片/P/01.jpg", "image", 5),
+                source("two", "箱包/大量图片/V/Beach.mp4", "video", 30),
+                source("photo1", "箱包/大量图片/P/1.jpg", "image", 2),
+                source("photo2", "箱包/大量图片/P/2.jpg", "image", 2),
+                source("photo3", "箱包/大量图片/P/3.jpg", "image", 2),
+                source("photo4", "箱包/大量图片/P/4.jpg", "image", 2),
+            ]
+        };
+        let all = build_smart_works_page(entries(), SmartWorksOptions::default());
+        assert_eq!(all.total, 5);
+        assert_eq!(all.stats.single_video_count, 3);
+        assert!(all.items.iter().any(|work| work.title == "直属图集"));
+
+        let page = build_smart_works_page(
+            entries(),
+            SmartWorksOptions {
+                filter: Some("image".to_string()),
+                group: Some("箱包".to_string()),
+                q: Some("bEaCh".to_string()),
+                sort: Some("images".to_string()),
+                limit: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (page.total, page.items.len(), page.all_videos.len()),
+            (2, 1, 2)
+        );
+        assert!(page.has_more);
+        assert_eq!(page.items[0].kind, "album");
+        assert_eq!(page.items[0].title, "大量图片");
+        assert_eq!(page.all_videos[1].asset_id, "one");
+        assert_eq!(page.stats.total_image_count, 5);
+    }
+
+    #[test]
+    fn collection_cover_override_survives_rebuild_and_resets_to_automatic_cover() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE assets (
+                id TEXT PRIMARY KEY, remote_path TEXT, media_type TEXT,
+                size_bytes INTEGER, thumbnail_asset_id TEXT, missing INTEGER, module_id TEXT
+             );
+             CREATE TABLE domain_roots (domain TEXT PRIMARY KEY, remote_path TEXT);
+             CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE authors (id TEXT PRIMARY KEY, name TEXT UNIQUE, aliases_json TEXT,
+                                   origin TEXT, created_at INTEGER);
+             INSERT INTO assets VALUES
+                ('video', '/合集/频道/作品/video.mp4', 'video', 20, 'video-thumb', 0, 'collections'),
+                ('image', '/合集/频道/作品/cover.jpg', 'image', 5, NULL, 0, 'collections'),
+                ('other', '/合集/频道/其他/cover.jpg', 'image', 5, NULL, 0, 'collections'),
+                ('archive', '/合集/频道/作品/backup.zip', 'comicArchive', 10, NULL, 0, 'collections');",
+        ).unwrap();
+        ensure_module_schema(&conn).unwrap();
+        let rebuild = |conn: &mut Connection| {
+            let tx = conn.transaction().unwrap();
+            rebuild_collections_index(&tx, "collections", "/合集", "/合集/").unwrap();
+            tx.commit().unwrap();
+        };
+        rebuild(&mut conn);
+        let album_id = stable_id("col", "频道\0作品");
+        let auto_cover = load_collection_album(&conn, &album_id)
+            .unwrap()
+            .cover_asset_id;
+        assert_eq!(auto_cover.as_deref(), Some("video-thumb"));
+        assert!(set_collection_cover_with_conn(&mut conn, &album_id, Some("other")).is_err());
+        assert!(set_collection_cover_with_conn(&mut conn, &album_id, Some("archive")).is_err());
+        let custom = set_collection_cover_with_conn(&mut conn, &album_id, Some("image")).unwrap();
+        assert_eq!(custom.cover_asset_id.as_deref(), Some("image"));
+        rebuild(&mut conn);
+        let rebuilt = load_collection_album(&conn, &album_id).unwrap();
+        assert_eq!(rebuilt.cover_asset_id.as_deref(), Some("image"));
+        conn.execute(
+            "UPDATE assets SET remote_path = '/合集/频道/其他/moved.jpg' WHERE id = 'image'",
+            [],
+        )
+        .unwrap();
+        rebuild(&mut conn);
+        assert_eq!(
+            load_collection_album(&conn, &album_id).unwrap().cover_asset_id,
+            auto_cover
+        );
+        let cleared = set_collection_cover_with_conn(&mut conn, &album_id, Some(" ")).unwrap();
+        assert_eq!(cleared.cover_asset_id, auto_cover);
+        rebuild(&mut conn);
+        assert_eq!(
+            load_collection_album(&conn, &album_id)
+                .unwrap()
+                .cover_asset_id,
+            auto_cover
+        );
+    }
 }

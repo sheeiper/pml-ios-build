@@ -1,6 +1,9 @@
-use crate::AppHandle;
-use rusqlite::{params, Connection};
+﻿use crate::AppHandle;
+use regex::{Regex, RegexBuilder};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_INBOX_PATH: &str = "/115open/PML_Inbox";
@@ -124,6 +127,8 @@ pub struct InboxPlanItem {
     pub total_size_text: String,
     pub suggested_name: String,
     pub suggested_category: String,
+    #[serde(default)]
+    pub preset_category: Option<String>,
     pub needs_clean: bool,
     pub flatten_source_dir: Option<String>,
     pub flatten_wrapper_dir: Option<String>,
@@ -155,6 +160,34 @@ pub struct CleanInboxItemRequest {
     #[serde(default)]
     pub flatten_all_to_root: bool,
     pub new_name: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub archive_after_clean: Option<bool>,
+    #[serde(default)]
+    pub archive_target_dir: Option<String>,
+}
+
+pub fn category_inbox_subdir(cat: &str) -> Option<&'static str> {
+    match cat {
+        "movie" => Some("_movie"),
+        "comic" => Some("_comic"),
+        "gallery" => Some("_gallery"),
+        "creator" => Some("_creator"),
+        "collection" => Some("_collection"),
+        _ => None,
+    }
+}
+
+pub fn inbox_subdir_to_category(dir_name: &str) -> Option<&'static str> {
+    match dir_name {
+        "_movie" => Some("movie"),
+        "_comic" => Some("comic"),
+        "_gallery" => Some("gallery"),
+        "_creator" => Some("creator"),
+        "_collection" => Some("collection"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +197,53 @@ pub struct CleanInboxItemResponse {
     pub moved_trash_count: usize,
     pub new_path: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxScanProgress {
+    pub running: bool,
+    pub scanned_items: usize,
+    pub total_items: usize,
+    pub current_name: String,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxCleanJob {
+    pub id: String,
+    pub batch_id: String,
+    pub item_path: String,
+    pub item_name: String,
+    pub status: String,
+    pub stage: String,
+    pub progress_done: usize,
+    pub progress_total: usize,
+    pub moved_trash_count: usize,
+    pub renamed_files_count: usize,
+    pub new_path: String,
+    pub message: String,
+    pub error: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxOrganizeState {
+    pub inbox_path: String,
+    pub trash_path: String,
+    pub config: OfflineDownloadConfig,
+    pub has_snapshot: bool,
+    pub scanned_at: Option<i64>,
+    pub updated_at: Option<i64>,
+    pub items: Vec<InboxPlanItem>,
+    pub scan: InboxScanProgress,
+    pub clean_jobs: Vec<InboxCleanJob>,
+    pub active_clean_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,10 +294,12 @@ pub fn get_online_comic_cbz_default_dir(app: &AppHandle) -> Result<String, Strin
         }
     }
     let cfg = get_offline_download_config(app)?;
-    Ok(if cfg.comic_dir.trim().is_empty() {
-        "/115open/漫画".into()
-    } else {
+    Ok(if !cfg.comic_dir.trim().is_empty() {
         cfg.comic_dir
+    } else if !cfg.comic_pending_dir.trim().is_empty() {
+        cfg.comic_pending_dir
+    } else {
+        "/115open/漫画".into()
     })
 }
 
@@ -292,6 +374,13 @@ pub fn save_inbox_clean_rule(
     ) {
         return Err("规则类型无效".into());
     }
+    let is_regex = req.is_regex.unwrap_or(false);
+    if is_regex {
+        RegexBuilder::new(&pattern)
+            .case_insensitive(true)
+            .build()
+            .map_err(|err| format!("正则表达式语法无效：{err}"))?;
+    }
     let note = req.note.trim().to_string();
     let display_name = if !req.name.trim().is_empty() {
         req.name.trim().to_string()
@@ -325,7 +414,7 @@ pub fn save_inbox_clean_rule(
             req.rule_type,
             pattern,
             req.replacement.unwrap_or_default(),
-            if req.is_regex.unwrap_or(false) { 1 } else { 0 },
+            is_regex,
             req.max_size_mb.map(|v| v as i64),
             if req.enabled.unwrap_or(true) { 1 } else { 0 },
             note,
@@ -333,10 +422,12 @@ pub fn save_inbox_clean_rule(
         ],
     )
     .map_err(|e| e.to_string())?;
-    list_inbox_clean_rules(app)?
+    let saved = list_inbox_clean_rules(app)?
         .into_iter()
         .find(|r| r.id == id)
-        .ok_or_else(|| "保存规则失败".into())
+        .ok_or_else(|| "保存规则失败".to_string())?;
+    let _ = recompute_inbox_plan(app);
+    Ok(saved)
 }
 
 pub fn delete_inbox_clean_rule(app: &AppHandle, id: &str) -> Result<serde_json::Value, String> {
@@ -345,79 +436,35 @@ pub fn delete_inbox_clean_rule(app: &AppHandle, id: &str) -> Result<serde_json::
     let n = c
         .execute("DELETE FROM inbox_clean_rules WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
+    let _ = recompute_inbox_plan(app);
     Ok(serde_json::json!({ "ok": true, "deleted": n > 0 }))
 }
 
-fn wildcard_matches_ci(haystack: &str, pattern: &str) -> bool {
-    let h: Vec<char> = haystack.to_lowercase().chars().collect();
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let mut hi = 0usize;
-    let mut pi = 0usize;
-    let mut star_pi: Option<usize> = None;
-    let mut star_hi = 0usize;
-    while hi < h.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == h[hi]) {
-            hi += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_hi = hi;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_hi += 1;
-            hi = star_hi;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+struct PreparedCleanRule<'a> {
+    rule: &'a InboxCleanRule,
+    pattern: &'a str,
+    regex: Option<Regex>,
 }
 
-fn rule_matches_name(rule: &InboxCleanRule, name: &str) -> bool {
-    let pat = rule.pattern.trim();
-    if pat.is_empty() {
-        return false;
-    }
-    if rule.is_regex {
-        let normalized = pat.replace(".*", "*").replace(".+", "*");
-        for branch in normalized.split('|').map(str::trim).filter(|s| !s.is_empty()) {
-            let starts = branch.starts_with('^');
-            let ends = branch.ends_with('$');
-            let core = branch.trim_start_matches('^').trim_end_matches('$');
-            if core.is_empty() {
-                continue;
-            }
-            if core.contains('*') || core.contains('?') {
-                let glob = match (starts, ends) {
-                    (true, true) => core.to_string(),
-                    (true, false) => format!("{core}*"),
-                    (false, true) => format!("*{core}"),
-                    (false, false) => format!("*{core}*"),
-                };
-                if wildcard_matches_ci(name, &glob) {
-                    return true;
-                }
-            } else {
-                let nl = name.to_lowercase();
-                let cl = core.to_lowercase();
-                let matched = match (starts, ends) {
-                    (true, true) => nl == cl,
-                    (true, false) => nl.starts_with(&cl),
-                    (false, true) => nl.ends_with(&cl),
-                    (false, false) => nl.contains(&cl),
-                };
-                if matched {
-                    return true;
-                }
-            }
+fn prepare_clean_rules(rules: &[InboxCleanRule]) -> Vec<PreparedCleanRule<'_>> {
+    rules.iter().filter(|rule| rule.enabled).filter_map(|rule| {
+        let pattern = rule.pattern.trim();
+        if pattern.is_empty() {
+            return None;
         }
-        false
-    } else {
-        name.to_lowercase().contains(&pat.to_lowercase())
+        let regex = if rule.is_regex {
+            Some(RegexBuilder::new(pattern).case_insensitive(true).build().ok()?)
+        } else {
+            None
+        };
+        Some(PreparedCleanRule { rule, pattern, regex })
+    }).collect()
+}
+
+fn rule_matches_name(rule: &PreparedCleanRule<'_>, name: &str) -> bool {
+    match &rule.regex {
+        Some(regex) => regex.is_match(name),
+        None => name.to_lowercase().contains(&rule.pattern.to_lowercase()),
     }
 }
 
@@ -464,23 +511,13 @@ fn replace_case_insensitive(input: &str, pattern: &str, replacement: &str) -> St
     out
 }
 
-fn apply_rename_strip_rules(input: &str, rules: &[InboxCleanRule]) -> String {
+fn apply_rename_strip_rules(input: &str, rules: &[PreparedCleanRule<'_>]) -> String {
     let mut cur = input.to_string();
-    for rule in rules.iter().filter(|r| r.enabled && r.rule_type == "rename_strip") {
-        let pat = rule.pattern.trim();
-        if pat.is_empty() {
-            continue;
-        }
-        if rule.is_regex {
-            for branch in pat.split('|').map(str::trim).filter(|s| !s.is_empty()) {
-                let core = branch.trim_start_matches('^').trim_end_matches('$');
-                if !core.is_empty() && !core.contains('*') {
-                    cur = replace_case_insensitive(&cur, core, &rule.replacement);
-                }
-            }
-        } else {
-            cur = replace_case_insensitive(&cur, pat, &rule.replacement);
-        }
+    for rule in rules.iter().filter(|r| r.rule.rule_type == "rename_strip") {
+        cur = match &rule.regex {
+            Some(regex) => regex.replace_all(&cur, rule.rule.replacement.as_str()).into_owned(),
+            None => replace_case_insensitive(&cur, rule.pattern, &rule.rule.replacement),
+        };
     }
     cur.trim_matches(|c: char| c == '-' || c == '_' || c.is_whitespace())
         .to_string()
@@ -511,12 +548,52 @@ fn normalize_cloud_path(raw: &str, fallback: &str) -> String {
     } else {
         format!("/{trimmed}")
     };
-    let clean = with_slash.trim_end_matches('/').to_string();
+    let clean = with_slash.trim_end_matches('/');
     if clean.is_empty() {
-        fallback.to_string()
+        "/".to_string()
     } else {
-        clean
+        clean.to_string()
     }
+}
+
+fn join_cloud_path(dir: &str, name: &str) -> String {
+    format!("{}/{name}", dir.trim_end_matches('/'))
+}
+
+fn parent_dir_of(path: &str) -> &str {
+    match path.rsplit_once('/') {
+        Some((parent, _)) if !parent.is_empty() => parent,
+        _ => "/",
+    }
+}
+
+fn is_cloud_descendant(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir.trim_end_matches('/'))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|rel| {
+            !rel.is_empty()
+                && !rel.contains('\\')
+                && rel.split('/').all(|part| !matches!(part, "." | ".."))
+        })
+}
+
+fn ensure_valid_inbox_item_path(item_path: &str, cfg: &OfflineDownloadConfig) -> Result<(), String> {
+    if !is_cloud_descendant(item_path, &cfg.inbox_path) {
+        return Err("仅允许清理收件箱内的条目".to_string());
+    }
+    if item_path == cfg.trash_path || is_cloud_descendant(item_path, &cfg.trash_path) {
+        return Err("安全拦截：不允许清理回收站内的条目".to_string());
+    }
+    if parent_dir_of(item_path) == cfg.inbox_path
+        && item_path
+            .rsplit('/')
+            .next()
+            .and_then(inbox_subdir_to_category)
+            .is_some()
+    {
+        return Err("安全拦截：不允许直接清理分类容器目录".to_string());
+    }
+    Ok(())
 }
 
 fn ensure_schema(conn: &Connection) -> Result<(), String> {
@@ -554,14 +631,18 @@ fn set_setting(conn: &Connection, key: &str, val: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn configured_inbox_path(conn: &Connection) -> String {
+    normalize_cloud_path(
+        &get_setting(conn, "offline_inbox_path").unwrap_or_default(),
+        DEFAULT_INBOX_PATH,
+    )
+}
+
 pub fn get_offline_download_config(app: &AppHandle) -> Result<OfflineDownloadConfig, String> {
     let conn = crate::v2_config::open(app)?;
     ensure_schema(&conn)?;
-    let inbox_path = normalize_cloud_path(
-        &get_setting(&conn, "offline_inbox_path").unwrap_or_else(|| DEFAULT_INBOX_PATH.to_string()),
-        DEFAULT_INBOX_PATH,
-    );
-    let trash_path = format!("{inbox_path}/_Trash");
+    let inbox_path = configured_inbox_path(&conn);
+    let trash_path = join_cloud_path(&inbox_path, "_Trash");
     let movie_dir = get_setting(&conn, "offline_movie_dir").unwrap_or_default();
     let comic_dir = get_setting(&conn, "offline_comic_dir").unwrap_or_default();
     let gallery_dir = get_setting(&conn, "offline_gallery_dir").unwrap_or_default();
@@ -593,33 +674,41 @@ pub fn save_offline_download_config(
     comic_pending_dir: Option<&str>,
     collection_pending_dir: Option<&str>,
 ) -> Result<OfflineDownloadConfig, String> {
-    let conn = crate::v2_config::open(app)?;
-    ensure_schema(&conn)?;
+    let mut conn = crate::v2_config::open(app)?;
+    ensure_organize_schema(&conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
     let clean_inbox = normalize_cloud_path(inbox_path, DEFAULT_INBOX_PATH);
-    set_setting(&conn, "offline_inbox_path", &clean_inbox)?;
+    if configured_inbox_path(&tx) != clean_inbox {
+        tx.execute("DELETE FROM inbox_scan_snapshot", [])
+            .map_err(|err| format!("清理旧收件箱扫描快照失败：{err}"))?;
+    }
+    set_setting(&tx, "offline_inbox_path", &clean_inbox)?;
     if let Some(m) = movie_dir {
-        set_setting(&conn, "offline_movie_dir", m.trim())?;
+        set_setting(&tx, "offline_movie_dir", m.trim())?;
     }
     if let Some(c) = comic_dir {
-        set_setting(&conn, "offline_comic_dir", c.trim())?;
+        set_setting(&tx, "offline_comic_dir", c.trim())?;
     }
     if let Some(g) = gallery_dir {
-        set_setting(&conn, "offline_gallery_dir", g.trim())?;
+        set_setting(&tx, "offline_gallery_dir", g.trim())?;
     }
     if let Some(v) = creator_pending_dir {
-        set_setting(&conn, "offline_creator_pending_dir", v.trim())?;
+        set_setting(&tx, "offline_creator_pending_dir", v.trim())?;
     }
     if let Some(v) = gallery_pending_dir {
-        set_setting(&conn, "offline_gallery_pending_dir", v.trim())?;
-        set_setting(&conn, "offline_gallery_dir", v.trim())?;
+        set_setting(&tx, "offline_gallery_pending_dir", v.trim())?;
+        if gallery_dir.is_none() {
+            set_setting(&tx, "offline_gallery_dir", v.trim())?;
+        }
     }
     if let Some(v) = comic_pending_dir {
-        set_setting(&conn, "offline_comic_pending_dir", v.trim())?;
-        set_setting(&conn, "offline_comic_dir", v.trim())?;
+        set_setting(&tx, "offline_comic_pending_dir", v.trim())?;
     }
     if let Some(v) = collection_pending_dir {
-        set_setting(&conn, "offline_collection_pending_dir", v.trim())?;
+        set_setting(&tx, "offline_collection_pending_dir", v.trim())?;
     }
+    tx.commit().map_err(|err| err.to_string())?;
     get_offline_download_config(app)
 }
 
@@ -933,16 +1022,20 @@ fn extract_btih(magnet: &str) -> String {
     String::new()
 }
 
+fn offline_submit_target(inbox_path: &str, target_dir: Option<&str>, category: &str) -> String {
+    let target = normalize_cloud_path(target_dir.unwrap_or_default(), inbox_path);
+    match category_inbox_subdir(category) {
+        Some(subdir) if target == inbox_path => join_cloud_path(inbox_path, subdir),
+        _ => target,
+    }
+}
+
 pub fn submit_offline_magnet(
     app: &AppHandle,
     req: SubmitOfflineMagnetRequest,
 ) -> Result<OfflineDownloadTask, String> {
     let (magnet_url, info_hash) = normalize_magnet_url(&req.magnet)?;
     let cfg = get_offline_download_config(app)?;
-    let target_dir = normalize_cloud_path(
-        req.target_dir.as_deref().unwrap_or(&cfg.inbox_path),
-        &cfg.inbox_path,
-    );
     let category = req
         .category
         .as_deref()
@@ -950,6 +1043,7 @@ pub fn submit_offline_magnet(
         .filter(|s| !s.is_empty())
         .unwrap_or("auto")
         .to_string();
+    let target_dir = offline_submit_target(&cfg.inbox_path, req.target_dir.as_deref(), &category);
     let title = req
         .title
         .as_deref()
@@ -1485,9 +1579,11 @@ pub fn submit_offline_magnets_batch(
     app: &AppHandle,
     urls_text: &str,
     target_dir: Option<&str>,
+    category: Option<String>,
 ) -> Result<BatchOfflineSubmitResponse, String> {
     let cfg = get_offline_download_config(app)?;
-    let clean_target = normalize_cloud_path(target_dir.unwrap_or(&cfg.inbox_path), &cfg.inbox_path);
+    let category = category.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("auto");
+    let clean_target = offline_submit_target(&cfg.inbox_path, target_dir, category);
 
     let mut lines: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -1522,7 +1618,7 @@ pub fn submit_offline_magnets_batch(
                 magnet: line.clone(),
                 title: None,
                 target_dir: Some(clean_target.clone()),
-                category: Some("auto".to_string()),
+                category: Some(category.to_string()),
             },
         ) {
             Ok(task) => {
@@ -1560,12 +1656,23 @@ pub fn submit_offline_magnets_batch(
 
 // --- Inbox Scan, Safe Serial Clean (_Trash) & Archive ---
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Cd2Entry {
     name: String,
     full_path: String,
     size_bytes: u64,
     is_dir: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CollectedTopEntry {
+    entry: Cd2Entry,
+    #[serde(default)]
+    preset_category: Option<String>,
+    all_files: Vec<Cd2Entry>,
+    ad_dirs: Vec<Cd2Entry>,
+    non_ad_dirs: Vec<Cd2Entry>,
+    dir_children: std::collections::HashMap<String, Vec<Cd2Entry>>,
 }
 
 async fn cd2_list_sub_files(
@@ -2105,14 +2212,961 @@ fn strip_site_watermarks(raw: &str, is_file: bool) -> String {
     }
 }
 
-fn clean_display_name(raw: &str, suggested_category: &str) -> String {
-    let stripped = strip_site_watermarks(raw, false);
-    if suggested_category == "movie" {
-        if let Some(num) = extract_explicit_jav_number(&stripped) {
-            return num;
+static INBOX_SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
+static INBOX_CLEAN_WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
+static INBOX_BOOT_RECOVERED: AtomicBool = AtomicBool::new(false);
+
+fn inbox_scan_progress_cell() -> &'static Mutex<InboxScanProgress> {
+    static CELL: OnceLock<Mutex<InboxScanProgress>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(InboxScanProgress::default()))
+}
+
+fn ensure_organize_schema(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS inbox_scan_snapshot (
+            id TEXT PRIMARY KEY,
+            inbox_path TEXT NOT NULL,
+            raw_tree_json TEXT NOT NULL,
+            plan_json TEXT NOT NULL,
+            scanned_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS inbox_clean_jobs (
+            id TEXT PRIMARY KEY,
+            batch_id TEXT NOT NULL,
+            item_path TEXT NOT NULL,
+            item_name TEXT NOT NULL,
+            request_json TEXT NOT NULL,
+            status TEXT NOT NULL,
+            stage TEXT NOT NULL DEFAULT '',
+            progress_done INTEGER NOT NULL DEFAULT 0,
+            progress_total INTEGER NOT NULL DEFAULT 0,
+            moved_trash_count INTEGER NOT NULL DEFAULT 0,
+            renamed_files_count INTEGER NOT NULL DEFAULT 0,
+            new_path TEXT NOT NULL DEFAULT '',
+            message TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_inbox_clean_jobs_status_created
+            ON inbox_clean_jobs(status, created_at ASC);",
+    )
+    .map_err(|e| format!("初始化收件箱后台整理表失败：{e}"))
+}
+
+fn recover_stale_clean_jobs_once(app: &AppHandle) {
+    if INBOX_BOOT_RECOVERED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let has_queued = {
+        let Ok(conn) = crate::v2_config::open(app) else { return };
+        if ensure_organize_schema(&conn).is_err() {
+            return;
+        }
+        let now = now_ts();
+        let _ = conn.execute(
+            "UPDATE inbox_clean_jobs
+             SET status = 'failed',
+                 stage = '服务重启中断',
+                 error = '服务重启导致后台清洗中断，请确认状态后重新提交',
+                 updated_at = ?1
+             WHERE status = 'running'",
+            params![now],
+        );
+        conn.query_row(
+            "SELECT COUNT(1) FROM inbox_clean_jobs WHERE status = 'queued'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            > 0
+    };
+    if has_queued {
+        ensure_clean_worker_running(app.clone());
+    }
+}
+
+fn save_inbox_snapshot(
+    app: &AppHandle,
+    inbox_path: &str,
+    collected: &[CollectedTopEntry],
+    plan: &InboxScanResponse,
+    scanned_at: i64,
+) -> Result<(), String> {
+    let mut conn = crate::v2_config::open(app)?;
+    ensure_organize_schema(&conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
+    if configured_inbox_path(&tx) != inbox_path {
+        return Err("收件箱路径已变更，请重新扫描".into());
+    }
+    write_inbox_snapshot(&tx, inbox_path, collected, plan, scanned_at)?;
+    tx.commit().map_err(|err| err.to_string())
+}
+
+fn write_inbox_snapshot(
+    conn: &Connection,
+    inbox_path: &str,
+    collected: &[CollectedTopEntry],
+    plan: &InboxScanResponse,
+    scanned_at: i64,
+) -> Result<(), String> {
+    let raw_json = serde_json::to_string(collected).map_err(|e| e.to_string())?;
+    let plan_json = serde_json::to_string(plan).map_err(|e| e.to_string())?;
+    let now = now_ts();
+    conn.execute(
+        "INSERT INTO inbox_scan_snapshot(id, inbox_path, raw_tree_json, plan_json, scanned_at, updated_at)
+         VALUES ('latest', ?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET
+            inbox_path = excluded.inbox_path,
+            raw_tree_json = excluded.raw_tree_json,
+            plan_json = excluded.plan_json,
+            scanned_at = excluded.scanned_at,
+            updated_at = excluded.updated_at",
+        params![inbox_path, raw_json, plan_json, scanned_at, now],
+    )
+    .map_err(|e| format!("保存收件箱扫描快照失败：{e}"))?;
+    Ok(())
+}
+
+type InboxSnapshot = (String, i64, i64, Vec<CollectedTopEntry>, InboxScanResponse);
+
+fn load_inbox_snapshot(app: &AppHandle) -> Result<Option<InboxSnapshot>, String> {
+    let conn = crate::v2_config::open(app)?;
+    ensure_organize_schema(&conn)?;
+    read_inbox_snapshot(&conn)
+}
+
+fn read_inbox_snapshot(conn: &Connection) -> Result<Option<InboxSnapshot>, String> {
+    let row = conn.query_row(
+        "SELECT inbox_path, raw_tree_json, plan_json, scanned_at, updated_at
+         FROM inbox_scan_snapshot WHERE id = 'latest'",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        },
+    ).optional().map_err(|err| err.to_string())?;
+    let Some((inbox_path, raw_json, plan_json, scanned_at, updated_at)) = row else {
+        return Ok(None);
+    };
+    let collected: Vec<CollectedTopEntry> = serde_json::from_str(&raw_json).unwrap_or_default();
+    let Ok(plan) = serde_json::from_str::<InboxScanResponse>(&plan_json) else {
+        return Ok(None);
+    };
+    Ok(Some((inbox_path, scanned_at, updated_at, collected, plan)))
+}
+
+fn list_recent_clean_jobs(conn: &Connection) -> Result<Vec<InboxCleanJob>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, batch_id, item_path, item_name, status, stage,
+                    progress_done, progress_total, moved_trash_count, renamed_files_count,
+                    new_path, message, error, created_at, updated_at
+             FROM (
+                 SELECT * FROM inbox_clean_jobs WHERE status IN ('running', 'queued')
+                 UNION ALL
+                 SELECT * FROM (
+                     SELECT * FROM inbox_clean_jobs
+                     WHERE status IN ('done', 'failed')
+                     ORDER BY updated_at DESC
+                     LIMIT 24
+                 )
+             )
+             ORDER BY
+                CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC,
+                created_at DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(InboxCleanJob {
+                id: r.get(0)?,
+                batch_id: r.get(1)?,
+                item_path: r.get(2)?,
+                item_name: r.get(3)?,
+                status: r.get(4)?,
+                stage: r.get(5)?,
+                progress_done: r.get::<_, i64>(6)?.max(0) as usize,
+                progress_total: r.get::<_, i64>(7)?.max(0) as usize,
+                moved_trash_count: r.get::<_, i64>(8)?.max(0) as usize,
+                renamed_files_count: r.get::<_, i64>(9)?.max(0) as usize,
+                new_path: r.get(10)?,
+                message: r.get(11)?,
+                error: r.get(12)?,
+                created_at: r.get(13)?,
+                updated_at: r.get(14)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows.flatten() {
+        out.push(r);
+    }
+    Ok(out)
+}
+
+fn update_clean_job_progress(
+    app: &AppHandle,
+    job_id: &str,
+    stage: &str,
+    done: usize,
+    total: usize,
+    moved: usize,
+    renamed: usize,
+) {
+    if let Ok(conn) = crate::v2_config::open(app) {
+        let _ = conn.execute(
+            "UPDATE inbox_clean_jobs
+             SET stage = ?1,
+                 progress_done = ?2,
+                 progress_total = ?3,
+                 moved_trash_count = ?4,
+                 renamed_files_count = ?5,
+                 updated_at = ?6
+             WHERE id = ?7",
+            params![stage, done as i64, total as i64, moved as i64, renamed as i64, now_ts(), job_id],
+        );
+    }
+}
+
+fn is_cd2_missing_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("no such")
+        || lower.contains("not exist")
+        || lower.contains("does not exist")
+        || msg.contains("不存在")
+        || msg.contains("找不到")
+}
+
+fn rewrite_path_prefix(path: &str, old_prefix: &str, new_prefix: &str) -> String {
+    if path == old_prefix {
+        return new_prefix.to_string();
+    }
+    let old_with_slash = format!("{}/", old_prefix.trim_end_matches('/'));
+    if let Some(rest) = path.strip_prefix(&old_with_slash) {
+        return format!("{}/{}", new_prefix.trim_end_matches('/'), rest);
+    }
+    path.to_string()
+}
+
+fn apply_cleaned_item_to_snapshot(
+    app: &AppHandle,
+    old_path: &str,
+    trash_paths: &[String],
+    file_renames: &[InboxFileRename],
+    flattened_moves: &[(String, String)],
+    removed_wrappers: &[String],
+    new_path: &str,
+    needs_clean: bool,
+) -> Result<(), String> {
+    let rename_map: std::collections::HashMap<&str, &str> = file_renames.iter()
+        .map(|rename| (rename.full_path.trim(), rename.new_name.trim()))
+        .collect();
+    let updated_path = |path: &str| {
+        if trash_paths.iter().any(|p| p == path || is_cloud_descendant(path, p)) {
+            return None;
+        }
+        if path == old_path {
+            return Some(new_path.to_string());
+        }
+        let renamed = rename_map.get(path)
+            .map(|name| join_cloud_path(parent_dir_of(path), name));
+        let path = renamed.as_deref().unwrap_or(path);
+        let moved = flattened_moves.iter()
+            .find(|(source, _)| source == path || is_cloud_descendant(path, source))
+            .map(|(source, dest)| rewrite_path_prefix(path, source, dest));
+        let path = moved.as_deref().unwrap_or(path);
+        if removed_wrappers.iter().any(|p| p == path || is_cloud_descendant(path, p)) {
+            return None;
+        }
+        Some(rewrite_path_prefix(path, old_path, new_path))
+    };
+    let name_of = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
+
+    update_inbox_snapshot(app, |collected, plan| {
+        if let Some(item) = plan.items.iter_mut().find(|item| item.full_path == old_path) {
+            item.kept_files.retain_mut(|file| {
+                let Some(path) = updated_path(&file.full_path) else { return false };
+                file.name = name_of(&path);
+                file.full_path = path;
+                true
+            });
+            item.junk_files.retain_mut(|file| {
+                let Some(path) = updated_path(&file.full_path) else { return false };
+                file.full_path = path;
+                true
+            });
+            item.sub_dirs.retain_mut(|dir| {
+                let Some(path) = updated_path(&dir.full_path) else { return false };
+                let rel = path.strip_prefix(new_path).unwrap_or(&path).trim_start_matches('/');
+                dir.name = format!("{rel}/");
+                dir.full_path = path;
+                true
+            });
+            item.flatten_levels = 0;
+            item.flatten_source_dir = None;
+            item.flatten_wrapper_dir = None;
+            item.file_renames.clear();
+            item.full_path = new_path.to_string();
+            item.name = name_of(new_path);
+            item.suggested_name = item.name.clone();
+            item.total_size_bytes = item.kept_files.iter().map(|file| file.size_bytes).sum();
+            item.total_size_text = format_size_bytes(item.total_size_bytes);
+            item.needs_clean = needs_clean;
+        }
+
+        if let Some(col) = collected.iter_mut().find(|item| item.entry.full_path == old_path) {
+            let update_entry = |entry: &mut Cd2Entry| {
+                let Some(path) = updated_path(&entry.full_path) else { return false };
+                entry.name = name_of(&path);
+                entry.full_path = path;
+                true
+            };
+            col.entry.name = name_of(new_path);
+            col.entry.full_path = new_path.to_string();
+            col.all_files.retain_mut(update_entry);
+            col.non_ad_dirs.retain_mut(update_entry);
+            col.ad_dirs.retain_mut(update_entry);
+            let mut next_children = std::collections::HashMap::<String, Vec<Cd2Entry>>::new();
+            for (dir, children) in std::mem::take(&mut col.dir_children) {
+                if let Some(path) = updated_path(&dir) {
+                    next_children.entry(path).or_default();
+                }
+                for mut child in children {
+                    if update_entry(&mut child) {
+                        next_children.entry(parent_dir_of(&child.full_path).to_string())
+                            .or_default().push(child);
+                    }
+                }
+            }
+            col.dir_children = next_children;
+        }
+    })
+}
+
+fn remove_archived_item_from_snapshot(app: &AppHandle, item_path: &str) -> Result<(), String> {
+    update_inbox_snapshot(app, |collected, plan| {
+        plan.items.retain(|item| item.full_path.trim_end_matches('/') != item_path);
+        collected.retain(|item| item.entry.full_path.trim_end_matches('/') != item_path);
+    })
+}
+
+fn update_inbox_snapshot(
+    app: &AppHandle,
+    update: impl FnOnce(&mut Vec<CollectedTopEntry>, &mut InboxScanResponse),
+) -> Result<(), String> {
+    let mut conn = crate::v2_config::open(app)?;
+    ensure_organize_schema(&conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
+    if let Some((inbox_path, scanned_at, _, mut collected, mut plan)) = read_inbox_snapshot(&tx)? {
+        if configured_inbox_path(&tx) == inbox_path {
+            update(&mut collected, &mut plan);
+            write_inbox_snapshot(&tx, &inbox_path, &collected, &plan, scanned_at)?;
         }
     }
-    stripped
+    tx.commit().map_err(|err| err.to_string())
+}
+
+async fn collect_inbox_tree_async(
+    origin: &str,
+    user: &str,
+    pass: &str,
+    inbox_path: &str,
+    track_progress: bool,
+) -> Result<Vec<CollectedTopEntry>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(6))
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
+
+    let token = cd2_login(&client, origin, user, pass).await?;
+    cd2_ensure_folder(&client, origin, &token, inbox_path).await?;
+    let mut top_entries = Vec::new();
+    for entry in cd2_list_sub_files(&client, origin, &token, inbox_path).await? {
+        if entry.name == "_Trash" || entry.name.starts_with('.') {
+            continue;
+        }
+        if let Some(category) = inbox_subdir_to_category(&entry.name).filter(|_| entry.is_dir) {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let children = cd2_list_sub_files(&client, origin, &token, &entry.full_path).await?;
+            top_entries.extend(children.into_iter()
+                .filter(|child| !child.name.starts_with('.'))
+                .map(|child| (child, Some(category.to_string()))));
+        } else {
+            top_entries.push((entry, None));
+        }
+    }
+
+    let total_top = top_entries.len();
+    if track_progress {
+        if let Ok(mut g) = inbox_scan_progress_cell().lock() {
+            g.total_items = total_top;
+            g.scanned_items = 0;
+        }
+    }
+
+    let mut collected: Vec<CollectedTopEntry> = Vec::with_capacity(total_top);
+
+    for (idx, (entry, preset_category)) in top_entries.into_iter().enumerate() {
+        if track_progress {
+            if let Ok(mut g) = inbox_scan_progress_cell().lock() {
+                g.scanned_items = idx;
+                g.current_name = entry.name.clone();
+            }
+        }
+
+        let mut all_files: Vec<Cd2Entry> = Vec::new();
+        let mut ad_dirs: Vec<Cd2Entry> = Vec::new();
+        let mut non_ad_dirs: Vec<Cd2Entry> = Vec::new();
+        let mut dir_children: std::collections::HashMap<String, Vec<Cd2Entry>> = std::collections::HashMap::new();
+        if entry.is_dir {
+            let mut queue: std::collections::VecDeque<(String, u8)> =
+                std::collections::VecDeque::from([(entry.full_path.clone(), 0)]);
+            let mut visited_dirs = 0usize;
+            while let Some((dir, depth)) = queue.pop_front() {
+                if depth > 6 || visited_dirs >= 40 || all_files.len() >= 300 {
+                    continue;
+                }
+                visited_dirs += 1;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if let Ok(children) = cd2_list_sub_files(&client, origin, &token, &dir).await {
+                    for ch in &children {
+                        if ch.is_dir {
+                            if is_ad_dir_name(&ch.name) {
+                                ad_dirs.push(ch.clone());
+                            } else {
+                                non_ad_dirs.push(ch.clone());
+                                if depth < 6 {
+                                    queue.push_back((ch.full_path.clone(), depth + 1));
+                                }
+                            }
+                        } else if all_files.len() < 300 {
+                            all_files.push(ch.clone());
+                        }
+                    }
+                    dir_children.insert(dir, children);
+                }
+            }
+        } else {
+            all_files.push(entry.clone());
+        }
+
+        collected.push(CollectedTopEntry {
+            entry,
+            preset_category,
+            all_files,
+            ad_dirs,
+            non_ad_dirs,
+            dir_children,
+        });
+
+        if track_progress {
+            if let Ok(mut g) = inbox_scan_progress_cell().lock() {
+                g.scanned_items = idx + 1;
+            }
+        }
+    }
+
+    Ok(collected)
+}
+
+type InboxFileCounts = std::collections::HashMap<(String, u64), usize>;
+
+fn count_inbox_files(collected: &[CollectedTopEntry]) -> InboxFileCounts {
+    let mut counts = InboxFileCounts::new();
+    for item in collected.iter().filter(|item| item.entry.is_dir) {
+        let mut seen = std::collections::HashSet::new();
+        for file in &item.all_files {
+            let key = (file.name.to_ascii_lowercase(), file.size_bytes);
+            if seen.insert(key.clone()) {
+                *counts.entry(key).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
+}
+
+fn is_numbered_gallery_image(name: &str) -> bool {
+    if !is_image_ext(&file_ext_lower(name)) {
+        return false;
+    }
+    let (stem, _) = split_stem_ext(name);
+    stem.rsplit_once(['-', '_', '@', ' ']).is_some_and(|(prefix, number)| {
+        is_domain_tld_suffix(prefix)
+            && !number.is_empty()
+            && number.bytes().all(|ch| ch.is_ascii_digit())
+    })
+}
+
+fn build_inbox_plan_from_collected(
+    collected: &[CollectedTopEntry],
+    clean_rules: &[InboxCleanRule],
+    cfg: &OfflineDownloadConfig,
+) -> InboxScanResponse {
+    let counts = count_inbox_files(collected);
+    let rules = prepare_clean_rules(clean_rules);
+    InboxScanResponse {
+        inbox_path: cfg.inbox_path.clone(),
+        trash_path: cfg.trash_path.clone(),
+        config: cfg.clone(),
+        items: collected.iter()
+            .map(|item| build_single_inbox_plan_item(item, &rules, &counts, None))
+            .collect(),
+    }
+}
+
+fn build_single_inbox_plan_item(
+    item: &CollectedTopEntry,
+    clean_rules: &[PreparedCleanRule<'_>],
+    cross_folder_counts: &InboxFileCounts,
+    category_override: Option<&str>,
+) -> InboxPlanItem {
+    let entry = &item.entry;
+    let all_files = &item.all_files;
+    let dir_children = &item.dir_children;
+    let preset_category = category_override.or(item.preset_category.as_deref()).map(str::to_string);
+
+    let folder_core_name = strip_site_watermarks(&entry.name, !entry.is_dir);
+    let max_video_bytes = all_files
+        .iter()
+        .filter(|f| is_video_ext(&file_ext_lower(&f.name)))
+        .map(|f| f.size_bytes)
+        .max()
+        .unwrap_or(0);
+    let has_main_video = max_video_bytes >= 52_428_800;
+    let has_large_movie = max_video_bytes >= 314_572_800;
+    let has_any_real_video = has_main_video || all_files.iter().any(|f| {
+        is_video_ext(&file_ext_lower(&f.name))
+            && (f.size_bytes >= 31_457_280
+                || stem_overlaps_folder(&strip_site_watermarks(&f.name, true), &folder_core_name))
+    });
+    let explicit_jav_num = if preset_category.as_deref().is_none_or(|category| category == "movie") {
+        extract_explicit_jav_number(&folder_core_name)
+    } else {
+        None
+    };
+    let folder_has_jav_movies = explicit_jav_num.is_some()
+        || (preset_category.as_deref().is_none_or(|category| category == "movie")
+            && all_files.iter().any(|f| {
+                is_video_ext(&file_ext_lower(&f.name))
+                    && f.size_bytes >= 314_572_800
+                    && extract_explicit_jav_number(&f.name).is_some()
+            }));
+
+    let built_in_junk = |f: &Cd2Entry, category: &str| {
+        if category == "comic"
+            || (matches!(category, "gallery" | "creator" | "collection")
+                && is_numbered_gallery_image(&f.name))
+        {
+            return None;
+        }
+        let movie_rules = matches!(category, "movie" | "auto");
+        let is_duplicate = movie_rules
+            && cross_folder_counts
+                .get(&(f.name.to_ascii_lowercase(), f.size_bytes))
+                .is_some_and(|&count| count >= 2);
+        junk_reason_for_file(
+            &f.name,
+            &f.full_path,
+            &entry.full_path,
+            f.size_bytes,
+            explicit_jav_num.as_deref().filter(|_| movie_rules),
+            movie_rules && folder_has_jav_movies,
+            movie_rules && has_large_movie,
+            max_video_bytes,
+            movie_rules && has_any_real_video,
+            &folder_core_name,
+            is_duplicate,
+        )
+    };
+    let custom_junk = |f: &Cd2Entry| clean_rules.iter().find(|r| {
+        r.rule.rule_type == "junk_delete"
+            && r.rule.max_size_mb.is_none_or(|mb| f.size_bytes <= mb.saturating_mul(1024 * 1024))
+            && rule_matches_name(r, &f.name)
+    });
+    let matches_rule = |rule_type: &str, name: &str| clean_rules.iter()
+        .any(|r| r.rule.rule_type == rule_type && rule_matches_name(r, name));
+    let suggested_category = preset_category.clone().unwrap_or_else(|| {
+        let mut kept_videos = 0;
+        let mut kept_images = 0;
+        let mut largest_archive = None;
+        for file in all_files {
+            let ext = file_ext_lower(&file.name);
+            if !(is_video_ext(&ext) || is_image_ext(&ext) || is_archive_ext(&ext)) {
+                continue;
+            }
+            if !matches_rule("keep_whitelist", &file.name)
+                && (built_in_junk(file, "auto").is_some() || custom_junk(file).is_some())
+            {
+                continue;
+            }
+            if is_video_ext(&ext) {
+                kept_videos += 1;
+            } else if is_image_ext(&ext) {
+                kept_images += 1;
+            } else {
+                largest_archive = largest_archive.max(Some(file.size_bytes));
+            }
+        }
+        let lower_name = entry.name.to_ascii_lowercase();
+        let category = if folder_has_jav_movies && (has_main_video || kept_videos > 0) {
+            "movie"
+        } else if ["写真", "套图", "cos", "私房"].iter().any(|token| lower_name.contains(token)) {
+            "gallery"
+        } else if largest_archive.is_some_and(|size| kept_videos == 0 || size >= 2_097_152)
+            || (kept_videos == 0 && kept_images >= 8)
+        {
+            "comic"
+        } else if has_main_video || kept_videos > 0 {
+            "creator"
+        } else {
+            "collection"
+        };
+        category.to_string()
+    });
+
+    let is_movie = suggested_category == "movie";
+    let is_comic = suggested_category == "comic";
+    let preserve_numbered_images = matches!(suggested_category.as_str(), "gallery" | "creator" | "collection");
+    let mut kept_files = Vec::new();
+    let mut junk_files = Vec::new();
+    let mut junk_set = std::collections::HashSet::new();
+    let mut total_size = 0u64;
+    for f in all_files {
+        total_size = total_size.saturating_add(f.size_bytes);
+        let reason = if is_comic || matches_rule("keep_whitelist", &f.name) {
+            None
+        } else {
+            built_in_junk(f, &suggested_category).map(str::to_string).or_else(|| {
+                custom_junk(f).map(|rule| format!("自定义广告规则：{}", rule.rule.name))
+            })
+        };
+        let is_junk = reason.is_some();
+        let file = InboxFileEntry {
+            name: f.name.clone(),
+            full_path: f.full_path.clone(),
+            size_bytes: f.size_bytes,
+            size_text: format_size_bytes(f.size_bytes),
+            reason: reason.unwrap_or_default(),
+        };
+        if is_junk {
+            junk_set.insert(f.full_path.clone());
+            junk_files.push(file);
+        } else {
+            kept_files.push(file);
+        }
+    }
+    if !is_comic {
+        for dir in &item.ad_dirs {
+            junk_set.insert(dir.full_path.clone());
+            junk_files.push(InboxFileEntry {
+                name: format!("{}/", dir.name),
+                full_path: dir.full_path.clone(),
+                size_bytes: dir.size_bytes,
+                size_text: "目录".to_string(),
+                reason: "广告子目录".to_string(),
+            });
+        }
+    }
+
+    let mut flatten_source_dir = None;
+    let mut flatten_wrapper_dir = None;
+    let mut flatten_levels = 0;
+    let multiple_comic_archives = is_comic && all_files.iter()
+        .filter(|f| is_archive_ext(&file_ext_lower(&f.name)))
+        .take(2).count() > 1;
+    if entry.is_dir && !multiple_comic_archives {
+        let mut current = entry;
+        while let Some(children) = dir_children.get(&current.full_path) {
+            let mut subdirs = children.iter().filter(|c| c.is_dir && !junk_set.contains(&c.full_path));
+            let only_subdir = subdirs.next();
+            let has_multiple_subdirs = subdirs.next().is_some();
+            if is_comic && (has_multiple_subdirs || (only_subdir.is_some()
+                && children.iter().any(|c| !c.is_dir)))
+            {
+                flatten_source_dir = None;
+                flatten_wrapper_dir = None;
+                flatten_levels = 0;
+                break;
+            }
+            let Some(only_subdir) = only_subdir.filter(|_| !has_multiple_subdirs) else {
+                break;
+            };
+            let Some(inner) = dir_children.get(&only_subdir.full_path) else {
+                break;
+            };
+            let remaining_names: std::collections::HashSet<String> = children.iter()
+                .filter(|c| !c.is_dir && !junk_set.contains(&c.full_path))
+                .map(|c| c.name.to_ascii_lowercase())
+                .collect();
+            let redundant_same = is_movie && current.full_path == entry.full_path
+                && is_redundant_same_named_subdir(&current.name, &only_subdir.name)
+                && !inner.iter().any(|c| remaining_names.contains(&c.name.to_ascii_lowercase()));
+            if !remaining_names.is_empty() && !redundant_same {
+                break;
+            }
+            flatten_wrapper_dir.get_or_insert_with(|| only_subdir.full_path.clone());
+            flatten_source_dir = Some(only_subdir.full_path.clone());
+            flatten_levels += 1;
+            current = only_subdir;
+        }
+    }
+
+    let main_video = kept_files.iter()
+        .filter(|f| is_video_ext(&file_ext_lower(&f.name)))
+        .max_by_key(|f| f.size_bytes);
+    let movie_code = if is_movie {
+        explicit_jav_num.or_else(|| {
+            let main = main_video?;
+            (kept_files.iter().filter(|f| is_video_ext(&file_ext_lower(&f.name))).count() == 1)
+                .then(|| extract_explicit_jav_number(&strip_site_watermarks(&main.name, true)))
+                .flatten()
+        })
+    } else {
+        None
+    };
+    let clean_name = |name: &str, is_file: bool, code: Option<&str>| {
+        if matches_rule("rename_protect", name) {
+            return name.to_string();
+        }
+        let stripped = if is_file && preserve_numbered_images && is_numbered_gallery_image(name) {
+            name.to_string()
+        } else {
+            strip_site_watermarks(name, is_file)
+        };
+        let (stem, ext) = if is_file { split_stem_ext(&stripped) } else { (stripped, None) };
+        let stem = code.unwrap_or(&stem);
+        let custom = apply_rename_strip_rules(stem, clean_rules);
+        let final_stem = if custom.is_empty() { stem } else { &custom };
+        match ext {
+            Some(ext) => format!("{final_stem}.{ext}"),
+            None => final_stem.to_string(),
+        }
+    };
+    let mut file_renames = Vec::new();
+    if entry.is_dir {
+        for file in &kept_files {
+            let video_code = movie_code.as_deref().filter(|code| {
+                main_video.is_some_and(|main| main.full_path == file.full_path)
+                    && !looks_like_multipart_video(&file.name)
+                    && !extract_explicit_jav_number(&file.name).is_some_and(|found| found != *code)
+            });
+            let cleaned = clean_name(&file.name, true, video_code);
+            if cleaned != file.name && !cleaned.is_empty() {
+                file_renames.push(InboxFileRename {
+                    full_path: file.full_path.clone(),
+                    old_name: file.name.clone(),
+                    new_name: cleaned,
+                });
+            }
+        }
+    }
+    let suggested_name = clean_name(&entry.name, !entry.is_dir, movie_code.as_deref());
+    let needs_clean = !junk_files.is_empty() || !file_renames.is_empty()
+        || flatten_levels > 0 || suggested_name != entry.name;
+    let sub_dirs = item.non_ad_dirs.iter()
+        .chain(item.ad_dirs.iter().filter(|_| is_comic))
+        .map(|dir| {
+            let prefix = join_cloud_path(&dir.full_path, "");
+            let mut nested_count = 0;
+            let mut nested_size = 0u64;
+            for file in all_files.iter().filter(|f| f.full_path.starts_with(&prefix)) {
+                nested_count += 1;
+                nested_size = nested_size.saturating_add(file.size_bytes);
+            }
+            let rel = dir.full_path.strip_prefix(&entry.full_path)
+                .map(|path| path.trim_start_matches('/'))
+                .filter(|path| !path.is_empty())
+                .unwrap_or(&dir.name);
+            InboxFileEntry {
+                name: format!("{rel}/"),
+                full_path: dir.full_path.clone(),
+                size_bytes: nested_size,
+                size_text: format!("{nested_count} 个文件 · {}", format_size_bytes(nested_size)),
+                reason: String::new(),
+            }
+        })
+        .collect();
+
+    InboxPlanItem {
+        name: entry.name.clone(),
+        full_path: entry.full_path.clone(),
+        is_dir: entry.is_dir,
+        total_size_bytes: total_size,
+        total_size_text: format_size_bytes(total_size),
+        suggested_name,
+        suggested_category,
+        preset_category,
+        needs_clean,
+        flatten_source_dir,
+        flatten_wrapper_dir,
+        flatten_levels,
+        kept_files,
+        junk_files,
+        file_renames,
+        sub_dirs,
+    }
+}
+
+pub fn get_inbox_organize_state(app: &AppHandle) -> Result<InboxOrganizeState, String> {
+    recover_stale_clean_jobs_once(app);
+    let cfg = get_offline_download_config(app)?;
+    let snap = load_inbox_snapshot(app)?;
+    let (has_snapshot, scanned_at, updated_at, items) = match snap {
+        Some((snap_inbox, sat, uat, _, plan)) if snap_inbox == cfg.inbox_path => {
+            (true, Some(sat), Some(uat), plan.items)
+        }
+        _ => (false, None, None, Vec::new()),
+    };
+    let scan = inbox_scan_progress_cell()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let conn = crate::v2_config::open(app)?;
+    ensure_organize_schema(&conn)?;
+    let clean_jobs = list_recent_clean_jobs(&conn)?;
+    let active_clean_count = clean_jobs
+        .iter()
+        .filter(|j| j.status == "queued" || j.status == "running")
+        .count();
+    Ok(InboxOrganizeState {
+        inbox_path: cfg.inbox_path.clone(),
+        trash_path: cfg.trash_path.clone(),
+        config: cfg,
+        has_snapshot,
+        scanned_at,
+        updated_at,
+        items,
+        scan,
+        clean_jobs,
+        active_clean_count,
+    })
+}
+
+pub fn recompute_inbox_plan(app: &AppHandle) -> Result<InboxOrganizeState, String> {
+    let cfg = get_offline_download_config(app)?;
+    let clean_rules = list_inbox_clean_rules(app)?;
+    let mut conn = crate::v2_config::open(app)?;
+    ensure_organize_schema(&conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
+    if let Some((snap_inbox, scanned_at, _, collected, _)) = read_inbox_snapshot(&tx)? {
+        if snap_inbox == cfg.inbox_path && snap_inbox == configured_inbox_path(&tx) {
+            let next_plan = build_inbox_plan_from_collected(&collected, &clean_rules, &cfg);
+            write_inbox_snapshot(&tx, &snap_inbox, &collected, &next_plan, scanned_at)?;
+        }
+    }
+    tx.commit().map_err(|err| err.to_string())?;
+    get_inbox_organize_state(app)
+}
+
+pub fn recompute_inbox_item_category(
+    app: &AppHandle,
+    item_path: &str,
+    category: &str,
+) -> Result<InboxPlanItem, String> {
+    let category = category.trim();
+    if category_inbox_subdir(category).is_none() {
+        return Err(format!("无效的收件箱分类：{category}"));
+    }
+    let item_path = item_path.trim().trim_end_matches('/');
+    let clean_rules = list_inbox_clean_rules(app)?;
+    let rules = prepare_clean_rules(&clean_rules);
+    let mut conn = crate::v2_config::open(app)?;
+    ensure_organize_schema(&conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
+    let (inbox_path, scanned_at, _, mut collected, mut plan) = read_inbox_snapshot(&tx)?
+        .filter(|snapshot| snapshot.0 == configured_inbox_path(&tx))
+        .ok_or_else(|| "没有可用的收件箱扫描快照，请先扫描".to_string())?;
+    let counts = count_inbox_files(&collected);
+    let raw_item = collected.iter_mut()
+        .find(|item| item.entry.full_path.trim_end_matches('/') == item_path)
+        .ok_or_else(|| "扫描快照中没有找到该条目的原始目录树，请重新扫描".to_string())?;
+    let plan_item = plan.items.iter_mut()
+        .find(|item| item.full_path.trim_end_matches('/') == item_path)
+        .ok_or_else(|| "扫描快照中没有找到该条目的清洗计划，请重新扫描".to_string())?;
+    let updated = build_single_inbox_plan_item(raw_item, &rules, &counts, Some(category));
+    raw_item.preset_category = updated.preset_category.clone();
+    *plan_item = updated.clone();
+    write_inbox_snapshot(&tx, &inbox_path, &collected, &plan, scanned_at)?;
+    tx.commit().map_err(|err| err.to_string())?;
+    Ok(updated)
+}
+
+pub fn start_inbox_scan_async(app: &AppHandle) -> Result<InboxOrganizeState, String> {
+    recover_stale_clean_jobs_once(app);
+    let cfg = get_offline_download_config(app)?;
+    let (origin, user, pass) = {
+        let conn = crate::v2_config::open(app)?;
+        resolve_cd2_grpc_credentials(&conn)?
+    };
+    if INBOX_SCAN_RUNNING.swap(true, Ordering::SeqCst) {
+        return get_inbox_organize_state(app);
+    }
+    let started_at = now_ts();
+    if let Ok(mut g) = inbox_scan_progress_cell().lock() {
+        *g = InboxScanProgress {
+            running: true,
+            scanned_items: 0,
+            total_items: 0,
+            current_name: "正在读取收件箱目录…".to_string(),
+            started_at: Some(started_at),
+            finished_at: None,
+            last_error: None,
+        };
+    }
+
+    let app_clone = app.clone();
+    let inbox_path = cfg.inbox_path.clone();
+    crate::rt::spawn(async move {
+        struct ScanGuard;
+        impl Drop for ScanGuard {
+            fn drop(&mut self) {
+                INBOX_SCAN_RUNNING.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = ScanGuard;
+
+        match collect_inbox_tree_async(&origin, &user, &pass, &inbox_path, true).await {
+            Ok(collected) => {
+                let latest_cfg = get_offline_download_config(&app_clone)
+                    .ok()
+                    .filter(|latest| latest.inbox_path == inbox_path)
+                    .unwrap_or(cfg);
+                let clean_rules = list_inbox_clean_rules(&app_clone).unwrap_or_default();
+                let plan = build_inbox_plan_from_collected(&collected, &clean_rules, &latest_cfg);
+                let finished = now_ts();
+                let save_res = save_inbox_snapshot(&app_clone, &inbox_path, &collected, &plan, finished);
+                if let Ok(mut g) = inbox_scan_progress_cell().lock() {
+                    g.running = false;
+                    g.finished_at = Some(finished);
+                    g.current_name.clear();
+                    g.last_error = save_res.err();
+                }
+            }
+            Err(err) => {
+                if let Ok(mut g) = inbox_scan_progress_cell().lock() {
+                    g.running = false;
+                    g.finished_at = Some(now_ts());
+                    g.current_name.clear();
+                    g.last_error = Some(err);
+                }
+            }
+        }
+    });
+
+    get_inbox_organize_state(app)
 }
 
 pub fn scan_offline_inbox(app: &AppHandle) -> Result<InboxScanResponse, String> {
@@ -2122,358 +3176,660 @@ pub fn scan_offline_inbox(app: &AppHandle) -> Result<InboxScanResponse, String> 
         resolve_cd2_grpc_credentials(&conn)?
     };
     let inbox_path = cfg.inbox_path.clone();
-    let trash_path = cfg.trash_path.clone();
-    let cfg_clone = cfg.clone();
     let clean_rules = list_inbox_clean_rules(app).unwrap_or_default();
 
-    crate::rt::block_on(async move {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(6))
-            .build()
-            .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
+    let collected = crate::rt::block_on(async move {
+        collect_inbox_tree_async(&origin, &user, &pass, &inbox_path, false).await
+    })?;
+    let plan = build_inbox_plan_from_collected(&collected, &clean_rules, &cfg);
+    save_inbox_snapshot(app, &cfg.inbox_path, &collected, &plan, now_ts())?;
+    Ok(plan)
+}
 
-        let token = cd2_login(&client, &origin, &user, &pass).await?;
-        cd2_ensure_folder(&client, &origin, &token, &inbox_path).await?;
-        let top_entries = cd2_list_sub_files(&client, &origin, &token, &inbox_path).await?;
+fn is_valid_cloud_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '\\']) && !matches!(name, "." | "..")
+}
 
-        struct CollectedTopEntry {
-            entry: Cd2Entry,
-            all_files: Vec<Cd2Entry>,
-            ad_dirs: Vec<Cd2Entry>,
-            non_ad_dirs: Vec<Cd2Entry>,
-            dir_children: std::collections::HashMap<String, Vec<Cd2Entry>>,
+fn comic_library_archive_dir(app: &AppHandle) -> Option<String> {
+    let conn = crate::v2_config::open(app).ok()?;
+    // The current module schema stores its primary root in remote_path.
+    [
+        "SELECT root_path FROM library_modules WHERE id = 'comics'",
+        "SELECT remote_path FROM library_modules WHERE id = 'comics'",
+    ].into_iter().find_map(|sql| {
+        conn.query_row(sql, [], |row| row.get::<_, String>(0)).ok()
+            .filter(|path| !path.trim().is_empty())
+    })
+}
+
+fn clean_archive_target(
+    app: &AppHandle,
+    cfg: &OfflineDownloadConfig,
+    category: &str,
+    explicit: Option<&str>,
+) -> Option<String> {
+    if let Some(path) = explicit.filter(|path| !path.trim().is_empty()) {
+        return Some(normalize_cloud_path(path, ""));
+    }
+    let path = match category {
+        "movie" => &cfg.movie_dir,
+        "comic" if !cfg.comic_dir.trim().is_empty() => &cfg.comic_dir,
+        "comic" => {
+            if let Some(path) = comic_library_archive_dir(app) {
+                return Some(normalize_cloud_path(&path, ""));
+            }
+            &cfg.comic_pending_dir
         }
+        "creator" => &cfg.creator_pending_dir,
+        "gallery" if !cfg.gallery_pending_dir.trim().is_empty() => &cfg.gallery_pending_dir,
+        "gallery" => &cfg.gallery_dir,
+        "collection" => &cfg.collection_pending_dir,
+        _ => return None,
+    };
+    (!path.trim().is_empty()).then(|| normalize_cloud_path(path, ""))
+}
 
-        // Pass 1: collect directory trees (up to depth 6, capped at 300 entries per top item)
-        // and count cross-folder duplicate boilerplate files
-        let mut collected: Vec<CollectedTopEntry> = Vec::new();
-        let mut cross_folder_counts: std::collections::HashMap<(String, u64), usize> = std::collections::HashMap::new();
+async fn move_inbox_item_to_archive(
+    client: &reqwest::Client,
+    origin: &str,
+    token: &str,
+    item_path: &str,
+    dest_dir: &str,
+) -> Result<String, String> {
+    if dest_dir == parent_dir_of(item_path) || dest_dir == item_path
+        || is_cloud_descendant(dest_dir, item_path)
+    {
+        return Err("归档目标不能是条目的当前父目录、条目本身或其子目录".into());
+    }
+    cd2_ensure_folder(client, origin, token, dest_dir).await?;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let mut payload = Vec::new();
+    encode_string_field(1, item_path, &mut payload);
+    encode_string_field(2, dest_dir, &mut payload);
+    let res = cd2_grpc_call(client, origin, "MoveFile", &payload, Some(token)).await?;
+    if res.grpc_status != 0 {
+        return Err(format!("归档移动失败：{}", res.grpc_message));
+    }
+    Ok(join_cloud_path(dest_dir, item_path.rsplit('/').next().unwrap_or_default()))
+}
 
-        for entry in top_entries {
-            if entry.name == "_Trash" || entry.name.starts_with('.') {
+async fn list_flatten_shell_children(
+    client: &reqwest::Client,
+    origin: &str,
+    token: &str,
+    item_path: &str,
+    source_dir: &str,
+    comic: bool,
+) -> Option<Vec<Cd2Entry>> {
+    let mut current = source_dir;
+    let mut result = Vec::new();
+    let mut source_names = std::collections::HashSet::new();
+    for _ in 0..=6 {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let children = cd2_list_sub_files(client, origin, token, current).await.ok()?;
+        if current == source_dir {
+            if comic && (children.iter().any(|entry| entry.is_dir)
+                || children.iter().filter(|entry| is_archive_ext(&file_ext_lower(&entry.name)))
+                    .take(2).count() > 1)
+            {
+                return None;
+            }
+            source_names.extend(children.iter().map(|entry| entry.name.to_ascii_lowercase()));
+            result = children;
+        } else {
+            let is_root = current == item_path;
+            if children.iter().any(|entry| {
+                if entry.is_dir && (source_dir == entry.full_path
+                    || is_cloud_descendant(source_dir, &entry.full_path))
+                {
+                    return false;
+                }
+                !is_root || comic || source_names.contains(&entry.name.to_ascii_lowercase())
+            }) {
+                return None;
+            }
+            if is_root {
+                return Some(result);
+            }
+        }
+        current = parent_dir_of(current);
+    }
+    None
+}
+
+async fn run_single_inbox_clean_async(
+    app: &AppHandle,
+    cfg: &OfflineDownloadConfig,
+    origin: &str,
+    user: &str,
+    pass: &str,
+    mut req: CleanInboxItemRequest,
+    job_id: Option<&str>,
+) -> Result<(CleanInboxItemResponse, usize, bool), String> {
+    let item_path = req.item_path.trim().trim_end_matches('/').to_string();
+    ensure_valid_inbox_item_path(&item_path, cfg)?;
+    req.flatten_source_dir = req.flatten_source_dir.take().map(|value| value.trim().trim_end_matches('/').to_string());
+    req.flatten_wrapper_dir = req.flatten_wrapper_dir.take().map(|value| value.trim().trim_end_matches('/').to_string());
+    let snapshot_item = load_inbox_snapshot(app)?
+        .filter(|snapshot| snapshot.0 == cfg.inbox_path)
+        .and_then(|snapshot| snapshot.4.items.into_iter().find(|item| item.full_path == item_path));
+    let category = req.category.as_deref().map(str::trim).filter(|category| !category.is_empty())
+        .or_else(|| snapshot_item.as_ref().map(|item| item.suggested_category.as_str()))
+        .or_else(|| {
+            let parent = parent_dir_of(&item_path);
+            (parent_dir_of(parent) == cfg.inbox_path)
+                .then(|| parent.rsplit('/').next().and_then(inbox_subdir_to_category))
+                .flatten()
+        })
+        .unwrap_or("auto");
+    let wants_archive = req.archive_after_clean == Some(true);
+    let archive_target = wants_archive
+        .then(|| clean_archive_target(app, cfg, category, req.archive_target_dir.as_deref()))
+        .flatten();
+    let flatten_all = category != "comic" && req.flatten_all_to_root;
+    let wrapper = req.flatten_source_dir.as_deref().zip(req.flatten_wrapper_dir.as_deref());
+    let wrapper = wrapper.filter(|(source, wrapper)| {
+        is_cloud_descendant(source, &item_path)
+            && parent_dir_of(wrapper) == item_path
+            && (source == wrapper || is_cloud_descendant(source, wrapper))
+            && (category != "comic" || snapshot_item.as_ref().is_some_and(|plan| {
+                plan.flatten_source_dir.as_deref() == Some(*source)
+                    && plan.flatten_wrapper_dir.as_deref() == Some(*wrapper)
+            }))
+    });
+    let item_name = item_path.rsplit('/').next().unwrap_or("item").to_string();
+    let trash_dir = join_cloud_path(&cfg.trash_path, &item_name);
+    let renames_vec = req.file_renames.clone().unwrap_or_default();
+    let total_steps = req.trash_paths.len()
+        + renames_vec.len()
+        + usize::from(flatten_all || wrapper.is_some())
+        + usize::from(archive_target.is_some())
+        + usize::from(
+            req.new_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != item_name)
+                .is_some(),
+        );
+    let total_steps = total_steps.max(1);
+    let mut done_steps = 0usize;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(6))
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
+
+    if let Some(jid) = job_id {
+        update_clean_job_progress(app, jid, "连接网盘中…", 0, total_steps, 0, 0);
+    }
+    let token = cd2_login(&client, origin, user, pass).await?;
+    let mut moved = 0usize;
+    let mut renamed_files = 0usize;
+    let mut trashed_item = false;
+    let mut effective_trash = Vec::new();
+    let mut effective_renames = Vec::new();
+    let mut flattened_moves = Vec::new();
+    let mut removed_wrappers = Vec::new();
+    let mut incomplete_stage = None;
+
+    // 1. Move junk files into _Trash/<item_name> (ZERO permanent deletion, serial 450ms pacing)
+    if !req.trash_paths.is_empty() {
+        cd2_ensure_folder(&client, origin, &token, &trash_dir).await?;
+        for (idx, p) in req.trash_paths.iter().enumerate() {
+            let clean_p = p.trim().trim_end_matches('/');
+            if clean_p != item_path && !is_cloud_descendant(clean_p, &item_path) {
                 continue;
             }
+            if let Some(jid) = job_id {
+                update_clean_job_progress(
+                    app,
+                    jid,
+                    &format!("移入回收站 {}/{}", idx + 1, req.trash_paths.len()),
+                    done_steps,
+                    total_steps,
+                    moved,
+                    renamed_files,
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let mut payload = Vec::new();
+            encode_string_field(1, clean_p, &mut payload);
+            encode_string_field(2, &trash_dir, &mut payload);
+            let res = cd2_grpc_call(&client, origin, "MoveFile", &payload, Some(&token)).await?;
+            if res.grpc_status != 0 {
+                if !is_cd2_missing_error(&res.grpc_message) {
+                    return Err(format!("移入回收站失败（已中止防风控）：{}", res.grpc_message));
+                }
+            } else {
+                moved += 1;
+            }
+            if clean_p == item_path {
+                trashed_item = true;
+            }
+            effective_trash.push(clean_p.to_string());
+            done_steps += 1;
+        }
+    }
 
-            let mut all_files: Vec<Cd2Entry> = Vec::new();
-            let mut ad_dirs: Vec<Cd2Entry> = Vec::new();
-            let mut non_ad_dirs: Vec<Cd2Entry> = Vec::new();
-            let mut dir_children: std::collections::HashMap<String, Vec<Cd2Entry>> = std::collections::HashMap::new();
-            if entry.is_dir {
-                let mut queue: std::collections::VecDeque<(String, u8)> = std::collections::VecDeque::from([(entry.full_path.clone(), 0)]);
-                let mut visited_dirs = 0usize;
-                while let Some((dir, depth)) = queue.pop_front() {
-                    if depth > 6 || visited_dirs >= 40 || all_files.len() >= 300 {
+    // 2. Rename kept files to remove website watermarks
+    if !trashed_item && !renames_vec.is_empty() {
+        for (idx, r) in renames_vec.iter().enumerate() {
+            if req.trash_paths.iter().any(|p| p.trim() == r.full_path.trim()) {
+                done_steps += 1;
+                continue;
+            }
+            let fp = r.full_path.trim();
+            let nn = r.new_name.trim();
+            if !is_valid_cloud_name(nn)
+                || (fp != item_path && !is_cloud_descendant(fp, &item_path))
+            {
+                done_steps += 1;
+                continue;
+            }
+            if let Some(jid) = job_id {
+                update_clean_job_progress(
+                    app,
+                    jid,
+                    &format!("文件改名 {}/{}", idx + 1, renames_vec.len()),
+                    done_steps,
+                    total_steps,
+                    moved,
+                    renamed_files,
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let mut payload = Vec::new();
+            encode_string_field(1, fp, &mut payload);
+            encode_string_field(2, nn, &mut payload);
+            let res = cd2_grpc_call(&client, origin, "RenameFile", &payload, Some(&token)).await?;
+            if res.grpc_status == 0 {
+                renamed_files += 1;
+                effective_renames.push(r.clone());
+            } else {
+                incomplete_stage.get_or_insert("文件重命名失败");
+            }
+            done_steps += 1;
+        }
+    }
+
+    // 3. Flatten nested subfolders if requested
+    let mut flattened = false;
+    if !trashed_item && flatten_all {
+        if let Some(jid) = job_id {
+            update_clean_job_progress(app, jid, "扁平化整理子目录…", done_steps, total_steps, moved, renamed_files);
+        }
+        if let Ok(root_children) = cd2_list_sub_files(&client, origin, &token, &item_path).await {
+            let mut existing_root_names: std::collections::HashSet<String> = root_children
+                .iter()
+                .filter(|c| !c.is_dir)
+                .map(|c| c.name.to_ascii_lowercase())
+                .collect();
+            let top_sub_dirs: Vec<Cd2Entry> = root_children.into_iter().filter(|c| c.is_dir).collect();
+            for top_dir in top_sub_dirs {
+                let mut nested_files: Vec<Cd2Entry> = Vec::new();
+                let mut walk_q: std::collections::VecDeque<(String, u8)> =
+                    std::collections::VecDeque::from([(top_dir.full_path.clone(), 1)]);
+                let mut visited = 0usize;
+                let mut all_moved = true;
+                while let Some((d, depth)) = walk_q.pop_front() {
+                    if depth > 6 || visited >= 40 {
+                        all_moved = false;
                         continue;
                     }
-                    visited_dirs += 1;
+                    visited += 1;
                     tokio::time::sleep(Duration::from_millis(120)).await;
-                    if let Ok(children) = cd2_list_sub_files(&client, &origin, &token, &dir).await {
-                        for ch in &children {
+                    if let Ok(chs) = cd2_list_sub_files(&client, origin, &token, &d).await {
+                        for ch in chs {
                             if ch.is_dir {
-                                if is_ad_dir_name(&ch.name) {
-                                    ad_dirs.push(ch.clone());
-                                } else {
-                                    non_ad_dirs.push(ch.clone());
-                                    if depth < 6 {
-                                        queue.push_back((ch.full_path.clone(), depth + 1));
-                                    }
-                                }
-                            } else if all_files.len() < 300 {
-                                all_files.push(ch.clone());
+                                walk_q.push_back((ch.full_path, depth + 1));
+                            } else {
+                                nested_files.push(ch);
                             }
                         }
-                        dir_children.insert(dir, children);
+                    } else {
+                        all_moved = false;
                     }
                 }
-            } else {
-                all_files.push(entry.clone());
-            }
-
-            if entry.is_dir {
-                let mut seen_in_entry = std::collections::HashSet::new();
-                for f in &all_files {
-                    let key = (f.name.to_ascii_lowercase(), f.size_bytes);
-                    if seen_in_entry.insert(key.clone()) {
-                        *cross_folder_counts.entry(key).or_insert(0) += 1;
+                for nf in nested_files {
+                    let key = nf.name.to_ascii_lowercase();
+                    if existing_root_names.contains(&key) {
+                        all_moved = false;
+                        continue;
+                    }
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    let mut payload = Vec::new();
+                    encode_string_field(1, &nf.full_path, &mut payload);
+                    encode_string_field(2, &item_path, &mut payload);
+                    match cd2_grpc_call(&client, origin, "MoveFile", &payload, Some(&token)).await {
+                        Ok(res) if res.grpc_status == 0 => {
+                            existing_root_names.insert(key);
+                            flattened = true;
+                            flattened_moves.push((nf.full_path, join_cloud_path(&item_path, &nf.name)));
+                        }
+                        _ => {
+                            all_moved = false;
+                        }
                     }
                 }
+                if all_moved {
+                    cd2_ensure_folder(&client, origin, &token, &trash_dir).await?;
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    let mut payload = Vec::new();
+                    encode_string_field(1, &top_dir.full_path, &mut payload);
+                    encode_string_field(2, &trash_dir, &mut payload);
+                    all_moved = cd2_grpc_call(&client, origin, "MoveFile", &payload, Some(&token))
+                        .await.is_ok_and(|res| res.grpc_status == 0);
+                    if all_moved {
+                        removed_wrappers.push(top_dir.full_path);
+                    }
+                }
+                if !all_moved {
+                    incomplete_stage.get_or_insert("部分子目录未能展平");
+                }
             }
-
-            collected.push(CollectedTopEntry {
-                entry,
-                all_files,
-                ad_dirs,
-                non_ad_dirs,
-                dir_children,
-            });
+        } else {
+            incomplete_stage.get_or_insert("读取待展平目录失败");
         }
-
-        let top_dir_count = collected.iter().filter(|c| c.entry.is_dir).count();
-        let mut plan_items = Vec::new();
-
-        // Pass 2: classify kept/junk files, wrapper subfolders, renames, and category suggestions
-        for item in collected {
-            let entry = item.entry;
-            let all_files = item.all_files;
-            let ad_dirs = item.ad_dirs;
-            let non_ad_dirs = item.non_ad_dirs;
-            let dir_children = item.dir_children;
-
-            let folder_core_name = strip_site_watermarks(&entry.name, !entry.is_dir);
-            let has_main_video = all_files
-                .iter()
-                .any(|f| is_video_ext(&file_ext_lower(&f.name)) && f.size_bytes >= 52_428_800);
-            let has_large_movie = all_files
-                .iter()
-                .any(|f| is_video_ext(&file_ext_lower(&f.name)) && f.size_bytes >= 314_572_800);
-            let max_video_bytes: u64 = all_files
-                .iter()
-                .filter(|f| is_video_ext(&file_ext_lower(&f.name)))
-                .map(|f| f.size_bytes)
-                .max()
-                .unwrap_or(0);
-            let has_any_real_video = has_main_video
-                || all_files.iter().any(|f| {
-                    is_video_ext(&file_ext_lower(&f.name))
-                        && (f.size_bytes >= 31_457_280 || stem_overlaps_folder(&strip_site_watermarks(&f.name, true), &folder_core_name))
-                });
-            let explicit_jav_num = extract_explicit_jav_number(&entry.name);
-            let folder_has_jav_movies = explicit_jav_num.is_some()
-                || all_files.iter().any(|f| {
-                    is_video_ext(&file_ext_lower(&f.name))
-                        && f.size_bytes >= 314_572_800
-                        && extract_explicit_jav_number(&f.name).is_some()
-                });
-
-            let mut kept_files = Vec::new();
-            let mut junk_files = Vec::new();
-            let mut junk_set = std::collections::HashSet::new();
-            let mut total_size = 0u64;
-
-            for f in &all_files {
-                total_size = total_size.saturating_add(f.size_bytes);
-                let is_cross_folder_dup = top_dir_count >= 2
-                    && cross_folder_counts
-                        .get(&(f.name.to_ascii_lowercase(), f.size_bytes))
-                        .copied()
-                        .unwrap_or(0)
-                        >= 2;
-                let whitelisted = clean_rules.iter().any(|r| r.enabled && r.rule_type == "keep_whitelist" && rule_matches_name(r, &f.name));
-                let custom_junk = clean_rules.iter().find(|r| r.enabled && r.rule_type == "junk_delete" && rule_matches_name(r, &f.name) && r.max_size_mb.map(|mb| f.size_bytes <= mb.saturating_mul(1024*1024)).unwrap_or(true));
-                let built_in_reason = junk_reason_for_file(
-                    &f.name, &f.full_path, &entry.full_path, f.size_bytes,
-                    explicit_jav_num.as_deref(), folder_has_jav_movies, has_large_movie,
-                    max_video_bytes, has_any_real_video, &folder_core_name, is_cross_folder_dup);
-                if !whitelisted && (built_in_reason.is_some() || custom_junk.is_some()) {
-                    let reason = built_in_reason
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("自定义广告规则：{}", custom_junk.map(|r| r.name.clone()).unwrap_or_default()));
-                    junk_set.insert(f.full_path.clone());
-                    junk_files.push(InboxFileEntry {
-                        name: f.name.clone(),
-                        full_path: f.full_path.clone(),
-                        size_bytes: f.size_bytes,
-                        size_text: format_size_bytes(f.size_bytes),
-                        reason,
-                    });
+        done_steps += 1;
+    } else if let Some((src_dir, wrapper_dir)) = wrapper.filter(|_| !trashed_item) {
+        if let Some(jid) = job_id {
+            update_clean_job_progress(app, jid, "剥离空壳子目录…", done_steps, total_steps, moved, renamed_files);
+        }
+        if let Some(inner_children) = list_flatten_shell_children(
+            &client, origin, &token, &item_path, src_dir, category == "comic",
+        ).await {
+            let mut all_moved = true;
+            for ch in inner_children {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                let mut payload = Vec::new();
+                encode_string_field(1, &ch.full_path, &mut payload);
+                encode_string_field(2, &item_path, &mut payload);
+                if cd2_grpc_call(&client, origin, "MoveFile", &payload, Some(&token)).await
+                    .is_ok_and(|res| res.grpc_status == 0)
+                {
+                    flattened_moves.push((ch.full_path, join_cloud_path(&item_path, &ch.name)));
+                    flattened = true;
                 } else {
-                    kept_files.push(InboxFileEntry {
-                        name: f.name.clone(),
-                        full_path: f.full_path.clone(),
-                        size_bytes: f.size_bytes,
-                        size_text: format_size_bytes(f.size_bytes),
-                        reason: String::new(),
-                    });
+                    all_moved = false;
                 }
             }
-
-            for d in &ad_dirs {
-                junk_set.insert(d.full_path.clone());
-                junk_files.push(InboxFileEntry {
-                    name: format!("{}/", d.name),
-                    full_path: d.full_path.clone(),
-                    size_bytes: d.size_bytes,
-                    size_text: "目录".to_string(),
-                    reason: "广告子目录".to_string(),
-                });
+            if all_moved {
+                cd2_ensure_folder(&client, origin, &token, &trash_dir).await?;
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                let mut payload = Vec::new();
+                encode_string_field(1, wrapper_dir, &mut payload);
+                encode_string_field(2, &trash_dir, &mut payload);
+                all_moved = cd2_grpc_call(&client, origin, "MoveFile", &payload, Some(&token))
+                    .await.is_ok_and(|res| res.grpc_status == 0);
+                if all_moved {
+                    removed_wrappers.push(wrapper_dir.to_string());
+                    flattened = true;
+                }
             }
+            if !all_moved {
+                incomplete_stage.get_or_insert("外壳目录未能完全剥离");
+            }
+        } else {
+            incomplete_stage.get_or_insert("外壳目录内容已变更或读取失败");
+        }
+        done_steps += 1;
+    }
 
-            // Detect single-chain redundant wrapper folders OR single redundant same-named subfolder
-            let mut flatten_source_dir: Option<String> = None;
-            let mut flatten_wrapper_dir: Option<String> = None;
-            let mut flatten_levels = 0usize;
-            if entry.is_dir {
-                let mut cur = entry.full_path.clone();
-                let mut cur_name = entry.name.clone();
-                while let Some(children) = dir_children.get(&cur) {
-                    let sub_dirs: Vec<&Cd2Entry> = children
-                        .iter()
-                        .filter(|c| c.is_dir && !junk_set.contains(&c.full_path))
-                        .collect();
-                    let non_junk_files_here: Vec<&Cd2Entry> = children
-                        .iter()
-                        .filter(|c| !c.is_dir && !junk_set.contains(&c.full_path))
-                        .collect();
-                    if sub_dirs.len() == 1 {
-                        let only_sub = sub_dirs[0];
-                        let empty_shell = non_junk_files_here.is_empty();
-                        let redundant_same = is_redundant_same_named_subdir(&cur_name, &only_sub.name)
-                            && dir_children
-                                .get(&only_sub.full_path)
-                                .map(|inner| {
-                                    let existing_names: std::collections::HashSet<String> = non_junk_files_here
-                                        .iter()
-                                        .map(|f| f.name.to_ascii_lowercase())
-                                        .collect();
-                                    !inner.iter().any(|c| existing_names.contains(&c.name.to_ascii_lowercase()))
-                                })
-                                .unwrap_or(false);
-                        if empty_shell || redundant_same {
-                            if flatten_wrapper_dir.is_none() {
-                                flatten_wrapper_dir = Some(only_sub.full_path.clone());
-                            }
-                            cur = only_sub.full_path.clone();
-                            cur_name = only_sub.name.clone();
-                            flatten_source_dir = Some(cur.clone());
-                            flatten_levels += 1;
-                            continue;
-                        }
-                    }
+    // 4. Rename outer folder/file if requested
+    let mut final_path = effective_renames.iter().find(|rename| rename.full_path.trim() == item_path)
+        .map(|rename| join_cloud_path(parent_dir_of(&item_path), rename.new_name.trim()))
+        .unwrap_or_else(|| item_path.clone());
+    if let Some(new_name) = req.new_name.as_deref().map(str::trim)
+        .filter(|name| !trashed_item && is_valid_cloud_name(name))
+    {
+        if final_path.rsplit('/').next() != Some(new_name) {
+            if let Some(jid) = job_id {
+                update_clean_job_progress(app, jid, "规范重命名目录…", done_steps, total_steps, moved, renamed_files);
+            }
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let mut payload = Vec::new();
+            encode_string_field(1, &final_path, &mut payload);
+            encode_string_field(2, new_name, &mut payload);
+            let res = cd2_grpc_call(&client, origin, "RenameFile", &payload, Some(&token)).await?;
+            if res.grpc_status != 0 {
+                return Err(format!("重命名失败：{}", res.grpc_message));
+            }
+            final_path = join_cloud_path(parent_dir_of(&item_path), new_name);
+        }
+    }
+
+    let mut message = format!("已清洗完成，移入回收站 {moved} 项，重命名 {renamed_files} 个文件");
+    let archive_result = if trashed_item {
+        final_path = join_cloud_path(&trash_dir, &item_name);
+        remove_archived_item_from_snapshot(app, &item_path)?;
+        None
+    } else if let Some(dest_dir) = archive_target.as_deref().filter(|_| incomplete_stage.is_none()) {
+        if let Some(jid) = job_id {
+            update_clean_job_progress(app, jid, "正在归档", done_steps, total_steps, moved, renamed_files);
+        }
+        Some(move_inbox_item_to_archive(&client, origin, &token, &final_path, dest_dir).await)
+    } else {
+        if let Some(stage) = incomplete_stage {
+            message = format!("清洗部分完成，{stage}");
+        } else if wants_archive {
+            message = "已清洗完成，但未配置该分类归档目录".into();
+        }
+        None
+    };
+    match archive_result {
+        Some(Ok(archived_path)) => {
+            final_path = archived_path;
+            remove_archived_item_from_snapshot(app, &item_path)?;
+            message = format!("已清洗并归档至 {}", archive_target.as_deref().unwrap_or_default());
+        }
+        result if !trashed_item => {
+            apply_cleaned_item_to_snapshot(
+                app,
+                &item_path,
+                &effective_trash,
+                &effective_renames,
+                &flattened_moves,
+                &removed_wrappers,
+                &final_path,
+                incomplete_stage.is_some(),
+            )?;
+            if let Some(stage) = incomplete_stage.filter(|_| wants_archive) {
+                return Err(format!("清洗部分完成，{stage}，条目保留在 {final_path}"));
+            }
+            if let Some(Err(err)) = result {
+                return Err(format!("已清洗至 {final_path}，但归档失败：{err}"));
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(jid) = job_id {
+        update_clean_job_progress(app, jid, "已完成", total_steps, total_steps, moved, renamed_files);
+    }
+
+    Ok((
+        CleanInboxItemResponse {
+            ok: true,
+            moved_trash_count: moved,
+            new_path: final_path,
+            message,
+        },
+        renamed_files,
+        flattened,
+    ))
+}
+
+fn ensure_clean_worker_running(app: AppHandle) {
+    if INBOX_CLEAN_WORKER_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    crate::rt::spawn(async move {
+        struct CleanWorkerGuard;
+        impl Drop for CleanWorkerGuard {
+            fn drop(&mut self) {
+                INBOX_CLEAN_WORKER_RUNNING.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = CleanWorkerGuard;
+
+        loop {
+            let next_job: Option<(String, String)> = {
+                let Ok(conn) = crate::v2_config::open(&app) else { break };
+                if ensure_organize_schema(&conn).is_err() {
                     break;
                 }
-            }
-
-            // Detect kept files with website watermarks in their names and protect JAV code casing
-            let mut file_renames = Vec::new();
-            for kf in &kept_files {
-                let protected = clean_rules.iter().any(|r| r.enabled && r.rule_type == "rename_protect" && rule_matches_name(r, &kf.name));
-                let mut cleaned = if protected { kf.name.clone() } else { strip_site_watermarks(&kf.name, true) };
-                if !protected {
-                    let (stem, ext) = split_stem_ext(&cleaned);
-                    let next_stem = apply_rename_strip_rules(&stem, &clean_rules);
-                    if !next_stem.is_empty() {
-                        cleaned = match ext {
-                            Some(e) => format!("{next_stem}.{e}"),
-                            None => next_stem,
-                        };
+                let row = conn.query_row(
+                    "SELECT id, request_json FROM inbox_clean_jobs
+                     WHERE status = 'queued'
+                     ORDER BY created_at ASC
+                     LIMIT 1",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                );
+                match row {
+                    Ok((jid, req_json)) => {
+                        let _ = conn.execute(
+                            "UPDATE inbox_clean_jobs
+                             SET status = 'running', stage = '准备执行…', updated_at = ?1
+                             WHERE id = ?2",
+                            params![now_ts(), jid],
+                        );
+                        Some((jid, req_json))
                     }
+                    Err(_) => None,
                 }
-                if let Some(ref code) = explicit_jav_num {
-                    let upper_orig = kf.name.to_ascii_uppercase();
-                    if upper_orig.contains(code) {
-                        let (c_stem, c_ext) = split_stem_ext(&cleaned);
-                        if !c_stem.to_ascii_uppercase().contains(code) {
-                            cleaned = match c_ext {
-                                Some(ref ext) => format!("{code}.{ext}"),
-                                None => code.clone(),
-                            };
-                        } else if c_stem.eq_ignore_ascii_case(code) {
-                            cleaned = match c_ext {
-                                Some(ref ext) => format!("{code}.{ext}"),
-                                None => code.clone(),
-                            };
-                        }
-                    }
-                }
-                if cleaned != kf.name && !cleaned.is_empty() {
-                    file_renames.push(InboxFileRename {
-                        full_path: kf.full_path.clone(),
-                        old_name: kf.name.clone(),
-                        new_name: cleaned,
-                    });
-                }
-            }
-
-            let kept_videos = kept_files.iter().filter(|f| is_video_ext(&file_ext_lower(&f.name))).count();
-            let kept_images = kept_files.iter().filter(|f| is_image_ext(&file_ext_lower(&f.name))).count();
-            let kept_comic_archives = kept_files
-                .iter()
-                .filter(|f| is_archive_ext(&file_ext_lower(&f.name)) && (kept_videos == 0 || f.size_bytes >= 2_097_152))
-                .count();
-
-            let lower_name = entry.name.to_ascii_lowercase();
-            let has_jav_num = folder_has_jav_movies;
-            let suggested_category = if has_jav_num && (has_main_video || kept_videos > 0) {
-                "movie"
-            } else if lower_name.contains("写真") || lower_name.contains("套图") || lower_name.contains("cos") || lower_name.contains("私房") {
-                "gallery"
-            } else if kept_comic_archives > 0 || (kept_videos == 0 && kept_images >= 8) {
-                "comic"
-            } else if has_main_video || kept_videos > 0 {
-                "creator"
-            } else {
-                "collection"
-            }
-            .to_string();
-
-            let top_protected = clean_rules
-                .iter()
-                .any(|r| r.enabled && r.rule_type == "rename_protect" && rule_matches_name(r, &entry.name));
-            let suggested_name = if top_protected {
-                entry.name.clone()
-            } else {
-                let base_suggested = clean_display_name(&entry.name, &suggested_category);
-                let stripped = apply_rename_strip_rules(&base_suggested, &clean_rules);
-                if stripped.is_empty() { base_suggested } else { stripped }
             };
-            let needs_clean = !junk_files.is_empty()
-                || !file_renames.is_empty()
-                || flatten_levels > 0
-                || suggested_name != entry.name;
 
-            let sub_dirs: Vec<InboxFileEntry> = non_ad_dirs
-                .iter()
-                .map(|d| {
-                    let prefix = format!("{}/", d.full_path.trim_end_matches('/'));
-                    let nested_count = all_files.iter().filter(|f| f.full_path.starts_with(&prefix)).count();
-                    let nested_size: u64 = all_files
-                        .iter()
-                        .filter(|f| f.full_path.starts_with(&prefix))
-                        .map(|f| f.size_bytes)
-                        .sum();
-                    let rel = d
-                        .full_path
-                        .strip_prefix(&entry.full_path)
-                        .map(|s| s.trim_start_matches('/').to_string())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| d.name.clone());
-                    InboxFileEntry {
-                        name: format!("{rel}/"),
-                        full_path: d.full_path.clone(),
-                        size_bytes: nested_size,
-                        size_text: format!("{nested_count} 个文件 · {}", format_size_bytes(nested_size)),
-                        reason: String::new(),
+            let Some((job_id, req_json)) = next_job else {
+                break;
+            };
+
+            let req_parsed = serde_json::from_str::<CleanInboxItemRequest>(&req_json);
+            let cfg_res = get_offline_download_config(&app);
+            let creds_res = crate::v2_config::open(&app).and_then(|c| resolve_cd2_grpc_credentials(&c));
+
+            let outcome: Result<(CleanInboxItemResponse, usize, bool), String> = match (req_parsed, cfg_res, creds_res) {
+                (Ok(req), Ok(cfg), Ok((origin, user, pass))) => {
+                    run_single_inbox_clean_async(&app, &cfg, &origin, &user, &pass, req, Some(&job_id)).await
+                }
+                (Err(e), _, _) => Err(format!("清洗参数损坏：{e}")),
+                (_, Err(e), _) => Err(e),
+                (_, _, Err(e)) => Err(e),
+            };
+
+            if let Ok(conn) = crate::v2_config::open(&app) {
+                let now = now_ts();
+                match outcome {
+                    Ok((resp, renamed_files, _)) => {
+                        let _ = conn.execute(
+                            "UPDATE inbox_clean_jobs
+                             SET status = 'done',
+                                 stage = '已完成',
+                                 moved_trash_count = ?1,
+                                 renamed_files_count = ?2,
+                                 new_path = ?3,
+                                 message = ?4,
+                                 error = '',
+                                 updated_at = ?5
+                             WHERE id = ?6",
+                            params![
+                                resp.moved_trash_count as i64,
+                                renamed_files as i64,
+                                resp.new_path,
+                                resp.message,
+                                now,
+                                job_id
+                            ],
+                        );
                     }
-                })
-                .collect();
-
-            plan_items.push(InboxPlanItem {
-                name: entry.name,
-                full_path: entry.full_path,
-                is_dir: entry.is_dir,
-                total_size_bytes: total_size,
-                total_size_text: format_size_bytes(total_size),
-                suggested_name,
-                suggested_category,
-                needs_clean,
-                flatten_source_dir,
-                flatten_wrapper_dir,
-                flatten_levels,
-                kept_files,
-                junk_files,
-                file_renames,
-                sub_dirs,
-            });
+                    Err(err) => {
+                        let _ = conn.execute(
+                            "UPDATE inbox_clean_jobs
+                             SET status = 'failed',
+                                 stage = '执行失败',
+                                 error = ?1,
+                                 message = '',
+                                 updated_at = ?2
+                             WHERE id = ?3",
+                            params![err, now, job_id],
+                        );
+                    }
+                }
+            }
         }
+    });
+}
 
-        Ok(InboxScanResponse {
-            inbox_path,
-            trash_path,
-            config: cfg_clone,
-            items: plan_items,
-        })
-    })
+pub fn enqueue_inbox_clean_jobs(
+    app: &AppHandle,
+    items: Vec<CleanInboxItemRequest>,
+) -> Result<InboxOrganizeState, String> {
+    recover_stale_clean_jobs_once(app);
+    if items.is_empty() {
+        return get_inbox_organize_state(app);
+    }
+    let cfg = get_offline_download_config(app)?;
+    let conn = crate::v2_config::open(app)?;
+    ensure_organize_schema(&conn)?;
+    let now = now_ts();
+    let batch_id = format!("batch-{now}-{:04x}", rand::random::<u16>());
+
+    for req in items {
+        let item_path = req.item_path.trim().trim_end_matches('/').to_string();
+        if ensure_valid_inbox_item_path(&item_path, &cfg).is_err() {
+            continue;
+        }
+        let already_active: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM inbox_clean_jobs
+                 WHERE item_path = ?1 AND status IN ('queued', 'running')",
+                params![item_path],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if already_active > 0 {
+            continue;
+        }
+        let item_name = item_path.rsplit('/').next().unwrap_or("item").to_string();
+        let total = (req.trash_paths.len()
+            + req.file_renames.as_ref().map_or(0, Vec::len)
+            + usize::from(req.flatten_all_to_root || req.flatten_source_dir.is_some())
+            + usize::from(req.archive_after_clean == Some(true))
+            + usize::from(
+                req.new_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != item_name)
+                    .is_some(),
+            ))
+        .max(1);
+        let req_json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+        let job_id = format!("clean-{now}-{:06x}", rand::random::<u32>() & 0x00ff_ffff);
+        conn.execute(
+            "INSERT INTO inbox_clean_jobs(
+                id, batch_id, item_path, item_name, request_json,
+                status, stage, progress_done, progress_total,
+                moved_trash_count, renamed_files_count,
+                new_path, message, error, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', '排队等待执行…', 0, ?6, 0, 0, '', '', '', ?7, ?7)",
+            params![job_id, batch_id, item_path, item_name, req_json, total as i64, now],
+        )
+        .map_err(|e| format!("提交后台清洗任务失败：{e}"))?;
+    }
+    drop(conn);
+
+    ensure_clean_worker_running(app.clone());
+    get_inbox_organize_state(app)
+}
+
+pub fn clear_finished_inbox_clean_jobs(app: &AppHandle) -> Result<InboxOrganizeState, String> {
+    let conn = crate::v2_config::open(app)?;
+    ensure_organize_schema(&conn)?;
+    conn.execute("DELETE FROM inbox_clean_jobs WHERE status IN ('done', 'failed')", [])
+        .map_err(|e| e.to_string())?;
+    drop(conn);
+    get_inbox_organize_state(app)
 }
 
 pub fn execute_inbox_clean(
@@ -2485,173 +3841,11 @@ pub fn execute_inbox_clean(
         let conn = crate::v2_config::open(app)?;
         resolve_cd2_grpc_credentials(&conn)?
     };
-    let item_path = req.item_path.trim().trim_end_matches('/').to_string();
-    if !item_path.starts_with(&cfg.inbox_path) {
-        return Err("安全拦截：仅允许清洗中转收件箱内的项目".to_string());
-    }
-    let item_name = item_path.rsplit('/').next().unwrap_or("item").to_string();
-    let trash_dir = format!("{}/{}", cfg.trash_path, item_name);
-
-    crate::rt::block_on(async move {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(6))
-            .build()
-            .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
-
-        let token = cd2_login(&client, &origin, &user, &pass).await?;
-        let mut moved = 0usize;
-        let mut renamed_files = 0usize;
-
-        // 1. Move junk files into _Trash/<item_name> (ZERO permanent deletion, serial 450ms pacing)
-        if !req.trash_paths.is_empty() {
-            cd2_ensure_folder(&client, &origin, &token, &trash_dir).await?;
-            for p in &req.trash_paths {
-                let clean_p = p.trim();
-                if clean_p.is_empty() || !clean_p.starts_with(&cfg.inbox_path) {
-                    continue;
-                }
-                tokio::time::sleep(Duration::from_millis(450)).await;
-                let mut payload = Vec::new();
-                encode_string_field(1, clean_p, &mut payload);
-                encode_string_field(2, &trash_dir, &mut payload);
-                let res = cd2_grpc_call(&client, &origin, "MoveFile", &payload, Some(&token)).await?;
-                if res.grpc_status != 0 {
-                    return Err(format!("移入回收站失败（已中止防风控）：{}", res.grpc_message));
-                }
-                moved += 1;
-            }
-        }
-
-        // 2. Rename kept files to remove website watermarks
-        if let Some(renames) = req.file_renames {
-            for r in renames {
-                if req.trash_paths.iter().any(|p| p.trim() == r.full_path.trim()) { continue; }
-                let fp = r.full_path.trim();
-                let nn = r.new_name.trim();
-                if fp.is_empty() || nn.is_empty() || nn.contains('/') || !fp.starts_with(&cfg.inbox_path) {
-                    continue;
-                }
-                tokio::time::sleep(Duration::from_millis(450)).await;
-                let mut payload = Vec::new();
-                encode_string_field(1, fp, &mut payload);
-                encode_string_field(2, nn, &mut payload);
-                let res = cd2_grpc_call(&client, &origin, "RenameFile", &payload, Some(&token)).await?;
-                if res.grpc_status == 0 {
-                    renamed_files += 1;
-                }
-            }
-        }
-
-        // 3. Flatten nested subfolders if requested
-        if req.flatten_all_to_root {
-            if let Ok(root_children) = cd2_list_sub_files(&client, &origin, &token, &item_path).await {
-                let mut existing_root_names: std::collections::HashSet<String> = root_children
-                    .iter()
-                    .filter(|c| !c.is_dir)
-                    .map(|c| c.name.to_ascii_lowercase())
-                    .collect();
-                let top_sub_dirs: Vec<Cd2Entry> = root_children
-                    .into_iter()
-                    .filter(|c| c.is_dir)
-                    .collect();
-                for top_dir in top_sub_dirs {
-                    let mut nested_files: Vec<Cd2Entry> = Vec::new();
-                    let mut walk_q: std::collections::VecDeque<(String, u8)> = std::collections::VecDeque::from([(top_dir.full_path.clone(), 1)]);
-                    let mut visited = 0usize;
-                    while let Some((d, depth)) = walk_q.pop_front() {
-                        if depth > 6 || visited >= 40 {
-                            continue;
-                        }
-                        visited += 1;
-                        tokio::time::sleep(Duration::from_millis(120)).await;
-                        if let Ok(chs) = cd2_list_sub_files(&client, &origin, &token, &d).await {
-                            for ch in chs {
-                                if ch.is_dir {
-                                    if depth < 6 {
-                                        walk_q.push_back((ch.full_path, depth + 1));
-                                    }
-                                } else {
-                                    nested_files.push(ch);
-                                }
-                            }
-                        }
-                    }
-                    let mut all_moved = true;
-                    for nf in nested_files {
-                        let key = nf.name.to_ascii_lowercase();
-                        if existing_root_names.contains(&key) {
-                            all_moved = false;
-                            continue;
-                        }
-                        tokio::time::sleep(Duration::from_millis(450)).await;
-                        let mut payload = Vec::new();
-                        encode_string_field(1, &nf.full_path, &mut payload);
-                        encode_string_field(2, &item_path, &mut payload);
-                        match cd2_grpc_call(&client, &origin, "MoveFile", &payload, Some(&token)).await {
-                            Ok(res) if res.grpc_status == 0 => {
-                                existing_root_names.insert(key);
-                            }
-                            _ => {
-                                all_moved = false;
-                            }
-                        }
-                    }
-                    if all_moved {
-                        cd2_ensure_folder(&client, &origin, &token, &trash_dir).await?;
-                        tokio::time::sleep(Duration::from_millis(450)).await;
-                        let mut payload = Vec::new();
-                        encode_string_field(1, &top_dir.full_path, &mut payload);
-                        encode_string_field(2, &trash_dir, &mut payload);
-                        let _ = cd2_grpc_call(&client, &origin, "MoveFile", &payload, Some(&token)).await;
-                    }
-                }
-            }
-        } else if let (Some(src_dir), Some(wrapper_dir)) = (req.flatten_source_dir.as_deref(), req.flatten_wrapper_dir.as_deref()) {
-            if src_dir.starts_with(&item_path) && wrapper_dir.starts_with(&item_path) {
-                if let Ok(inner_children) = cd2_list_sub_files(&client, &origin, &token, src_dir).await {
-                    for ch in inner_children {
-                        tokio::time::sleep(Duration::from_millis(450)).await;
-                        let mut payload = Vec::new();
-                        encode_string_field(1, &ch.full_path, &mut payload);
-                        encode_string_field(2, &item_path, &mut payload);
-                        let _ = cd2_grpc_call(&client, &origin, "MoveFile", &payload, Some(&token)).await;
-                    }
-                    cd2_ensure_folder(&client, &origin, &token, &trash_dir).await?;
-                    tokio::time::sleep(Duration::from_millis(450)).await;
-                    let mut payload = Vec::new();
-                    encode_string_field(1, wrapper_dir, &mut payload);
-                    encode_string_field(2, &trash_dir, &mut payload);
-                    let _ = cd2_grpc_call(&client, &origin, "MoveFile", &payload, Some(&token)).await;
-                }
-            }
-        }
-
-        // 4. Rename outer folder/file if requested
-        let mut final_path = item_path.clone();
-        if let Some(new_name) = req.new_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if new_name != item_name && !new_name.contains('/') {
-                tokio::time::sleep(Duration::from_millis(450)).await;
-                let mut payload = Vec::new();
-                encode_string_field(1, &item_path, &mut payload);
-                encode_string_field(2, new_name, &mut payload);
-                let res = cd2_grpc_call(&client, &origin, "RenameFile", &payload, Some(&token)).await?;
-                if res.grpc_status != 0 {
-                    return Err(format!("重命名失败：{}", res.grpc_message));
-                }
-                if let Some(parent) = item_path.rsplit_once('/').map(|(p, _)| p) {
-                    final_path = format!("{parent}/{new_name}");
-                }
-            }
-        }
-
-        Ok(CleanInboxItemResponse {
-            ok: true,
-            moved_trash_count: moved,
-            new_path: final_path,
-            message: format!("清洗完成：移入回收站 {moved} 项，文件去水印 {renamed_files} 项"),
-        })
-    })
+    let app_clone = app.clone();
+    let (resp, _, _) = crate::rt::block_on(async move {
+        run_single_inbox_clean_async(&app_clone, &cfg, &origin, &user, &pass, req, None).await
+    })?;
+    Ok(resp)
 }
 
 pub fn archive_inbox_item(
@@ -2664,9 +3858,7 @@ pub fn archive_inbox_item(
         resolve_cd2_grpc_credentials(&conn)?
     };
     let item_path = req.item_path.trim().trim_end_matches('/').to_string();
-    if !item_path.starts_with(&cfg.inbox_path) {
-        return Err("安全拦截：仅允许归档中转收件箱内的项目".to_string());
-    }
+    ensure_valid_inbox_item_path(&item_path, &cfg)?;
 
     let raw_dest = req
         .target_dir
@@ -2688,7 +3880,8 @@ pub fn archive_inbox_item(
     }
     let dest_dir = normalize_cloud_path(&raw_dest, &raw_dest);
 
-    crate::rt::block_on(async move {
+    let item_path_for_snap = item_path.clone();
+    let resp = crate::rt::block_on(async move {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(6))
@@ -2696,23 +3889,16 @@ pub fn archive_inbox_item(
             .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
 
         let token = cd2_login(&client, &origin, &user, &pass).await?;
-        cd2_ensure_folder(&client, &origin, &token, &dest_dir).await?;
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        move_inbox_item_to_archive(&client, &origin, &token, &item_path, &dest_dir).await?;
 
-        let mut payload = Vec::new();
-        encode_string_field(1, &item_path, &mut payload);
-        encode_string_field(2, &dest_dir, &mut payload);
-        let res = cd2_grpc_call(&client, &origin, "MoveFile", &payload, Some(&token)).await?;
-        if res.grpc_status != 0 {
-            return Err(format!("归档移动失败：{}", res.grpc_message));
-        }
-
-        Ok(ArchiveInboxItemResponse {
+        Ok::<_, String>(ArchiveInboxItemResponse {
             ok: true,
             dest_dir: dest_dir.clone(),
             message: format!("已归档至 {dest_dir}"),
         })
-    })
+    })?;
+    remove_archived_item_from_snapshot(app, &item_path_for_snap)?;
+    Ok(resp)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2782,10 +3968,21 @@ pub fn list_inbox_trash(app: &AppHandle) -> Result<InboxTrashResponse, String> {
         let inbox_entries = cd2_list_sub_files(&client, &origin, &token, &inbox_path)
             .await
             .unwrap_or_default();
-        let inbox_dirs: Vec<Cd2Entry> = inbox_entries
-            .into_iter()
-            .filter(|e| e.is_dir && e.name != "_Trash" && !e.name.starts_with('.'))
-            .collect();
+        let mut inbox_dirs: Vec<Cd2Entry> = Vec::new();
+        for entry in inbox_entries {
+            if !entry.is_dir || entry.name == "_Trash" || entry.name.starts_with('.') {
+                continue;
+            }
+            if inbox_subdir_to_category(&entry.name).is_some() {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let children = cd2_list_sub_files(&client, &origin, &token, &entry.full_path)
+                    .await
+                    .unwrap_or_default();
+                inbox_dirs.extend(children.into_iter().filter(|child| !child.name.starts_with('.')));
+            } else {
+                inbox_dirs.push(entry);
+            }
+        }
 
         tokio::time::sleep(Duration::from_millis(120)).await;
         let trash_entries = cd2_list_sub_files(&client, &origin, &token, &trash_path).await?;
@@ -2834,7 +4031,7 @@ pub fn list_inbox_trash(app: &AppHandle) -> Result<InboxTrashResponse, String> {
 
                 let (suggested_restore_dir, restore_dir_exists) = match matched_dir {
                     Some(d) => (d.full_path.clone(), true),
-                    None => (format!("{inbox_path}/{stripped_group}"), false),
+                    None => (join_cloud_path(&inbox_path, &stripped_group), false),
                 };
 
                 groups.push(InboxTrashGroup {
@@ -2874,14 +4071,16 @@ pub fn restore_inbox_trash(
         resolve_cd2_grpc_credentials(&conn)?
     };
     let target_dir = normalize_cloud_path(&req.target_dir, &cfg.inbox_path);
-    if !target_dir.starts_with(&cfg.inbox_path) || target_dir.starts_with(&cfg.trash_path) {
+    if (target_dir != cfg.inbox_path && !is_cloud_descendant(&target_dir, &cfg.inbox_path))
+        || target_dir == cfg.trash_path || is_cloud_descendant(&target_dir, &cfg.trash_path)
+    {
         return Err("安全拦截：仅允许还原到收件箱有效目录内".to_string());
     }
     let valid_paths: Vec<String> = req
         .paths
         .into_iter()
         .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty() && p.starts_with(&cfg.trash_path) && p != &cfg.trash_path)
+        .filter(|p| is_cloud_descendant(p, &cfg.trash_path))
         .collect();
     if valid_paths.is_empty() {
         return Err("请选择至少一个要还原的垃圾箱文件".to_string());
@@ -3027,6 +4226,81 @@ pub fn create_cd2_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regex_rules_support_anchors_classes_and_capture_replacement() {
+        let rules = [InboxCleanRule {
+            id: "rename".into(),
+            name: "rename".into(),
+            rule_type: "rename_strip".into(),
+            pattern: r"^site[_-]+([a-z]{3}-\d{3})".into(),
+            replacement: "$1".into(),
+            is_regex: true,
+            max_size_mb: None,
+            enabled: true,
+            note: String::new(),
+            created_at: 0,
+        }];
+        let prepared = prepare_clean_rules(&rules);
+        assert!(rule_matches_name(&prepared[0], "SITE-ABP-123"));
+        assert!(!rule_matches_name(&prepared[0], "prefix SITE-ABP-123"));
+        assert_eq!(apply_rename_strip_rules("SITE-ABP-123 extras", &prepared), "ABP-123 extras");
+    }
+
+    #[test]
+    fn offline_target_uses_category_for_default_inbox_and_preserves_custom_path() {
+        let inbox = normalize_cloud_path("/115open/Other Inbox///", DEFAULT_INBOX_PATH);
+        assert_eq!(offline_submit_target(&inbox, Some("/115open/Other Inbox/"), "movie"),
+                   "/115open/Other Inbox/_movie");
+        assert_eq!(offline_submit_target(&inbox, Some(""), "comic"), "/115open/Other Inbox/_comic");
+        assert_eq!(offline_submit_target(&inbox, Some("/115open/Custom/"), "comic"), "/115open/Custom");
+        assert_eq!(offline_submit_target(&inbox, None, "auto"), inbox);
+        assert_eq!(normalize_cloud_path("/", DEFAULT_INBOX_PATH), "/");
+        assert_eq!(offline_submit_target("/", None, "gallery"), "/_gallery");
+        assert_eq!(parent_dir_of("/115open/Other Inbox/_movie/item"), "/115open/Other Inbox/_movie");
+    }
+
+    #[test]
+    fn category_override_replans_movie_and_preserves_comic_volumes_and_gallery_numbers() {
+        let entry = |name: &str, parent: &str, is_dir: bool| Cd2Entry {
+            name: name.into(),
+            full_path: join_cloud_path(parent, name),
+            size_bytes: 300_000,
+            is_dir,
+        };
+        let root = entry("ABP-123 特典", "/115open/inbox/_comic", true);
+        let wrapper = entry("wrapper", &root.full_path, true);
+        let volume_1 = entry("Volume 1.cbz", &wrapper.full_path, false);
+        let volume_2 = entry("Volume 2.cbz", &wrapper.full_path, false);
+        let mut video = entry("ABP-123 sample title.mp4", &wrapper.full_path, false);
+        video.size_bytes = 500_000_000;
+        let image = entry("2048.vip-001.jpg", &wrapper.full_path, false);
+        let children = vec![volume_1, volume_2, video.clone(), image.clone()];
+        let item = CollectedTopEntry {
+            entry: root.clone(),
+            preset_category: Some("comic".into()),
+            all_files: children.clone(),
+            ad_dirs: vec![],
+            non_ad_dirs: vec![wrapper.clone()],
+            dir_children: [(root.full_path, vec![wrapper.clone()]), (wrapper.full_path, children)]
+                .into_iter().collect(),
+        };
+        let counts = InboxFileCounts::new();
+        let comic = build_single_inbox_plan_item(&item, &[], &counts, None);
+        assert_eq!(comic.suggested_category, "comic");
+        assert_eq!(comic.suggested_name, "ABP-123 特典");
+        assert_eq!(comic.flatten_levels, 0);
+        assert!(!comic.file_renames.iter().any(|r| r.full_path == video.full_path));
+        let movie = build_single_inbox_plan_item(&item, &[], &counts, Some("movie"));
+        assert_eq!(movie.preset_category.as_deref(), Some("movie"));
+        assert_eq!(movie.suggested_name, "ABP-123");
+        assert_eq!(movie.flatten_levels, 1);
+        assert!(movie.file_renames.iter().any(|r| r.full_path == video.full_path && r.new_name == "ABP-123.mp4"));
+        let gallery = build_single_inbox_plan_item(&item, &[], &counts, Some("gallery"));
+        assert!(gallery.kept_files.iter().any(|file| file.full_path == image.full_path));
+        assert!(!gallery.file_renames.iter().any(|r| r.full_path == image.full_path));
+        assert_eq!(gallery.suggested_name, "ABP-123 特典");
+    }
 
     #[test]
     fn strip_leading_domain_dash_and_brackets() {
@@ -3235,3 +4509,9 @@ mod tests {
         ));
     }
 }
+
+
+
+
+
+

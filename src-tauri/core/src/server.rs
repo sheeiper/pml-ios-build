@@ -51,6 +51,48 @@ fn optional_string(payload: &Value, key: &str) -> Result<Option<String>, String>
     }
 }
 
+fn normalize_clean_inbox_request(value: Value) -> Value {
+    let mut object = match value {
+        Value::Object(object) => object,
+        value => return value,
+    };
+    for (snake, camel) in [
+        ("item_path", "itemPath"),
+        ("trash_paths", "trashPaths"),
+        ("file_renames", "fileRenames"),
+        ("flatten_source_dir", "flattenSourceDir"),
+        ("flatten_wrapper_dir", "flattenWrapperDir"),
+        ("flatten_all_to_root", "flattenAllToRoot"),
+        ("new_name", "newName"),
+        ("archive_after_clean", "archiveAfterClean"),
+        ("archive_target_dir", "archiveTargetDir"),
+    ] {
+        if !object.contains_key(camel) {
+            if let Some(value) = object.remove(snake) {
+                object.insert(camel.to_owned(), value);
+            }
+        }
+    }
+    if let Some(Value::Array(renames)) = object.get_mut("fileRenames") {
+        for rename in renames {
+            if let Value::Object(rename) = rename {
+                for (snake, camel) in [
+                    ("full_path", "fullPath"),
+                    ("old_name", "oldName"),
+                    ("new_name", "newName"),
+                ] {
+                    if !rename.contains_key(camel) {
+                        if let Some(value) = rename.remove(snake) {
+                            rename.insert(camel.to_owned(), value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Value::Object(object)
+}
+
 #[cfg(test)]
 mod metadata_validation_tests {
     use super::*;
@@ -894,9 +936,15 @@ async fn dispatch_command(
         "submit_offline_magnets_batch" => {
             let urls_text = payload.get("urlsText").and_then(Value::as_str).unwrap_or("").to_owned();
             let target_dir = payload.get("targetDir").and_then(Value::as_str).map(str::to_owned);
+            let category = payload.get("category").and_then(Value::as_str).map(str::to_owned);
             let app = app.clone();
             blocking_result_response(move || {
-                crate::offline_download::submit_offline_magnets_batch(&app, &urls_text, target_dir.as_deref())
+                crate::offline_download::submit_offline_magnets_batch(
+                    &app,
+                    &urls_text,
+                    target_dir.as_deref(),
+                    category,
+                )
             })
             .await
         }
@@ -904,17 +952,65 @@ async fn dispatch_command(
             let app = app.clone();
             blocking_result_response(move || crate::offline_download::scan_offline_inbox(&app)).await
         }
+        "get_inbox_organize_state" => {
+            let app = app.clone();
+            blocking_result_response(move || crate::offline_download::get_inbox_organize_state(&app)).await
+        }
+        "start_inbox_scan" => {
+            let app = app.clone();
+            blocking_result_response(move || crate::offline_download::start_inbox_scan_async(&app)).await
+        }
+        "recompute_inbox_plan" => {
+            let app = app.clone();
+            blocking_result_response(move || crate::offline_download::recompute_inbox_plan(&app)).await
+        }
+        "recompute_inbox_item_category" => {
+            let item_path = payload
+                .get("itemPath")
+                .or_else(|| payload.get("item_path"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let category = payload
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::offline_download::recompute_inbox_item_category(&app, &item_path, &category)
+            })
+            .await
+        }
+        "enqueue_inbox_clean" => {
+            let items_value = payload
+                .get("items")
+                .cloned()
+                .ok_or_else(|| error_response("enqueue_inbox_clean 缺少 items 参数"));
+            let items_value = match items_value {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
+            let items_value = match items_value {
+                Value::Array(items) => Value::Array(items.into_iter().map(normalize_clean_inbox_request).collect()),
+                _ => return error_response("enqueue_inbox_clean 的 items 必须是数组"),
+            };
+            let items: Vec<crate::offline_download::CleanInboxItemRequest> = match serde_json::from_value(items_value) {
+                Ok(items) => items,
+                Err(error) => return error_response(format!("enqueue_inbox_clean 参数解析失败：{error}")),
+            };
+            let app = app.clone();
+            blocking_result_response(move || crate::offline_download::enqueue_inbox_clean_jobs(&app, items)).await
+        }
+        "clear_finished_inbox_clean_jobs" => {
+            let app = app.clone();
+            blocking_result_response(move || crate::offline_download::clear_finished_inbox_clean_jobs(&app)).await
+        }
         "execute_inbox_clean" => {
-            let req: crate::offline_download::CleanInboxItemRequest =
-                serde_json::from_value(payload).unwrap_or(crate::offline_download::CleanInboxItemRequest {
-                    item_path: String::new(),
-                    trash_paths: Vec::new(),
-                    file_renames: None,
-                    flatten_source_dir: None,
-                    flatten_wrapper_dir: None,
-                    flatten_all_to_root: false,
-                    new_name: None,
-                });
+            let req: crate::offline_download::CleanInboxItemRequest = match serde_json::from_value(normalize_clean_inbox_request(payload)) {
+                Ok(req) => req,
+                Err(error) => return error_response(format!("execute_inbox_clean 参数解析失败：{error}")),
+            };
             let app = app.clone();
             blocking_result_response(move || crate::offline_download::execute_inbox_clean(&app, req)).await
         }
@@ -1320,6 +1416,33 @@ async fn dispatch_command(
             let app = app.clone();
             blocking_result_response(move || {
                 crate::library_modules::get_gallery_set_items(&app, &set_id)
+            })
+            .await
+        }
+        "browse_creator_works" => {
+            let req: crate::library_modules::BrowseCreatorWorksRequest = match parse_args(&payload) {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
+            let app = app.clone();
+            blocking_result_response(move || crate::library_modules::browse_creator_works(&app, req)).await
+        }
+        "browse_collection_works" => {
+            let req: crate::library_modules::BrowseCollectionWorksRequest = match parse_args(&payload) {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
+            let app = app.clone();
+            blocking_result_response(move || crate::library_modules::browse_collection_works(&app, req)).await
+        }
+        "set_collection_cover" => {
+            let req: crate::library_modules::SetCollectionCoverRequest = match parse_args(&payload) {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::library_modules::set_collection_cover(&app, &req.album_id, req.asset_id.as_deref())
             })
             .await
         }
@@ -2002,6 +2125,267 @@ async fn dispatch_command(
                 }
             };
             result_response(Ok(crate::movie_extras::test_movie_translate_engine(&cfg).await))
+        }
+        "translate_comic_title" => {
+            let work_id = payload
+                .get("workId")
+                .or_else(|| payload.get("work_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if work_id.is_empty() {
+                return error_response("缺少 workId 参数");
+            }
+            let manual_title = payload
+                .get("manualTitle")
+                .or_else(|| payload.get("manual_title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned);
+            let clear = payload.get("clear").and_then(Value::as_bool).unwrap_or(false);
+            let save_to_db = payload
+                .get("saveToDb")
+                .or_else(|| payload.get("save_to_db"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+
+            let app_title = app.clone();
+            let work_id_lookup = work_id.clone();
+            let (original_title, _) = match tokio::task::spawn_blocking(move || {
+                crate::comic_library::get_comic_work_title(&app_title, &work_id_lookup)
+            })
+            .await
+            {
+                Ok(Ok(value)) => value,
+                Ok(Err(error)) => return error_response(&error),
+                Err(error) => return error_response(&error.to_string()),
+            };
+
+            if clear {
+                let app_save = app.clone();
+                let work_id_save = work_id.clone();
+                return blocking_result_response(move || {
+                    crate::comic_library::set_comic_translated_title(&app_save, &work_id_save, None, "manual")?;
+                    Ok(json!({
+                        "workId": work_id_save,
+                        "originalTitle": original_title,
+                        "translatedTitle": Value::Null,
+                        "engine": "clear"
+                    }))
+                })
+                .await;
+            }
+
+            let (translated_title, engine) = if let Some(manual) = manual_title {
+                (manual, "manual".to_owned())
+            } else {
+                let app_cfg = app.clone();
+                let cfg = match tokio::task::spawn_blocking(move || {
+                    crate::movie_extras::get_movie_translate_config(&app_cfg)
+                })
+                .await
+                {
+                    Ok(Ok(cfg)) => cfg,
+                    Ok(Err(error)) => return error_response(&error),
+                    Err(error) => return error_response(&error.to_string()),
+                };
+                match crate::movie_extras::translate_titles_with_domain(
+                    &cfg,
+                    std::slice::from_ref(&original_title),
+                    "comic",
+                )
+                .await
+                {
+                    Ok((mut translated, engine)) => {
+                        (translated.pop().unwrap_or_default(), engine)
+                    }
+                    Err(error) => return error_response(&error),
+                }
+            };
+
+            if save_to_db {
+                let app_save = app.clone();
+                let work_id_save = work_id.clone();
+                let translated_save = translated_title.clone();
+                let engine_save = engine.clone();
+                blocking_result_response(move || {
+                    crate::comic_library::set_comic_translated_title(
+                        &app_save,
+                        &work_id_save,
+                        Some(&translated_save),
+                        &engine_save,
+                    )?;
+                    Ok(json!({
+                        "workId": work_id_save,
+                        "originalTitle": original_title,
+                        "translatedTitle": translated_save,
+                        "engine": engine_save
+                    }))
+                })
+                .await
+            } else {
+                result_response(Ok(json!({
+                    "workId": work_id,
+                    "originalTitle": original_title,
+                    "translatedTitle": translated_title,
+                    "engine": engine
+                })))
+            }
+        }
+        "translate_comic_titles_batch" => {
+            let work_ids_value = payload
+                .get("workIds")
+                .or_else(|| payload.get("work_ids"))
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            let work_ids = match strict_string_array(&work_ids_value, "workIds") {
+                Ok(ids) => {
+                    let mut unique = Vec::new();
+                    for id in ids {
+                        if !unique.contains(&id) {
+                            unique.push(id);
+                        }
+                        if unique.len() >= 40 {
+                            break;
+                        }
+                    }
+                    unique
+                }
+                Err(error) => return error_response(&error),
+            };
+            let save_to_db = payload
+                .get("saveToDb")
+                .or_else(|| payload.get("save_to_db"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if work_ids.is_empty() {
+                return result_response(Ok(json!({
+                    "items": [],
+                    "translatedCount": 0,
+                    "engine": "none"
+                })));
+            }
+
+            let app_titles = app.clone();
+            let titles = match tokio::task::spawn_blocking(move || {
+                crate::comic_library::get_comic_works_titles_batch(&app_titles, &work_ids)
+            })
+            .await
+            {
+                Ok(Ok(titles)) => titles,
+                Ok(Err(error)) => return error_response(&error),
+                Err(error) => return error_response(&error.to_string()),
+            };
+            if titles.is_empty() {
+                return result_response(Ok(json!({
+                    "items": [],
+                    "translatedCount": 0,
+                    "engine": "none"
+                })));
+            }
+
+            let app_cfg = app.clone();
+            let cfg = match tokio::task::spawn_blocking(move || {
+                crate::movie_extras::get_movie_translate_config(&app_cfg)
+            })
+            .await
+            {
+                Ok(Ok(cfg)) => cfg,
+                Ok(Err(error)) => return error_response(&error),
+                Err(error) => return error_response(&error.to_string()),
+            };
+            let original_titles: Vec<String> = titles.iter().map(|(_, title)| title.clone()).collect();
+            let (translated_titles, engine) = match crate::movie_extras::translate_titles_with_domain(
+                &cfg,
+                &original_titles,
+                "comic",
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(error) => return error_response(&error),
+            };
+            let engine_has_fallback = engine.to_ascii_lowercase().contains("google")
+                || engine.to_ascii_lowercase().contains("mymemory")
+                || engine.to_ascii_lowercase().contains("fallback")
+                || engine.to_ascii_lowercase().contains("partial");
+            let is_pure_chinese = |title: &str| {
+                let mut has_chinese = false;
+                for ch in title.chars().filter(|ch| !ch.is_whitespace()) {
+                    if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+                        has_chinese = true;
+                    } else if ch.is_ascii_alphanumeric()
+                        || ('\u{3040}'..='\u{30ff}').contains(&ch)
+                        || ('\u{ac00}'..='\u{d7af}').contains(&ch)
+                    {
+                        return false;
+                    }
+                }
+                has_chinese
+            };
+            let translation_is_valid = |original: &str, translated: &str| {
+                let translated = translated.trim();
+                !translated.is_empty()
+                    && (translated != original.trim()
+                        || (!engine_has_fallback && is_pure_chinese(original)))
+            };
+            let items: Vec<Value> = titles
+                .iter()
+                .zip(translated_titles.iter())
+                .map(|((work_id, original_title), translated_title)| {
+                    json!({
+                        "workId": work_id,
+                        "originalTitle": original_title,
+                        "translatedTitle": translated_title
+                    })
+                })
+                .collect();
+            let translated_count = titles
+                .iter()
+                .zip(translated_titles.iter())
+                .filter(|((_, original), translated)| translation_is_valid(original, translated))
+                .count();
+            let valid_translations: Vec<bool> = titles
+                .iter()
+                .zip(translated_titles.iter())
+                .map(|((_, original), translated)| translation_is_valid(original, translated))
+                .collect();
+
+            if save_to_db {
+                let app_save = app.clone();
+                let save_rows = titles
+                    .into_iter()
+                    .zip(translated_titles.into_iter())
+                    .zip(valid_translations.into_iter())
+                    .collect::<Vec<_>>();
+                let engine_save = engine.clone();
+                blocking_result_response(move || {
+                    for (((work_id, _original_title), translated_title), is_valid) in save_rows {
+                        if is_valid {
+                            crate::comic_library::set_comic_translated_title(
+                                &app_save,
+                                &work_id,
+                                Some(&translated_title),
+                                &engine_save,
+                            )?;
+                        }
+                    }
+                    Ok(json!({
+                        "items": items,
+                        "translatedCount": translated_count,
+                        "engine": engine_save
+                    }))
+                })
+                .await
+            } else {
+                result_response(Ok(json!({
+                    "items": items,
+                    "translatedCount": translated_count,
+                    "engine": engine
+                })))
+            }
         }
         "translate_movie_title" => {
             let number = payload.get("number").and_then(Value::as_str).unwrap_or("").trim().to_owned();
