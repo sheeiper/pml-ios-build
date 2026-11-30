@@ -146,7 +146,7 @@ struct ProfilePlaceholderView: View {
 
 struct AppCenterView: View {
     private enum Destination: String, Identifiable {
-        case movies, comics, magnets, collections, browse, pending, history, favorites, duplicates, scan, settings, telegram
+        case movies, comics, magnets, browse, pending, history, favorites, duplicates, scan, settings, telegram
         var id: String { rawValue }
     }
 
@@ -158,7 +158,6 @@ struct AppCenterView: View {
             LazyVGrid(columns: columns, spacing: 12) {
                 tile("漫画与图集", "book.closed.fill", .comics)
                 tile("离线下载", "icloud.and.arrow.down.fill", .magnets)
-                tile("专题合集", "square.stack.3d.up.fill", .collections)
                 tile("文件浏览", "folder.fill", .browse)
                 tile("Telegram 订阅", "paperplane.fill", .telegram)
                 tile("待整理", "tray.and.arrow.down.fill", .pending)
@@ -177,7 +176,6 @@ struct AppCenterView: View {
             case .movies: MovieLibraryView()
             case .comics: ComicLibraryView()
             case .magnets: MagnetSearchView()
-            case .collections: CollectionsView()
             case .browse: BrowseView()
             case .telegram: TelegramFeedView()
             case .pending: PendingCurationView()
@@ -346,6 +344,7 @@ struct MagnetSourceBucket: Identifiable {
 }
 
 struct MagnetSearchView: View {
+    var embeddedOrganizeOnly: Bool = false
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var copiedStore = CopiedMagnetsStore.shared
     @ObservedObject private var offlineStore = OfflineHistoryStore.shared
@@ -444,39 +443,47 @@ struct MagnetSearchView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Picker("功能", selection: $mainTab) {
-                Text("搜索").tag(0)
-                Text("下载").tag(1)
-                Text("整理").tag(2)
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .onChange(of: mainTab) { _, newVal in
-                if newVal == 1 && cloudStatus == nil && !cloudLoading {
-                    Task { await loadCloudStatus(page: 1) }
-                }
-            }
-
-            if mainTab == 1 {
-                cloudDownloadTabView
-            } else if mainTab == 2 {
+        Group {
+            if embeddedOrganizeOnly {
                 inboxOrganizeTabView
             } else {
-                searchTabView
-            }
-        }
-        .navigationTitle("离线下载")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    batchResult = nil
-                    showOfflineSheet = true
-                    Task { await loadOfflineState() }
-                } label: {
-                    Label("手动添加", systemImage: "plus.circle")
+                VStack(spacing: 0) {
+                    Picker("功能", selection: $mainTab) {
+                        Text("搜索").tag(0)
+                        Text("下载").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .onChange(of: mainTab) { _, newVal in
+                        if newVal == 1 && cloudStatus == nil && !cloudLoading {
+                            Task { await loadCloudStatus(page: 1) }
+                        }
+                    }
+
+                    if mainTab == 1 {
+                        cloudDownloadTabView
+                    } else {
+                        searchTabView
+                    }
+                }
+                .navigationTitle("离线下载")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        NavigationLink {
+                            PendingCurationView(initialStage: .inbox)
+                        } label: {
+                            Label("清洗收件箱", systemImage: "sparkles")
+                        }
+                        Button {
+                            batchResult = nil
+                            showOfflineSheet = true
+                            Task { await loadOfflineState() }
+                        } label: {
+                            Label("手动添加", systemImage: "plus.circle")
+                        }
+                    }
                 }
             }
         }

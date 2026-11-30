@@ -17,13 +17,13 @@ use percent_encoding::percent_decode_str;
 use rand::{rngs::OsRng, RngCore};
 use reqwest::{
     header::{
-        ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+        ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
         ETAG, IF_RANGE, LOCATION, RANGE, USER_AGENT,
     },
     redirect::Policy,
     Client, Method, StatusCode,
 };
-use rusqlite::{params, Connection, OptionalExtension, ToSql};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use crate::{AppHandle, State};
@@ -44,7 +44,6 @@ pub use direct_playback::resolve_direct_playback;
 // normal library-size limit. The configured media root already contains more
 // than 50,000 assets, so that old value made a valid full scan fail.
 const MAX_SCAN_ENTRIES: usize = 250_000;
-const SCAN_REQUEST_DELAY_MS: u64 = 250;
 // A webtoon/comic preview can register hundreds of page sources while it
 // preloads nearby pages. Keep enough entries for a complete reading session;
 // stale entries are still bounded so a long-running app cannot grow forever.
@@ -57,23 +56,7 @@ const MAX_THUMBNAIL_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const THUMBNAIL_CACHE_VERSION: &str = "v3";
 const ALIST_API_PAGE_SIZE: i64 = 500;
 const DEFAULT_ALIST_API_URL: &str = "http://xhofe_alist:5244";
-const DEFAULT_CD2_API_URL: &str = "http://127.0.0.1:19798";
 const MEDIA_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-// Reading every remote media file to calculate SHA256 is prohibitively
-// expensive for large AList libraries. Size and provider ETag are sufficient
-// for normal incremental scans; full hashing remains an explicit opt-in.
-fn content_hashing_enabled() -> bool {
-    matches!(
-        std::env::var("PML_ENABLE_CONTENT_HASH")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ProviderKind {
@@ -103,7 +86,6 @@ pub(crate) struct ZipEntryMeta {
 pub struct MediaLibraryState {
     session: Mutex<Option<Session>>,
     pub(crate) proxy: Mutex<Option<MediaProxy>>,
-    comic_archive_cache_lock: Mutex<()>,
     comic_archive_tasks:
         Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Result<PathBuf, String>>>>>,
     comic_archive_index_cache: StdMutex<HashMap<String, (PathBuf, Arc<Vec<String>>)>>,
@@ -120,7 +102,6 @@ impl MediaLibraryState {
         Self {
             session: Mutex::new(None),
             proxy: Mutex::new(None),
-            comic_archive_cache_lock: Mutex::new(()),
             comic_archive_tasks: Mutex::new(HashMap::new()),
             comic_archive_index_cache: StdMutex::new(HashMap::new()),
             comic_remote_zip_cache: StdMutex::new(HashMap::new()),
@@ -154,13 +135,6 @@ pub enum LibraryRootKind {
 }
 
 impl LibraryRootKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Media => "media",
-            Self::Comics => "comics",
-        }
-    }
-
     fn from_str(value: &str) -> Result<Self, String> {
         match value {
             "media" => Ok(Self::Media),
@@ -258,36 +232,8 @@ struct DavEntry {
     size_bytes: i64,
     modified_at: Option<String>,
     etag: Option<String>,
+    #[allow(dead_code)]
     thumbnail_url: Option<Url>,
-}
-
-
-#[derive(Clone)]
-struct IndexedAsset {
-    id: String,
-    root_id: String,
-    root_kind: LibraryRootKind,
-    remote_path: String,
-    file_name: String,
-    parent_path: String,
-    media_type: String,
-    size_bytes: i64,
-    etag: Option<String>,
-}
-
-#[derive(Clone)]
-struct HashCandidate {
-    asset_id: String,
-    remote_path: String,
-    size_bytes: i64,
-    etag: Option<String>,
-}
-
-#[derive(Clone)]
-struct DirectorySnapshot {
-    remote_path: String,
-    fingerprint: String,
-    entries: Vec<DavEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,13 +472,6 @@ impl ScanProgress {
     }
 }
 
-struct RootScanResult {
-    files: Vec<DavEntry>,
-    skipped_directories: Vec<String>,
-    snapshots: Vec<DirectorySnapshot>,
-    reused_directories: Vec<String>,
-}
-
 static GLOBAL_API_URL_CACHE: LazyLock<StdMutex<HashMap<String, (Url, i64)>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
@@ -549,9 +488,6 @@ struct VideoStreamPreemption {
     seq: Arc<std::sync::atomic::AtomicU64>,
     notify: Arc<tokio::sync::Notify>,
 }
-
-static ACTIVE_VIDEO_STREAMS: LazyLock<StdMutex<HashMap<String, VideoStreamPreemption>>> =
-    LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 static ASSET_SIZE_CACHE: LazyLock<StdMutex<HashMap<String, u64>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
@@ -1629,39 +1565,6 @@ pub fn list_comic_folders(
     Ok(result)
 }
 
-fn natural_category_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    fn extract(s: &str) -> Option<(u64, &str)> {
-        let trimmed = s.trim();
-        let mut idx = 0;
-        for c in trimmed.chars() {
-            if c.is_ascii_digit() {
-                idx += c.len_utf8();
-            } else {
-                break;
-            }
-        }
-        if idx == 0 {
-            return None;
-        }
-        let num: u64 = trimmed[..idx].parse().ok()?;
-        let rest = trimmed[idx..].trim_start_matches(|c: char| c == '-' || c == '_' || c == '.' || c == ' ' || c == '、');
-        Some((num, rest))
-    }
-
-    match (extract(a), extract(b)) {
-        (Some((num_a, rest_a)), Some((num_b, rest_b))) => {
-            if num_a != num_b {
-                num_a.cmp(&num_b)
-            } else {
-                rest_a.cmp(rest_b)
-            }
-        }
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => a.cmp(b),
-    }
-}
-
 pub fn list_library_categories(
     app: AppHandle,
     filter: Option<String>,
@@ -2138,14 +2041,14 @@ async fn get_alist_accel_token(api_url: &str, username: &str, password: &str) ->
     Some(token)
 }
 
-pub async fn try_get_alist_direct_url(
+async fn try_get_alist_direct_url(
     app: &AppHandle,
     source: &ProxySource,
 ) -> Option<String> {
     get_alist_direct_url_impl(app, source, false).await
 }
 
-pub async fn fetch_fresh_alist_direct_url(
+async fn fetch_fresh_alist_direct_url(
     app: &AppHandle,
     source: &ProxySource,
 ) -> Option<String> {
@@ -2600,14 +2503,6 @@ pub async fn open_media_source(
     asset_id: String,
 ) -> Result<String, String> {
     register_media_source(&app, &state, &asset_id, true, false).await
-}
-
-/// 原生端需要用绝对地址访问本地代理（`http://127.0.0.1:{port}/...`）。
-pub async fn get_media_proxy_origin(
-    state: State<'_, MediaLibraryState>,
-) -> Result<String, String> {
-    let proxy = ensure_media_proxy(&state).await?;
-    Ok(format!("http://{}", proxy.address))
 }
 
 async fn build_asset_proxy_source(
@@ -3159,65 +3054,6 @@ fn load_thumbnail_file_index(directory: &std::path::Path) -> HashMap<String, u12
     map
 }
 
-fn reconcile_cached_thumbnails(app: &AppHandle, root_id: &str) -> Result<(), String> {
-    let cache_dir = cache_base_path(app)?.join("thumbnails");
-    let thumb_index = load_thumbnail_file_index(&cache_dir);
-    let mut connection = open_media_database(app)?;
-    let rows = {
-        let mut stmt = connection
-            .prepare(
-                "SELECT id, remote_path, size_bytes, COALESCE(etag, modified_at), content_hash, thumbnail_asset_id
-                 FROM assets WHERE root_id = ?1 AND missing = 0",
-            )
-            .map_err(database_error)?;
-        let mapped = stmt
-            .query_map(params![root_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                ))
-            })
-            .map_err(database_error)?;
-        mapped.collect::<Result<Vec<_>, _>>().map_err(database_error)?
-    };
-    let mut updates = Vec::new();
-    for (id, remote_path, size_bytes, etag, content_hash, current_thumb_id) in rows {
-        let fingerprint = match (etag, content_hash) {
-            (Some(etag), _) => format!("{THUMBNAIL_CACHE_VERSION}|{remote_path}|{size_bytes}|{etag}"),
-            (None, Some(hash)) => format!("{THUMBNAIL_CACHE_VERSION}|{remote_path}|{size_bytes}|{hash}"),
-            (None, None) => format!("{THUMBNAIL_CACHE_VERSION}|{remote_path}|{size_bytes}"),
-        };
-        let file_name = format!(
-            "asset-{:016x}-{:016x}.jpg",
-            stable_hash(&id),
-            stable_hash(&fingerprint)
-        );
-        let has_cached = thumb_index.contains_key(&file_name);
-        if has_cached && current_thumb_id.is_none() {
-            updates.push((id.clone(), Some(id)));
-        } else if !has_cached && current_thumb_id.is_some() {
-            updates.push((id, None));
-        }
-    }
-    if !updates.is_empty() {
-        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(database_error)?;
-        {
-            let mut stmt = tx
-                .prepare("UPDATE assets SET thumbnail_asset_id = ?2 WHERE id = ?1")
-                .map_err(database_error)?;
-            for (id, next_thumb) in updates {
-                stmt.execute(params![id, next_thumb]).map_err(database_error)?;
-            }
-        }
-        tx.commit().map_err(database_error)?;
-    }
-    Ok(())
-}
-
 fn asset_thumbnail_path(app: &AppHandle, asset_id: &str) -> Result<PathBuf, String> {
     if asset_id.starts_with("author_") || asset_id.starts_with("banner_") {
         let cache_dir = cache_base_path(app)?.join("thumbnails");
@@ -3311,12 +3147,6 @@ fn asset_thumbnail_path_with_conn(app: &AppHandle, connection: &Connection, asse
         )
         .map_err(|_| "找不到要缓存缩略图的媒体文件".to_string())?;
     thumbnail_path_from_metadata(app, asset_id, &remote_path, size_bytes, etag, content_hash)
-}
-
-/// Resolve only a locally cached cover using canonical V2 asset metadata.
-pub(crate) fn cached_asset_cover_url(app: &AppHandle, asset_id: &str) -> Option<String> {
-    let path = asset_thumbnail_path(app, asset_id).ok()?;
-    cached_cover_url(asset_id, &path)
 }
 
 pub(crate) fn cached_asset_cover_url_with_conn(app: &AppHandle, connection: &Connection, asset_id: &str) -> Option<String> {
@@ -4818,95 +4648,6 @@ async fn encode_thumbnail_jpeg_with_ffmpeg(image_bytes: &[u8]) -> Result<Vec<u8>
     Ok(out)
 }
 
-fn find_exif_jpeg_thumbnail_in_slice(buf: &[u8]) -> Option<Result<&[u8], (usize, usize)>> {
-    if buf.len() < 16 || buf[0] != 0xff || buf[1] != 0xd8 {
-        return None;
-    }
-    let mut cursor = 2;
-    while cursor + 4 <= buf.len() {
-        if buf[cursor] != 0xff {
-            break;
-        }
-        let marker = buf[cursor + 1];
-        if marker == 0xd9 || marker == 0xda {
-            break;
-        }
-        let seg_len = u16::from_be_bytes([buf[cursor + 2], buf[cursor + 3]]) as usize;
-        if seg_len < 2 || cursor + 2 + seg_len > buf.len() {
-            break;
-        }
-        if marker == 0xe1 {
-            let payload = &buf[cursor + 4..cursor + 2 + seg_len];
-            if payload.len() >= 14 && &payload[0..6] == b"Exif\0\0" {
-                let tiff_start_in_file = cursor + 4 + 6;
-                let tiff = &payload[6..];
-                if tiff.len() < 8 {
-                    return None;
-                }
-                let is_le = match &tiff[0..2] {
-                    b"II" => true,
-                    b"MM" => false,
-                    _ => return None,
-                };
-                let read_u16 = |offset: usize| -> Option<u16> {
-                    let slice = tiff.get(offset..offset + 2)?;
-                    Some(if is_le {
-                        u16::from_le_bytes([slice[0], slice[1]])
-                    } else {
-                        u16::from_be_bytes([slice[0], slice[1]])
-                    })
-                };
-                let read_u32 = |offset: usize| -> Option<u32> {
-                    let slice = tiff.get(offset..offset + 4)?;
-                    Some(if is_le {
-                        u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])
-                    } else {
-                        u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])
-                    })
-                };
-                if read_u16(2)? != 42 {
-                    return None;
-                }
-                let ifd0_offset = read_u32(4)? as usize;
-                let ifd0_count = read_u16(ifd0_offset)? as usize;
-                let next_ifd_ptr_offset = ifd0_offset + 2 + ifd0_count * 12;
-                let ifd1_offset = read_u32(next_ifd_ptr_offset)? as usize;
-                if ifd1_offset == 0 || ifd1_offset >= tiff.len() {
-                    return None;
-                }
-                let ifd1_count = read_u16(ifd1_offset)? as usize;
-                let mut thumb_offset: Option<usize> = None;
-                let mut thumb_length: Option<usize> = None;
-                for i in 0..ifd1_count {
-                    let entry_offset = ifd1_offset + 2 + i * 12;
-                    let tag = read_u16(entry_offset)?;
-                    let val = read_u32(entry_offset + 8)? as usize;
-                    if tag == 0x0201 {
-                        thumb_offset = Some(val);
-                    } else if tag == 0x0202 {
-                        thumb_length = Some(val);
-                    }
-                }
-                if let (Some(off), Some(len)) = (thumb_offset, thumb_length) {
-                    if len > 0 && len < 2_000_000 {
-                        if off + len <= tiff.len() {
-                            let thumb = &tiff[off..off + len];
-                            if thumb.starts_with(&[0xff, 0xd8]) && thumb.ends_with(&[0xff, 0xd9]) {
-                                return Some(Ok(thumb));
-                            }
-                        } else {
-                            let file_offset = tiff_start_in_file + off;
-                            return Some(Err((file_offset, len)));
-                        }
-                    }
-                }
-            }
-        }
-        cursor += 2 + seg_len;
-    }
-    None
-}
-
 async fn generate_image_thumbnail_backend(
     app: &AppHandle,
     state: &State<'_, MediaLibraryState>,
@@ -5406,111 +5147,6 @@ async fn establish_cd2_session(endpoint: &str, token: &str) -> Result<Session, S
     }
 
     Ok(session)
-}
-
-fn unescape_xml(text: &str) -> String {
-    text.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-}
-
-fn extract_xml_tag<'a>(xml: &'a str, tag_name: &str) -> Option<&'a str> {
-    let mut search_from = 0;
-    while let Some(open_rel) = xml[search_from..].find('<') {
-        let open_idx = search_from + open_rel;
-        let after_bracket = &xml[open_idx + 1..];
-        if after_bracket.starts_with('/')
-            || after_bracket.starts_with('!')
-            || after_bracket.starts_with('?')
-        {
-            search_from = open_idx + 1;
-            continue;
-        }
-        let Some(close_bracket_rel) = after_bracket.find('>') else {
-            return None;
-        };
-        let full_tag = &after_bracket[..close_bracket_rel];
-        let tag_name_part = full_tag.split_whitespace().next().unwrap_or("");
-        let actual_tag = tag_name_part.rsplit(':').next().unwrap_or(tag_name_part);
-        if actual_tag.eq_ignore_ascii_case(tag_name) {
-            if full_tag.ends_with('/') {
-                return Some("");
-            }
-            let content_start = open_idx + 1 + close_bracket_rel + 1;
-            let rest = &xml[content_start..];
-            let mut close_search = 0;
-            while let Some(c_rel) = rest[close_search..].find("</") {
-                let c_idx = close_search + c_rel;
-                let c_rest = &rest[c_idx + 2..];
-                if let Some(c_close) = c_rest.find('>') {
-                    let c_tag_part = c_rest[..c_close].trim();
-                    let c_actual = c_tag_part.rsplit(':').next().unwrap_or(c_tag_part);
-                    if c_actual.eq_ignore_ascii_case(tag_name) {
-                        return Some(&rest[..c_idx]);
-                    }
-                    close_search = c_idx + 2;
-                } else {
-                    break;
-                }
-            }
-            return None;
-        }
-        search_from = open_idx + 1;
-    }
-    None
-}
-
-fn parse_webdav_responses(xml: &str) -> Vec<&str> {
-    let mut responses = Vec::new();
-    let mut search_from = 0;
-    while let Some(open_rel) = xml[search_from..].find('<') {
-        let open_idx = search_from + open_rel;
-        let after_bracket = &xml[open_idx + 1..];
-        if after_bracket.starts_with('/')
-            || after_bracket.starts_with('!')
-            || after_bracket.starts_with('?')
-        {
-            search_from = open_idx + 1;
-            continue;
-        }
-        let Some(close_bracket_rel) = after_bracket.find('>') else {
-            break;
-        };
-        let full_tag = &after_bracket[..close_bracket_rel];
-        let tag_name_part = full_tag.split_whitespace().next().unwrap_or("");
-        let actual_tag = tag_name_part.rsplit(':').next().unwrap_or(tag_name_part);
-        if actual_tag.eq_ignore_ascii_case("response") {
-            let content_start = open_idx + 1 + close_bracket_rel + 1;
-            let rest = &xml[content_start..];
-            let mut close_search = 0;
-            let mut found = false;
-            while let Some(c_rel) = rest[close_search..].find("</") {
-                let c_idx = close_search + c_rel;
-                let c_rest = &rest[c_idx + 2..];
-                if let Some(c_close) = c_rest.find('>') {
-                    let c_tag_part = c_rest[..c_close].trim();
-                    let c_actual = c_tag_part.rsplit(':').next().unwrap_or(c_tag_part);
-                    if c_actual.eq_ignore_ascii_case("response") {
-                        responses.push(&rest[..c_idx]);
-                        search_from = content_start + c_idx + 2 + c_close + 1;
-                        found = true;
-                        break;
-                    }
-                    close_search = c_idx + 2;
-                } else {
-                    break;
-                }
-            }
-            if !found {
-                break;
-            }
-        } else {
-            search_from = open_idx + 1;
-        }
-    }
-    responses
 }
 
 fn parse_webdav_multistatus(
@@ -6031,6 +5667,7 @@ fn is_retryable_scan_error(error: &str) -> bool {
         || normalized.contains("请求失败")
 }
 
+#[cfg(test)]
 fn directory_fingerprint(entries: &[DavEntry]) -> String {
     let mut values = entries
         .iter()
@@ -6049,6 +5686,7 @@ fn directory_fingerprint(entries: &[DavEntry]) -> String {
     format!("{:016x}", stable_hash(&values.join("\n")))
 }
 
+#[cfg(test)]
 fn directory_has_reusable_fingerprint(directory: &str, entries: &[DavEntry]) -> bool {
     // A leaf directory's complete child listing is enough to detect changes.
     // For nested directories, require the provider to expose a stable ETag for
@@ -6069,6 +5707,7 @@ fn directory_has_reusable_fingerprint(directory: &str, entries: &[DavEntry]) -> 
     })
 }
 
+#[cfg(test)]
 fn is_skippable_scan_error(error: &str) -> bool {
     let normalized = error.to_ascii_lowercase();
     normalized.contains("http 404")
@@ -6239,8 +5878,6 @@ struct DuplicateCandidate {
     root_id: String,
     remote_path: String,
     file_name: String,
-    parent_path: String,
-    media_type: String,
     size_bytes: i64,
     etag: Option<String>,
     modified_at: Option<String>,
@@ -6249,7 +5886,7 @@ struct DuplicateCandidate {
 
 fn load_duplicate_candidates(app: &AppHandle, root_id: Option<&str>) -> Result<Vec<DuplicateCandidate>, String> {
     let connection = open_media_database(app)?;
-    let sql = "SELECT id, root_id, remote_path, file_name, parent_path, media_type, size_bytes, etag, modified_at, content_hash
+    let sql = "SELECT id, root_id, remote_path, file_name, size_bytes, etag, modified_at, content_hash
                FROM assets
                WHERE missing = 0 AND size_bytes > 0 AND (?1 IS NULL OR root_id = ?1)
                  AND size_bytes IN (
@@ -6261,8 +5898,8 @@ fn load_duplicate_candidates(app: &AppHandle, root_id: Option<&str>) -> Result<V
     let rows = connection.prepare(sql).map_err(database_error)?.query_map(params![root_id], |row| {
         Ok(DuplicateCandidate {
             id: row.get(0)?, root_id: row.get(1)?, remote_path: row.get(2)?, file_name: row.get(3)?,
-            parent_path: row.get(4)?, media_type: row.get(5)?, size_bytes: row.get(6)?, etag: row.get(7)?,
-            modified_at: row.get(8)?, content_hash: row.get(9)?,
+            size_bytes: row.get(4)?, etag: row.get(5)?,
+            modified_at: row.get(6)?, content_hash: row.get(7)?,
         })
     }).map_err(database_error)?.collect::<Result<Vec<_>, _>>().map_err(database_error)?;
     Ok(rows)
@@ -6393,39 +6030,16 @@ pub fn list_duplicate_groups(app: AppHandle, root_id: Option<String>) -> Result<
     duplicate_groups_from_connection(&connection, root_id.as_deref())
 }
 
-
-
-fn load_indexed_assets(
-    connection: &Connection,
-    root: &LibraryRoot,
-) -> Result<Vec<IndexedAsset>, String> {
-    let mut statement = connection.prepare("SELECT id, remote_path, file_name, parent_path, media_type, size_bytes, etag FROM assets WHERE root_id = ?1 AND missing = 0").map_err(database_error)?;
-    let rows = statement
-        .query_map(params![root.id], |row| {
-            Ok(IndexedAsset {
-                id: row.get(0)?,
-                root_id: root.id.clone(),
-                root_kind: root.kind,
-                remote_path: row.get(1)?,
-                file_name: row.get(2)?,
-                parent_path: row.get(3)?,
-                media_type: row.get(4)?,
-                size_bytes: row.get(5)?,
-                etag: row.get(6)?,
-            })
-        })
-        .map_err(database_error)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
-}
-
 /// 解析资产路径：分类（{xxx} / ｛xxx｝ 多级）、作者（【xxx】）、合集（其余段，多级）。
 /// P/V/图片/视频 等类型分隔段被跳过，从而自动合并到父合集。
+#[cfg(test)]
 struct ParsedPath {
     categories: Vec<String>,
     author: Option<String>,
     collections: Vec<String>,
 }
 
+#[cfg(test)]
 fn parse_asset_path(root: &str, remote_path: &str) -> ParsedPath {
     let root_depth = path_segments(root).len();
     let parent = path_segments(&parent_path(remote_path));
@@ -6452,6 +6066,7 @@ fn parse_asset_path(root: &str, remote_path: &str) -> ParsedPath {
     }
 }
 
+#[cfg(test)]
 fn category_marker(segment: &str) -> Option<String> {
     let trimmed = segment.trim();
     // AList paths can contain either ASCII or full-width braces. Treat both
@@ -6468,12 +6083,14 @@ fn category_marker(segment: &str) -> Option<String> {
     (!name.is_empty() && !name.contains(['{', '}', '｛', '｝'])).then(|| name.to_owned())
 }
 
+#[cfg(test)]
 fn author_marker(segment: &str) -> Option<String> {
     let trimmed = segment.trim();
     let name = trimmed.strip_prefix('【')?.strip_suffix('】')?.trim();
     (!name.is_empty()).then(|| name.to_owned())
 }
 
+#[cfg(test)]
 fn is_type_marker(segment: &str) -> bool {
     matches!(
         normalize_name(segment).as_str(),
@@ -6495,43 +6112,6 @@ fn is_type_marker(segment: &str) -> bool {
     )
 }
 
-fn effective_parse_asset_path(
-    root: &str,
-    remote_path: &str,
-    sparse_authors: &HashSet<String>,
-) -> ParsedPath {
-    let mut parsed = parse_asset_path(root, remote_path);
-    if let Some(author) = parsed.author.take() {
-        if sparse_authors.contains(&author) {
-            parsed.collections.insert(0, format!("【{author}】"));
-        } else {
-            parsed.author = Some(author);
-        }
-    }
-    parsed
-}
-
-fn effective_group_anchor(
-    root: &str,
-    remote_path: &str,
-    sparse_authors: &HashSet<String>,
-) -> String {
-    let parsed = effective_parse_asset_path(root, remote_path, sparse_authors);
-    let mut parts = Vec::new();
-    for category in &parsed.categories {
-        parts.push(format!("{{{category}}}"));
-    }
-    if let Some(author) = &parsed.author {
-        parts.push(format!("【{author}】"));
-    }
-    parts.extend(parsed.collections.iter().cloned());
-    if parts.is_empty() {
-        root.to_owned()
-    } else {
-        format!("/{}", parts.join("/"))
-    }
-}
-
 fn ensure_author(connection: &Connection, name: &str, origin: &str) -> Result<String, String> {
     let normalized = name.trim();
     if normalized.is_empty() {
@@ -6551,40 +6131,6 @@ fn ensure_author(connection: &Connection, name: &str, origin: &str) -> Result<St
     let id = format!("author-{:016x}", stable_hash(&normalize_name(normalized)));
     connection.execute("INSERT OR IGNORE INTO authors (id, name, aliases_json, origin, created_at) VALUES (?1, ?2, '[]', ?3, ?4)", params![id, normalized, origin, now()]).map_err(database_error)?;
     Ok(id)
-}
-
-fn ensure_category_path(
-    connection: &Connection,
-    path: &[String],
-    origin: &str,
-) -> Result<Option<String>, String> {
-    if path.is_empty() {
-        return Ok(None);
-    }
-    let mut parent_id: Option<String> = None;
-    let mut full = String::new();
-    let mut leaf = None;
-    for segment in path {
-        if !full.is_empty() {
-            full.push('/');
-        }
-        full.push_str(segment);
-        let id = match &parent_id {
-            Some(parent) => connection.query_row("SELECT id FROM categories WHERE name = ?1 COLLATE NOCASE AND parent_id = ?2", params![full, parent], |row| row.get::<_, String>(0)).optional().map_err(database_error)?,
-            None => connection.query_row("SELECT id FROM categories WHERE name = ?1 COLLATE NOCASE AND parent_id IS NULL", params![full], |row| row.get::<_, String>(0)).optional().map_err(database_error)?,
-        };
-        let id = match id {
-            Some(id) => id,
-            None => {
-                let id = format!("category-{:016x}", stable_hash(&full));
-                connection.execute("INSERT OR IGNORE INTO categories (id, name, parent_id, origin, created_at) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, full, parent_id, origin, now()]).map_err(database_error)?;
-                id
-            }
-        };
-        leaf = Some(id.clone());
-        parent_id = Some(id);
-    }
-    Ok(leaf)
 }
 
 fn ensure_collection(
@@ -6611,120 +6157,6 @@ fn ensure_collection(
     );
     connection.execute("INSERT OR IGNORE INTO collections (id, root_id, author_id, name, parent_id, anchor_path, origin, created_at) VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6)", params![id, root_id, author_id, name, origin, now()]).map_err(database_error)?;
     Ok(id)
-}
-
-fn ensure_collection_path(
-    connection: &Connection,
-    root_id: &str,
-    author_id: Option<&str>,
-    path: &[String],
-    origin: &str,
-) -> Result<String, String> {
-    let mut parent_id: Option<String> = None;
-    let mut full = String::new();
-    let mut leaf = String::new();
-    for segment in path {
-        if !full.is_empty() {
-            full.push('/');
-        }
-        full.push_str(segment);
-        let id = match (&parent_id, author_id) {
-            (Some(parent), Some(author)) => connection.query_row("SELECT id FROM collections WHERE root_id = ?1 AND author_id = ?2 AND name = ?3 COLLATE NOCASE AND parent_id = ?4", params![root_id, author, full, parent], |row| row.get::<_, String>(0)).optional().map_err(database_error)?,
-            (Some(parent), None) => connection.query_row("SELECT id FROM collections WHERE root_id = ?1 AND author_id IS NULL AND name = ?2 COLLATE NOCASE AND parent_id = ?3", params![root_id, full, parent], |row| row.get::<_, String>(0)).optional().map_err(database_error)?,
-            (None, Some(author)) => connection.query_row("SELECT id FROM collections WHERE root_id = ?1 AND author_id = ?2 AND name = ?3 COLLATE NOCASE AND parent_id IS NULL", params![root_id, author, full], |row| row.get::<_, String>(0)).optional().map_err(database_error)?,
-            (None, None) => connection.query_row("SELECT id FROM collections WHERE root_id = ?1 AND author_id IS NULL AND name = ?2 COLLATE NOCASE AND parent_id IS NULL", params![root_id, full], |row| row.get::<_, String>(0)).optional().map_err(database_error)?,
-        };
-        let id = match id {
-            Some(id) => id,
-            None => {
-                let id = format!(
-                    "collection-{:016x}",
-                    stable_hash(&format!("{root_id}|{}|{full}", author_id.unwrap_or("")))
-                );
-                connection.execute("INSERT OR IGNORE INTO collections (id, root_id, author_id, name, parent_id, anchor_path, origin, created_at) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)", params![id, root_id, author_id, full, parent_id, origin, now()]).map_err(database_error)?;
-                id
-            }
-        };
-        leaf = id.clone();
-        parent_id = Some(id);
-    }
-    Ok(leaf)
-}
-
-fn purge_orphaned_metadata(connection: &Connection) -> Result<(), String> {
-    connection
-        .execute(
-            "DELETE FROM authors
-             WHERE id NOT IN (SELECT DISTINCT author_id FROM asset_metadata WHERE author_id IS NOT NULL)",
-            [],
-        )
-        .map_err(database_error)?;
-    // Keep only category nodes which lead to a currently indexed asset. The
-    // previous one-pass leaf deletion could leave old parent categories behind
-    // after a directory was renamed or moved.
-    connection
-        .execute(
-            "WITH RECURSIVE live_categories(id) AS (
-                SELECT DISTINCT category_id FROM asset_metadata WHERE category_id IS NOT NULL
-                UNION
-                SELECT category.parent_id
-                FROM categories category JOIN live_categories live ON category.id = live.id
-                WHERE category.parent_id IS NOT NULL
-             )
-             DELETE FROM categories WHERE id NOT IN (SELECT id FROM live_categories)",
-            [],
-        )
-        .map_err(database_error)?;
-    // Collections are also a tree. Remove only obsolete automatic nodes;
-    // manually assigned collections remain untouched even when temporarily
-    // empty.
-    connection
-        .execute(
-            "WITH RECURSIVE live_collections(id) AS (
-                SELECT DISTINCT collection_id FROM asset_metadata WHERE collection_id IS NOT NULL
-                UNION
-                SELECT collection.parent_id
-                FROM collections collection JOIN live_collections live ON collection.id = live.id
-                WHERE collection.parent_id IS NOT NULL
-             )
-             DELETE FROM collections
-             WHERE origin = 'automatic' AND id NOT IN (SELECT id FROM live_collections)",
-            [],
-        )
-        .map_err(database_error)?;
-    Ok(())
-}
-
-fn paths_overlap(left: &str, right: &str) -> bool {
-    let left = normalize_remote_path(left).unwrap_or_else(|_| left.into());
-    let right = normalize_remote_path(right).unwrap_or_else(|_| right.into());
-    left == "/"
-        || right == "/"
-        || left == right
-        || left.strip_prefix(&(right.clone() + "/")).is_some()
-        || right.strip_prefix(&(left + "/")).is_some()
-}
-
-fn media_filter_clause(filter: Option<&str>) -> Result<&'static str, String> {
-    match filter.unwrap_or("all") {
-        "all" => Ok("root.kind = 'media'"),
-        "images" => Ok("root.kind = 'media' AND asset.media_type = 'image'"),
-        "videos" => Ok("root.kind = 'media' AND asset.media_type = 'video'"),
-        "shortVideos" => Ok("root.kind = 'media' AND asset.media_type = 'video'"),
-        "comics" => Ok("root.kind = 'comics'"),
-        _ => Err("不支持的媒体筛选条件".into()),
-    }
-}
-
-fn category_filter_clause(category_id: Option<String>, values: &mut Vec<Box<dyn ToSql>>) -> String {
-    match category_id.filter(|value| !value.is_empty()) {
-        Some(value) if value == "uncategorized" => "metadata.category_id IS NULL".into(),
-        Some(value) => {
-            values.push(Box::new(value));
-            "metadata.category_id IN (WITH RECURSIVE cat_sub(id) AS (SELECT id FROM categories WHERE id = ? UNION ALL SELECT c.id FROM categories c JOIN cat_sub s ON c.parent_id = s.id) SELECT id FROM cat_sub)".into()
-        }
-        None => "1 = 1".into(),
-    }
 }
 
 fn path_segments(path: &str) -> Vec<String> {
@@ -6768,6 +6200,7 @@ fn is_heic(path: &str) -> bool {
 
 /// Legacy cache key retained for database compatibility. Video covers are no
 /// longer resolved from same-folder image files.
+#[cfg(test)]
 fn thumbnail_key(file_name: &str, media_type: &str) -> Option<String> {
     if !matches!(media_type, "image" | "video") {
         return None;
@@ -8212,23 +7645,6 @@ mod media_proxy_tests {
     }
 }
 
-fn parse_range_header_bounds(range_header: Option<&str>) -> Option<(u64, Option<u64>)> {
-    let spec = range_header?.trim().strip_prefix("bytes=")?;
-    let (start_str, end_str) = spec.split_once('-')?;
-    let start_str = start_str.trim();
-    let end_str = end_str.trim();
-    if start_str.is_empty() {
-        return None;
-    }
-    let start = start_str.parse::<u64>().ok()?;
-    let end = if end_str.is_empty() {
-        None
-    } else {
-        end_str.parse::<u64>().ok()
-    };
-    Some((start, end))
-}
-
 fn acquire_video_stream_slot(
     _source: &ProxySource,
     _method: &str,
@@ -8970,27 +8386,6 @@ fn media_content_type(path: &str) -> &'static str {
         "pdf" => "application/pdf",
         _ => "application/octet-stream",
     }
-}
-
-fn requires_compatible_video(path: &str) -> bool {
-    matches!(
-        extension(path).as_str(),
-        "avi"
-            | "mkv"
-            | "ts"
-            | "m2ts"
-            | "mts"
-            | "flv"
-            | "mpeg"
-            | "mpg"
-            | "3gp"
-            | "wmv"
-            | "asf"
-            | "rm"
-            | "rmvb"
-            | "vob"
-            | "f4v"
-    )
 }
 
 // ============================================================================
@@ -10717,15 +10112,6 @@ pub struct AlistMappingCheck {
     pub missing_in_cd2: Vec<String>,
 }
 
-fn pml_dir_setting(connection: &Connection, key: &str) -> Option<String> {
-    connection
-        .query_row("SELECT value FROM settings WHERE key = ?1", params![key], |row| {
-            row.get::<_, String>(0)
-        })
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-}
-
 fn pml_set_setting(connection: &Connection, key: &str, value: Option<&str>) -> Result<(), String> {
     match value.filter(|v| !v.trim().is_empty()) {
         Some(v) => {
@@ -10768,38 +10154,6 @@ fn directory_config_from_connection(connection: &Connection) -> Result<Directory
         vault_path: canonical_domain_path(connection, "vault")?,
         comics_path: canonical_domain_path(connection, "comics")?,
     })
-}
-
-fn pml_ensure_root(
-    connection: &Connection,
-    kind: LibraryRootKind,
-    path: &str,
-) -> Result<(), String> {
-    let existing: Option<(String, String)> = connection
-        .query_row(
-            "SELECT id, kind FROM library_roots WHERE remote_path = ?1",
-            params![path],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
-        .optional()
-        .map_err(database_error)?;
-    if let Some((id, existing_kind)) = existing {
-        if existing_kind == kind.as_str() {
-            return Ok(());
-        }
-        connection
-            .execute("DELETE FROM library_roots WHERE id = ?1", params![id])
-            .map_err(database_error)?;
-        let _ = connection.execute("DELETE FROM collections WHERE root_id = ?1", params![id]);
-    }
-    let id = format!("root-{:016x}", stable_hash(path));
-    connection
-        .execute(
-            "INSERT INTO library_roots (id, kind, remote_path, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![id, kind.as_str(), path, now()],
-        )
-        .map_err(database_error)?;
-    Ok(())
 }
 
 pub fn save_directory_config(app: AppHandle, config: DirectoryConfig) -> Result<DirectoryConfig, String> {

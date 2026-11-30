@@ -10,6 +10,7 @@ use std::{
 };
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::Serialize;
 
 use crate::{
     four_domains,
@@ -91,7 +92,16 @@ pub(crate) fn ensure_state_schema(connection: &mut Connection) -> rusqlite::Resu
     }
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS asset_state_playback_time ON asset_state(last_played_at DESC);
-         CREATE INDEX IF NOT EXISTS asset_state_favorite_time ON asset_state(favorite,favorite_at DESC);",
+         CREATE INDEX IF NOT EXISTS asset_state_favorite_time ON asset_state(favorite,favorite_at DESC);
+         CREATE TABLE IF NOT EXISTS gallery_reading_history (
+             set_id TEXT PRIMARY KEY,
+             title TEXT NOT NULL,
+             cover_asset_id TEXT,
+             page_index INTEGER NOT NULL DEFAULT 0,
+             total_pages INTEGER NOT NULL DEFAULT 0,
+             updated_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_gallery_reading_updated ON gallery_reading_history(updated_at DESC);",
     )?;
     tx.commit()
 }
@@ -131,6 +141,7 @@ pub(crate) fn set_progress(connection: &Connection, asset_id: &str, position: f6
 /// Idempotent favorite setter shared by domain APIs. Re-applying `true` retains
 /// the original favorite timestamp, so unrelated updates cannot reorder favorites.
 /// Requires ensure_state_schema first; preserves playback and reading columns.
+#[cfg(test)]
 pub(crate) fn set_favorite(
     connection: &Connection,
     asset_id: &str,
@@ -318,6 +329,185 @@ pub fn get_favorite_count(app: AppHandle) -> Result<i64, String> {
     ).map_err(database_error)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoviePlaybackHistoryItem {
+    pub number: String,
+    pub title: String,
+    pub translated_title: Option<String>,
+    pub cover_url: Option<String>,
+    pub asset_id: String,
+    pub file_name: String,
+    pub remote_path: String,
+    pub position_seconds: f64,
+    pub duration_seconds: Option<i64>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryHistoryItem {
+    pub set_id: String,
+    pub title: String,
+    pub cover_asset_id: Option<String>,
+    pub page_index: i64,
+    pub total_pages: i64,
+    pub updated_at: i64,
+}
+
+fn table_exists(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )
+}
+
+fn movie_playback_history_from_conn(
+    connection: &Connection,
+    limit: Option<i64>,
+) -> rusqlite::Result<Vec<MoviePlaybackHistoryItem>> {
+    if !table_exists(connection, "movie_metadata")? || !table_exists(connection, "movie_asset_bindings")? {
+        return Ok(Vec::new());
+    }
+    let cap = limit.unwrap_or(50).clamp(1, 200) as usize;
+    let mut statement = connection.prepare(
+        "SELECT m.number, m.title, m.translated_title, m.cover_url,
+                a.id, a.file_name, a.remote_path,
+                COALESCE(s.progress_seconds, 0), a.duration_seconds, s.last_played_at
+         FROM asset_state s
+         JOIN assets a ON a.id = s.asset_id
+         JOIN movie_asset_bindings b ON b.asset_id = a.id
+         JOIN movie_metadata m ON m.number = b.number
+         WHERE a.missing = 0 AND s.last_played_at IS NOT NULL
+         ORDER BY s.last_played_at DESC, a.id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(MoviePlaybackHistoryItem {
+            number: row.get(0)?,
+            title: row.get(1)?,
+            translated_title: row.get(2)?,
+            cover_url: row.get(3)?,
+            asset_id: row.get(4)?,
+            file_name: row.get(5)?,
+            remote_path: row.get(6)?,
+            position_seconds: row.get::<_, f64>(7)?.max(0.0),
+            duration_seconds: row.get(8)?,
+            updated_at: row.get(9)?,
+        })
+    })?;
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for row in rows {
+        let item = row?;
+        if seen.insert(item.number.clone()) {
+            items.push(item);
+            if items.len() >= cap {
+                break;
+            }
+        }
+    }
+    Ok(items)
+}
+
+pub fn list_movie_playback_history(
+    app: AppHandle,
+    limit: Option<i64>,
+) -> Result<Vec<MoviePlaybackHistoryItem>, String> {
+    let connection = open_state(&app)?;
+    movie_playback_history_from_conn(&connection, limit).map_err(database_error)
+}
+
+fn record_gallery_history_with_conn(
+    connection: &Connection,
+    set_id: &str,
+    title: &str,
+    cover_asset_id: Option<&str>,
+    page_index: i64,
+    total_pages: i64,
+    timestamp: i64,
+) -> rusqlite::Result<()> {
+    let trimmed_id = set_id.trim();
+    if trimmed_id.is_empty() {
+        return Ok(());
+    }
+    let clean_title = if title.trim().is_empty() { trimmed_id } else { title.trim() };
+    connection.execute(
+        "INSERT INTO gallery_reading_history(set_id, title, cover_asset_id, page_index, total_pages, updated_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(set_id) DO UPDATE SET
+           title=excluded.title,
+           cover_asset_id=COALESCE(excluded.cover_asset_id, gallery_reading_history.cover_asset_id),
+           page_index=excluded.page_index,
+           total_pages=MAX(excluded.total_pages, 0),
+           updated_at=excluded.updated_at",
+        params![trimmed_id, clean_title, cover_asset_id, page_index.max(0), total_pages.max(0), timestamp],
+    )?;
+    Ok(())
+}
+
+pub fn record_gallery_history(
+    app: AppHandle,
+    set_id: String,
+    title: String,
+    cover_asset_id: Option<String>,
+    page_index: i64,
+    total_pages: i64,
+) -> Result<(), String> {
+    let connection = open_state(&app)?;
+    record_gallery_history_with_conn(
+        &connection,
+        &set_id,
+        &title,
+        cover_asset_id.as_deref(),
+        page_index,
+        total_pages,
+        now(),
+    )
+    .map_err(database_error)
+}
+
+fn list_gallery_history_from_conn(
+    connection: &Connection,
+    limit: Option<i64>,
+) -> rusqlite::Result<Vec<GalleryHistoryItem>> {
+    let mut statement = connection.prepare(
+        "SELECT set_id, title, cover_asset_id, page_index, total_pages, updated_at
+         FROM gallery_reading_history
+         ORDER BY updated_at DESC, set_id ASC
+         LIMIT ?1",
+    )?;
+    let rows = statement.query_map([limit.unwrap_or(50).clamp(1, 200)], |row| {
+        Ok(GalleryHistoryItem {
+            set_id: row.get(0)?,
+            title: row.get(1)?,
+            cover_asset_id: row.get(2)?,
+            page_index: row.get(3)?,
+            total_pages: row.get(4)?,
+            updated_at: row.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn list_gallery_history(
+    app: AppHandle,
+    limit: Option<i64>,
+) -> Result<Vec<GalleryHistoryItem>, String> {
+    let connection = open_state(&app)?;
+    list_gallery_history_from_conn(&connection, limit).map_err(database_error)
+}
+
+fn clear_gallery_history_with_conn(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute("DELETE FROM gallery_reading_history", [])?;
+    Ok(())
+}
+
+pub fn clear_gallery_history(app: AppHandle) -> Result<(), String> {
+    let connection = open_state(&app)?;
+    clear_gallery_history_with_conn(&connection).map_err(database_error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,5 +642,39 @@ mod tests {
             "SELECT reading_page FROM asset_state WHERE asset_id='comic'", [], |row| row.get(0),
         ).unwrap();
         assert_eq!(page,7);
+    }
+
+    #[test]
+    fn gallery_and_movie_history_record_deduplicate_and_clear() {
+        let c = memory_db();
+        c.execute_batch(
+            "ALTER TABLE assets ADD COLUMN root_id TEXT NOT NULL DEFAULT 'r1';
+             ALTER TABLE assets ADD COLUMN remote_path TEXT NOT NULL DEFAULT '/m/a.mp4';
+             ALTER TABLE assets ADD COLUMN file_name TEXT NOT NULL DEFAULT 'a.mp4';
+             ALTER TABLE assets ADD COLUMN media_type TEXT NOT NULL DEFAULT 'video';
+             ALTER TABLE assets ADD COLUMN duration_seconds INTEGER;
+             ALTER TABLE assets ADD COLUMN missing INTEGER NOT NULL DEFAULT 0;
+             INSERT INTO assets(id, file_name, remote_path, duration_seconds) VALUES('part2', 'b.mp4', '/m/b.mp4', 3600);
+             CREATE TABLE movie_metadata(number TEXT PRIMARY KEY, title TEXT NOT NULL, translated_title TEXT, cover_url TEXT);
+             CREATE TABLE movie_asset_bindings(asset_id TEXT PRIMARY KEY, number TEXT NOT NULL);
+             INSERT INTO movie_metadata VALUES('SSIS-001', 'Sample Movie', '示例影片', 'https://example.com/c.jpg');
+             INSERT INTO movie_asset_bindings VALUES('video', 'SSIS-001'), ('part2', 'SSIS-001');",
+        ).unwrap();
+        set_progress(&c, "part2", 125.0, 200).unwrap();
+        let movies = movie_playback_history_from_conn(&c, Some(10)).unwrap();
+        assert_eq!(movies.len(), 1);
+        assert_eq!(movies[0].number, "SSIS-001");
+        assert_eq!(movies[0].asset_id, "part2");
+        assert_eq!(movies[0].position_seconds, 125.0);
+
+        record_gallery_history_with_conn(&c, "set-1", "图集一", Some("cover-1"), 4, 20, 300).unwrap();
+        record_gallery_history_with_conn(&c, "set-1", "图集一更新", None, 9, 20, 350).unwrap();
+        let galleries = list_gallery_history_from_conn(&c, Some(10)).unwrap();
+        assert_eq!(galleries.len(), 1);
+        assert_eq!(galleries[0].title, "图集一更新");
+        assert_eq!(galleries[0].cover_asset_id.as_deref(), Some("cover-1"));
+        assert_eq!(galleries[0].page_index, 9);
+        clear_gallery_history_with_conn(&c).unwrap();
+        assert!(list_gallery_history_from_conn(&c, Some(10)).unwrap().is_empty());
     }
 }

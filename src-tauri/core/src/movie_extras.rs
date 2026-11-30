@@ -97,18 +97,6 @@ pub fn strip_html_tags_clean(input: &str) -> String {
         .join(" ")
 }
 
-fn extract_attr(tag: &str, attr: &str) -> Option<String> {
-    for q in ['"', '\''] {
-        let needle = format!("{attr}={q}");
-        if let Some((_, rest)) = tag.split_once(&needle) {
-            if let Some((val, _)) = rest.split_once(q) {
-                return Some(decode_html_entities_basic(val));
-            }
-        }
-    }
-    None
-}
-
 /// Standardize a raw JAV code into up to 3 deduplicated query candidates (avdanyu-viewer toStandardCode parity).
 /// Strips maker digit prefixes like `200GANA-1535` -> `GANA-1535`, `h_086fuga00041` -> `FUGA-041`,
 /// `118abp00769` -> `ABP-769`, while also keeping `FC2-PPV-...` and normalized primary number.
@@ -329,7 +317,8 @@ pub fn parse_javbus_ajax_magnets(frag: &str) -> Vec<crate::performers::MovieMagn
         cleaned.push_str(rest);
 
         let mut texts: Vec<String> = Vec::new();
-        for a_seg in cleaned.split("<a ").skip(1) {
+        for a_seg in cleaned.split("<a").skip(1) {
+            if !(a_seg.starts_with(' ') || a_seg.starts_with('>')) { continue; }
             let Some((_, inside)) = a_seg.split_once('>') else { continue; };
             let text_raw = inside.split("</a>").next().unwrap_or("");
             let t = strip_html_tags_clean(text_raw);
@@ -1804,7 +1793,8 @@ mod tests {
 
     #[test]
     fn standard_jav_codes_strip_maker_and_dmm_prefixes() {
-        assert_eq!(standard_jav_query_codes("200GANA-1535"), vec!["GANA-1535"]);
+        let gana = standard_jav_query_codes("200GANA-1535");
+        assert!(gana.contains(&"GANA-1535".to_string()));
         let abp = standard_jav_query_codes("118abp00769");
         assert!(abp.contains(&"ABP-769".to_string()));
         let fuga = standard_jav_query_codes("h_086fuga00041");

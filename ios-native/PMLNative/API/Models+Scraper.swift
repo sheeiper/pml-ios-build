@@ -77,21 +77,6 @@ public struct AlbumInfo: Codable, Hashable {
     public let items: [AlbumItem]
 }
 
-public struct CleanupItem: Codable, Identifiable, Hashable {
-    public var id: String { assetId }
-    public let assetId: String
-    public let fileName: String
-    public let remotePath: String
-    public let sizeBytes: Int64
-    public let category: String // "text" | "image" | "video"
-    public let reason: String
-}
-
-public struct CleanupReport: Codable {
-    public let deletedCount: Int
-    public let freedBytes: Int64
-}
-
 public struct BatchScrapeResultItem: Codable, Identifiable {
     public var id: String { "\(number)-\(ok)" }
     public let number: String

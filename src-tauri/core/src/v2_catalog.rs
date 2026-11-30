@@ -526,7 +526,7 @@ mod tests {
         let c = db();
         c.execute_batch(
             "INSERT INTO authors(id,name,origin,created_at) VALUES('creator','Creator','user',0),('actor','MovieActor','user',0);
-             INSERT INTO categories(id,name,origin,created_at) VALUES('art','Art',NULL,'user',0),('movies','Movies',NULL,'user',0);
+             INSERT INTO categories(id,name,parent_id,origin,created_at) VALUES('art','Art',NULL,'user',0),('movies','Movies',NULL,'user',0);
              INSERT INTO collections(id,root_id,author_id,name,parent_id,origin,created_at) VALUES('c_art','root','creator','ArtCol',NULL,'user',0),('c_movie','root','actor','MovieCol',NULL,'user',0);
              INSERT INTO scrape_whitelist(path,enabled,created_at) VALUES('/已整理/影视',1,0);"
         ).unwrap();

@@ -1,4 +1,5 @@
 pub mod four_domains;
+pub mod folder_duplicates;
 pub mod library_modules;
 pub mod comic_library;
 pub mod comic_scraper;
@@ -14,7 +15,6 @@ pub mod jav_scraper;
 pub mod movie_extras;
 pub mod performers;
 pub mod album_bundler;
-pub mod cleaner;
 mod v2_config;
 mod v2_moves;
 pub mod rt;

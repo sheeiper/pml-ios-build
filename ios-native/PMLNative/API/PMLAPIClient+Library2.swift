@@ -33,6 +33,69 @@ extension PMLAPIClient {
         try await perform("clear_playback_history")
     }
 
+    func moviePlaybackHistory(limit: Int = 50) async throws -> [MoviePlaybackHistoryItem] {
+        try await command("list_movie_playback_history", arguments: ["limit": limit])
+    }
+
+    func galleryHistory(limit: Int = 50) async throws -> [GalleryHistoryItem] {
+        try await command("list_gallery_history", arguments: ["limit": limit])
+    }
+
+    func recordGalleryHistory(
+        setId: String,
+        title: String,
+        coverAssetId: String? = nil,
+        pageIndex: Int64 = 0,
+        totalPages: Int64 = 0
+    ) async throws {
+        var args: [String: Any] = [
+            "setId": setId,
+            "title": title,
+            "pageIndex": pageIndex,
+            "totalPages": totalPages,
+        ]
+        if let coverAssetId, !coverAssetId.isEmpty { args["coverAssetId"] = coverAssetId }
+        try await perform("record_gallery_history", arguments: args)
+    }
+
+    func clearGalleryHistory() async throws {
+        try await perform("clear_gallery_history")
+    }
+
+    func analyzeFolderDuplicates(
+        scope: String = "all",
+        granularity: String = "leaf",
+        minOverlapPct: Double = 50.0,
+        includeIgnored: Bool = false,
+        sortBy: String = "reclaimable",
+        limit: Int = 100
+    ) async throws -> FolderDuplicateReport {
+        try await command(
+            "analyze_folder_duplicates",
+            arguments: [
+                "scope": scope,
+                "granularity": granularity,
+                "minOverlapPct": minOverlapPct,
+                "minFiles": 2,
+                "minSingleSizeMb": 50,
+                "includeIgnored": includeIgnored,
+                "sortBy": sortBy,
+                "limit": limit,
+            ]
+        )
+    }
+
+    func ignoreFolderDuplicatePair(pairKey: String, folderA: String, folderB: String) async throws {
+        try await perform(
+            "ignore_folder_duplicate_pair",
+            arguments: ["pairKey": pairKey, "folderA": folderA, "folderB": folderB]
+        )
+    }
+
+    func unignoreFolderDuplicatePair(pairKey: String) async throws {
+        try await perform("unignore_folder_duplicate_pair", arguments: ["pairKey": pairKey])
+    }
+
     func favoriteCount() async throws -> Int64 {
         try await command("get_favorite_count")
     }

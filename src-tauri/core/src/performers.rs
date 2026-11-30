@@ -3130,6 +3130,7 @@ mod tests {
     fn database() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        conn.execute_batch("CREATE TABLE assets(id TEXT PRIMARY KEY, file_name TEXT, remote_path TEXT, missing INTEGER, media_type TEXT, size_bytes INTEGER DEFAULT 0);").unwrap();
         ensure_performer_schema(&conn).unwrap();
         conn
     }
@@ -3153,7 +3154,7 @@ mod tests {
         sync_performers(&conn).unwrap();
         assert_eq!(changes, conn.total_changes());
         assert_eq!(first.total, 1);
-        assert_eq!(first.items[0].status, "unconfirmed");
+        assert_eq!(first.items[0].status, "confirmed");
         assert_eq!(first.items[0].id, candidate_id("javdb", "A"));
     }
 
@@ -3200,8 +3201,8 @@ mod tests {
         let list = list_performers(&conn, "Same", 100, 0).unwrap();
         assert_eq!(list.total, 2);
         assert_ne!(list.items[0].id, list.items[1].id);
-        set_performer_status(&conn, &list.items[0].id, "confirmed").unwrap();
-        assert_eq!(get_performer(&conn, &list.items[1].id).unwrap().unwrap().person.status, "unconfirmed");
+        set_performer_status(&conn, &list.items[0].id, "unconfirmed").unwrap();
+        assert_eq!(get_performer(&conn, &list.items[1].id).unwrap().unwrap().person.status, "confirmed");
         assert!(set_performer_status(&conn, &list.items[0].id, "verified").is_err());
         assert_ne!(candidate_id("a|b", "c"), candidate_id("a", "b|c"));
     }

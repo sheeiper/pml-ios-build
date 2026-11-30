@@ -18,12 +18,27 @@ private enum CreatorSortV2: String, CaseIterable, Identifiable {
     }
 }
 
+private enum CreatorHubTab: String, CaseIterable, Identifiable {
+    case creators = "创作者", collections = "专题合集"
+    var id: String { rawValue }
+}
+
 // MARK: - 创作者大厅 V2
 
-/// 创作者 V2 大厅：21 个工作室横向胶囊筛选 + 搜索姓名/别名 + 单模块独立同步 + 建议合并管理。
+/// 创作者与合集 V2 大厅：顶部创作者/专题合集切换 + 21 个工作室横向胶囊筛选 + 建议合并管理。
 struct AuthorsView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var favs = EntityFavoritesStore.shared
+
+    init(initialTab: String? = nil) {
+        if let initialTab, let matched = CreatorHubTab(rawValue: initialTab) {
+            _activeTab = State(initialValue: matched)
+        } else {
+            _activeTab = State(initialValue: .creators)
+        }
+    }
+
+    @State private var activeTab: CreatorHubTab = .creators
 
     @State private var studios: [CreatorStudioStat] = []
     @State private var selectedStudio: String? = nil
@@ -45,148 +60,166 @@ struct AuthorsView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    studioPillBar
-
-                    if !noticeText.isEmpty {
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                            Text(noticeText)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .pmlGlassCard(cornerRadius: 12)
-                    }
-
-                    if !errorText.isEmpty {
-                        Text(errorText)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                    }
-
-                    if loading && creators.isEmpty {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("加载创作者…").foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, 44)
-                    } else if creators.isEmpty {
-                        ContentUnavailableView(
-                            "暂无创作者",
-                            systemImage: "person.2.slash",
-                            description: Text("请切换工作室筛选或点击右上角同步创作者模块。")
-                        )
-                        .padding(.top, 30)
-                    } else {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(selectedStudio ?? "全部创作者")
-                                .font(.headline)
-                            Spacer()
-                            Text("\(creators.count) 位")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-
-                        LazyVGrid(columns: columns, spacing: 12) {
-                            ForEach(creators) { creator in
-                                let isFav = favs.isFavorited(.creator, id: creator.id)
-                                ZStack(alignment: .topTrailing) {
-                                    NavigationLink {
-                                        AuthorProfileView(creator: creator)
-                                    } label: {
-                                        CreatorCardV2View(creator: creator, client: model.apiClient)
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Button {
-                                        Task { await favs.toggle(.creator, id: creator.id, client: model.apiClient) }
-                                    } label: {
-                                        Image(systemName: isFav ? "heart.fill" : "heart")
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(isFav ? Color.red : Color.white)
-                                            .frame(width: 28, height: 28)
-                                            .background(Color.black.opacity(0.45), in: Circle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .padding(14)
-                                }
-                            }
-                        }
-                    }
+            VStack(spacing: 0) {
+                Picker("分区", selection: $activeTab) {
+                    ForEach(CreatorHubTab.allCases) { Text($0.rawValue).tag($0) }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+
+                switch activeTab {
+                case .creators:
+                    creatorsBody
+                case .collections:
+                    CollectionsView(embedded: true)
+                }
             }
-            .navigationTitle("创作者")
+            .navigationTitle("创作者与合集")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索创作者姓名或别名")
-            .refreshable { await loadAll(refreshSuggestions: true) }
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        showMergeSheet = true
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "arrow.triangle.merge")
-                            if !mergeSuggestions.isEmpty {
-                                Text("\(mergeSuggestions.count)")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 1)
-                                    .background(Color.orange, in: Capsule())
-                                    .offset(x: 7, y: -6)
+        }
+    }
+
+    private var creatorsBody: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                studioPillBar
+
+                if !noticeText.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text(noticeText)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .pmlGlassCard(cornerRadius: 12)
+                }
+
+                if !errorText.isEmpty {
+                    Text(errorText)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+
+                if loading && creators.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("加载创作者…").foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, 44)
+                } else if creators.isEmpty {
+                    ContentUnavailableView(
+                        "暂无创作者",
+                        systemImage: "person.2.slash",
+                        description: Text("请切换工作室筛选或点击右上角同步创作者模块。")
+                    )
+                    .padding(.top, 30)
+                } else {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(selectedStudio ?? "全部创作者")
+                            .font(.headline)
+                        Spacer()
+                        Text("\(creators.count) 位")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    LazyVGrid(columns: columns, spacing: 12) {
+                        ForEach(creators) { creator in
+                            let isFav = favs.isFavorited(.creator, id: creator.id)
+                            ZStack(alignment: .topTrailing) {
+                                NavigationLink {
+                                    AuthorProfileView(creator: creator)
+                                } label: {
+                                    CreatorCardV2View(creator: creator, client: model.apiClient)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    Task { await favs.toggle(.creator, id: creator.id, client: model.apiClient) }
+                                } label: {
+                                    Image(systemName: isFav ? "heart.fill" : "heart")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(isFav ? Color.red : Color.white)
+                                        .frame(width: 28, height: 28)
+                                        .background(Color.black.opacity(0.45), in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .padding(14)
                             }
                         }
                     }
-                    .accessibilityLabel("建议合并")
-
-                    Menu {
-                        Picker("排序", selection: $sortMode) {
-                            ForEach(CreatorSortV2.allCases) { mode in
-                                Text(mode.rawValue).tag(mode)
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "arrow.up.arrow.down")
-                    }
-
-                    Button {
-                        Task { await syncCreatorsModule() }
-                    } label: {
-                        if syncing {
-                            ProgressView()
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                    }
-                    .disabled(syncing)
-                    .accessibilityLabel("同步创作者模块")
                 }
             }
-            .sheet(isPresented: $showMergeSheet) {
-                CreatorMergeSuggestionsSheet(
-                    suggestions: $mergeSuggestions,
-                    onVerified: {
-                        Task { await loadAll(refreshSuggestions: true) }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索创作者姓名或别名")
+        .refreshable { await loadAll(refreshSuggestions: true) }
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showMergeSheet = true
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "arrow.triangle.merge")
+                        if !mergeSuggestions.isEmpty {
+                            Text("\(mergeSuggestions.count)")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.orange, in: Capsule())
+                                .offset(x: 7, y: -6)
+                        }
                     }
-                )
+                }
+                .accessibilityLabel("建议合并")
+
+                Menu {
+                    Picker("排序", selection: $sortMode) {
+                        ForEach(CreatorSortV2.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                }
+
+                Button {
+                    Task { await syncCreatorsModule() }
+                } label: {
+                    if syncing {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                .disabled(syncing)
+                .accessibilityLabel("同步创作者模块")
             }
-            .task { await loadAll(refreshSuggestions: true) }
-            .onChange(of: selectedStudio) { _, _ in
-                Task { await loadCreatorsOnly() }
-            }
-            .onChange(of: sortMode) { _, _ in
-                Task { await loadCreatorsOnly() }
-            }
-            .onChange(of: searchText) { _, _ in
-                Task { await loadCreatorsOnly() }
-            }
+        }
+        .sheet(isPresented: $showMergeSheet) {
+            CreatorMergeSuggestionsSheet(
+                suggestions: $mergeSuggestions,
+                onVerified: {
+                    Task { await loadAll(refreshSuggestions: true) }
+                }
+            )
+        }
+        .task { await loadAll(refreshSuggestions: true) }
+        .onChange(of: selectedStudio) { _, _ in
+            Task { await loadCreatorsOnly() }
+        }
+        .onChange(of: sortMode) { _, _ in
+            Task { await loadCreatorsOnly() }
+        }
+        .onChange(of: searchText) { _, _ in
+            Task { await loadCreatorsOnly() }
         }
     }
 

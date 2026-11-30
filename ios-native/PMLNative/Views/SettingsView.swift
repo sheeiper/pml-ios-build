@@ -82,7 +82,6 @@ struct SettingsView: View {
             accelSection
             translateSection
             offlineDownloadSection
-            cleanupSection
             cacheSection
             historySection
             diagnosticSection
@@ -90,17 +89,6 @@ struct SettingsView: View {
         }
         .navigationTitle("设置")
         .task { await load() }
-    }
-
-    private var cleanupSection: some View {
-        Section("治理与整理") {
-            NavigationLink {
-                CleanupView()
-                    .environmentObject(model)
-            } label: {
-                Label("治理与清理中心", systemImage: "shield.lefthalf.filled")
-            }
-        }
     }
 
     private var diagnosticSection: some View {

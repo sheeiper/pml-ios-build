@@ -36,16 +36,6 @@ extension PMLAPIClient {
         return try await command("get_album_details", arguments: ["dirPath": dirPath], as: AlbumInfo.self)
     }
 
-    func scanCleanupItems(rootPath: String? = nil) async throws -> [CleanupItem] {
-        var args: [String: Any] = [:]
-        if let rootPath = rootPath { args["rootPath"] = rootPath }
-        return try await command("scan_cleanup_items", arguments: args, as: [CleanupItem].self)
-    }
-
-    func deleteCleanupItems(assetIds: [String]) async throws -> CleanupReport {
-        return try await command("delete_cleanup_items", arguments: ["assetIds": assetIds], as: CleanupReport.self)
-    }
-
     func proxyScraperImageURL(rawUrl: String) -> URL? {
         guard !rawUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               var components = URLComponents(url: configuration.baseURL, resolvingAgainstBaseURL: false) else { return nil }

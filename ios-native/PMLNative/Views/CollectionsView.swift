@@ -21,6 +21,7 @@ private enum CollectionSortV2: String, CaseIterable, Identifiable {
 
 /// 专题合集 V2：12 个频道横向筛选 + 4 宫格合集卡片 + 单视频外壳合集一键直放 + 纯文件夹层级浏览。
 struct CollectionsView: View {
+    var embedded: Bool = false
     @EnvironmentObject private var model: AppModel
 
     @State private var channels: [CollectionChannelStat] = []
@@ -157,7 +158,7 @@ struct CollectionsView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
-        .navigationTitle("专题合集")
+        .navigationTitle(embedded ? "创作者与合集" : "专题合集")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索合集名称")
         .refreshable { await loadAll() }

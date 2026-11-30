@@ -38,6 +38,37 @@ struct PlaybackHistoryItem: Decodable, Identifiable {
     var id: String { asset.id }
 }
 
+struct MoviePlaybackHistoryItem: Decodable, Identifiable {
+    let number: String
+    let title: String
+    let translatedTitle: String?
+    let coverUrl: String?
+    let assetId: String
+    let fileName: String
+    let remotePath: String
+    let positionSeconds: Double
+    let durationSeconds: Int64?
+    let updatedAt: Int64
+
+    var id: String { "\(number)-\(assetId)" }
+
+    var displayTitle: String {
+        let translated = translatedTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return translated.isEmpty ? title : translated
+    }
+}
+
+struct GalleryHistoryItem: Decodable, Identifiable {
+    let setId: String
+    let title: String
+    let coverAssetId: String?
+    let pageIndex: Int64
+    let totalPages: Int64
+    let updatedAt: Int64
+
+    var id: String { setId }
+}
+
 // MARK: - M5 扫描 / 设置
 
 struct ScanResult: Decodable {
@@ -97,4 +128,68 @@ struct MediaStreamInfo: Decodable {
     let accelerated: Bool
     let provider: String
     let accelProvider: String?
+}
+
+struct FolderDuplicateFileItem: Decodable, Identifiable {
+    var id: String { assetId }
+    let assetId: String
+    let fileName: String
+    let remotePath: String
+    let mediaType: String
+    let sizeBytes: Int64
+    let matchReason: String
+}
+
+struct FolderDuplicateSummary: Decodable {
+    let folderPath: String
+    let displayName: String
+    let domain: String
+    let moduleId: String
+    let fileCount: Int
+    let totalBytes: Int64
+    let isRecommendedKeep: Bool
+}
+
+struct FolderDuplicatePair: Decodable, Identifiable {
+    var id: String { pairKey }
+    let pairKey: String
+    let relation: String
+    let relationLabel: String
+    let coveragePct: Double
+    let sizeCoveragePct: Double
+    let jaccardPct: Double
+    let overlapFiles: Int
+    let overlapBytes: Int64
+    let reclaimableBytes: Int64
+    let ignored: Bool
+    let folderA: FolderDuplicateSummary
+    let folderB: FolderDuplicateSummary
+    let sharedFiles: [FolderDuplicateFileItem]
+    let onlyInA: [FolderDuplicateFileItem]
+    let onlyInB: [FolderDuplicateFileItem]
+}
+
+struct AdSuspectItem: Decodable, Identifiable {
+    var id: String { assetId }
+    let assetId: String
+    let fileName: String
+    let remotePath: String
+    let parentPath: String
+    let mediaType: String
+    let sizeBytes: Int64
+    let domain: String
+    let moduleId: String
+    let reason: String
+}
+
+struct FolderDuplicateReport: Decodable {
+    let analyzedFolders: Int
+    let analyzedAssets: Int
+    let totalPairs: Int
+    let ignoredPairsCount: Int
+    let totalReclaimableBytes: Int64
+    let pairs: [FolderDuplicatePair]
+    let adSuspectsTotal: Int
+    let adSuspectsBytes: Int64
+    let adSuspects: [AdSuspectItem]
 }

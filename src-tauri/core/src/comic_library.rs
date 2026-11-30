@@ -361,24 +361,6 @@ fn strip_archive_ext(name: &str) -> String {
     name.trim().to_string()
 }
 
-fn kanji_numeral_to_f64(s: &str) -> Option<f64> {
-    match s {
-        "一" => Some(1.0),
-        "二" => Some(2.0),
-        "三" => Some(3.0),
-        "四" => Some(4.0),
-        "五" => Some(5.0),
-        "六" => Some(6.0),
-        "七" => Some(7.0),
-        "八" => Some(8.0),
-        "九" => Some(9.0),
-        "十" => Some(10.0),
-        "十一" => Some(11.0),
-        "十二" => Some(12.0),
-        _ => None,
-    }
-}
-
 fn is_translator_or_lang_token(token: &str) -> (bool, bool, bool) {
     // returns (is_lang_only, is_translator_group, is_chinese)
     let lower = token.to_lowercase();

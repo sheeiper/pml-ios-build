@@ -1661,7 +1661,7 @@ pub async fn move_pending_item(
     };
     let result = media_library::curate_move_item(app.clone(), state.clone(), request).await?;
     let now_value = now();
-    let mut connection = open_v2(&app)?;
+    let connection = open_v2(&app)?;
     let tx = connection
         .unchecked_transaction()
         .map_err(|error| error.to_string())?;

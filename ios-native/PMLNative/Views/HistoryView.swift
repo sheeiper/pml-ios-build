@@ -1,49 +1,88 @@
 import SwiftUI
 
+private enum HistoryCategoryTab: String, CaseIterable, Identifiable {
+    case movies = "影视库"
+    case comics = "漫画"
+    case galleries = "图集"
+    case media = "媒体库"
+
+    var id: String { rawValue }
+}
+
 struct HistoryView: View {
     @EnvironmentObject private var model: AppModel
 
-    @State private var items: [PlaybackHistoryItem] = []
+    @State private var activeTab: HistoryCategoryTab = .movies
+    @State private var movieItems: [MoviePlaybackHistoryItem] = []
+    @State private var comicItems: [ComicWorkItem] = []
+    @State private var galleryItems: [GalleryHistoryItem] = []
+    @State private var mediaItems: [PlaybackHistoryItem] = []
+
     @State private var loading = false
     @State private var errorText = ""
     @State private var preview: PreviewItem?
+    @State private var selectedMovie: MoviePlaybackHistoryItem?
     @StateObject private var thumbs = ThumbnailLoader()
 
     var body: some View {
-        List {
-            ForEach(items) { item in
-                Button {
-                    Task { await open(item) }
-                } label: {
-                    row(item)
-                }
-                .buttonStyle(.plain)
-                .task {
-                    await thumbs.image(assetId: item.asset.thumbnailAssetId ?? item.asset.id, client: model.apiClient)
+        VStack(spacing: 0) {
+            Picker("历史分类", selection: $activeTab) {
+                ForEach(HistoryCategoryTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
                 }
             }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
 
-            if items.isEmpty && !loading && errorText.isEmpty {
-                Text("暂无播放记录").foregroundStyle(.secondary)
-            }
+            List {
+                switch activeTab {
+                case .movies:
+                    moviesSection
+                case .comics:
+                    comicsSection
+                case .galleries:
+                    galleriesSection
+                case .media:
+                    mediaSection
+                }
 
-            if !errorText.isEmpty {
-                Text(errorText).font(.footnote).foregroundStyle(.red)
+                if !errorText.isEmpty {
+                    Text(errorText).font(.footnote).foregroundStyle(.red)
+                }
             }
+            .listStyle(.plain)
+            .refreshable { await load() }
         }
-        .navigationTitle("播放记录")
+        .navigationTitle("播放与阅读记录")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button(role: .destructive) {
-                    Task { await clearAll() }
-                } label: {
-                    Image(systemName: "trash")
+                if canClearCurrent {
+                    Button(role: .destructive) {
+                        Task { await clearCurrent() }
+                    } label: {
+                        Image(systemName: "trash")
+                    }
                 }
-                .disabled(items.isEmpty)
             }
         }
         .task { await load() }
-        .refreshable { await load() }
+        .sheet(item: $selectedMovie) { movie in
+            MovieDetailSheet(
+                number: movie.number,
+                assetId: movie.assetId,
+                fileName: movie.fileName,
+                remotePath: movie.remotePath,
+                onPlay: { targetId in
+                    selectedMovie = nil
+                    Task {
+                        try? await Task.sleep(nanoseconds: 420_000_000)
+                        await playMovie(assetId: targetId, title: movie.displayTitle, remotePath: movie.remotePath, startAt: movie.positionSeconds)
+                    }
+                }
+            )
+            .environmentObject(model)
+        }
         .fullScreenCover(item: $preview) { item in
             if item.isVideo {
                 GestureVideoPlayerSheet(
@@ -55,6 +94,151 @@ struct HistoryView: View {
                 .environmentObject(model)
             } else {
                 ImageViewerSheet(url: item.url)
+            }
+        }
+    }
+
+    private var canClearCurrent: Bool {
+        switch activeTab {
+        case .movies: return !movieItems.isEmpty
+        case .media: return !mediaItems.isEmpty
+        case .galleries: return !galleryItems.isEmpty
+        case .comics: return false
+        }
+    }
+
+    @ViewBuilder
+    private var moviesSection: some View {
+        if movieItems.isEmpty && !loading {
+            Text("暂无影视播放记录").foregroundStyle(.secondary)
+        } else {
+            ForEach(movieItems) { item in
+                Button {
+                    selectedMovie = item
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(.quaternary.opacity(0.35))
+                            if let cover = item.coverUrl, let url = model.apiClient?.proxyScraperImageURL(rawUrl: cover) {
+                                CachedImageView(url: url, headers: model.imageRequestHeaders)
+                            } else {
+                                Image(systemName: "film").foregroundStyle(.tint)
+                            }
+                        }
+                        .frame(width: 72, height: 48)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("\(item.number) · \(item.displayTitle)").lineLimit(1)
+                            HStack(spacing: 8) {
+                                Text(pmlFormatTime(Int64(item.positionSeconds)))
+                                if let dur = item.durationSeconds, dur > 0 {
+                                    Text("/ \(pmlFormatTime(dur))")
+                                }
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 2)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var comicsSection: some View {
+        if comicItems.isEmpty && !loading {
+            Text("暂无漫画阅读记录").foregroundStyle(.secondary)
+        } else {
+            ForEach(comicItems) { item in
+                NavigationLink {
+                    ComicLibraryView()
+                        .environmentObject(model)
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(.quaternary.opacity(0.35))
+                            Image(systemName: "book.closed.fill").foregroundStyle(.tint)
+                        }
+                        .frame(width: 46, height: 46)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.displayTitle).lineLimit(1)
+                            Text("\(item.lastReadVolumeLabel ?? "最近阅读") · 第 \((item.readPage ?? 0) + 1) 页")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var galleriesSection: some View {
+        if galleryItems.isEmpty && !loading {
+            Text("暂无图集浏览记录").foregroundStyle(.secondary)
+        } else {
+            ForEach(galleryItems) { item in
+                NavigationLink {
+                    GalleriesView()
+                        .environmentObject(model)
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(.quaternary.opacity(0.35))
+                            if let coverId = item.coverAssetId, let image = thumbs.images[coverId] {
+                                Image(uiImage: image).resizable().scaledToFill()
+                            } else {
+                                Image(systemName: "photo.on.rectangle.angled").foregroundStyle(.tint)
+                            }
+                        }
+                        .frame(width: 46, height: 46)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .task {
+                            if let coverId = item.coverAssetId {
+                                await thumbs.image(assetId: coverId, client: model.apiClient)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.title).lineLimit(1)
+                            Text("第 \(item.pageIndex + 1) / \(max(item.totalPages, 1)) 页")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var mediaSection: some View {
+        if mediaItems.isEmpty && !loading {
+            Text("暂无媒体播放记录").foregroundStyle(.secondary)
+        } else {
+            ForEach(mediaItems) { item in
+                Button {
+                    Task { await open(item) }
+                } label: {
+                    row(item)
+                }
+                .buttonStyle(.plain)
+                .task {
+                    await thumbs.image(assetId: item.asset.thumbnailAssetId ?? item.asset.id, client: model.apiClient)
+                }
             }
         }
     }
@@ -98,7 +282,15 @@ struct HistoryView: View {
         loading = true
         errorText = ""
         do {
-            items = try await client.playbackHistory(limit: 100)
+            async let moviesReq = client.moviePlaybackHistory(limit: 100)
+            async let comicsReq = client.listContinueReadingComics(limit: 50)
+            async let galleriesReq = client.galleryHistory(limit: 100)
+            async let mediaReq = client.playbackHistory(limit: 100)
+            let (m, c, g, v) = try await (moviesReq, comicsReq, galleriesReq, mediaReq)
+            movieItems = m
+            comicItems = c
+            galleryItems = g
+            mediaItems = v
         } catch {
             errorText = error.localizedDescription
         }
@@ -106,22 +298,35 @@ struct HistoryView: View {
     }
 
     private func open(_ item: PlaybackHistoryItem) async {
-        guard let source = await model.playbackSource(assetId: item.asset.id, remotePath: item.asset.remotePath) else { return }
-        preview = PreviewItem(
-            url: source.url,
-            isVideo: item.asset.mediaType == "video",
-            startAt: item.positionSeconds,
+        await playMovie(
             assetId: item.asset.id,
             title: item.asset.fileName,
-            fallbackURL: source.fallbackURL,
-            sourceLabel: source.label,
-            remotePath: item.asset.remotePath
+            remotePath: item.asset.remotePath,
+            startAt: item.positionSeconds
         )
     }
 
-    private func clearAll() async {
+    private func playMovie(assetId: String, title: String, remotePath: String, startAt: Double) async {
+        guard let source = await model.playbackSource(assetId: assetId, remotePath: remotePath) else { return }
+        preview = PreviewItem(
+            url: source.url,
+            isVideo: true,
+            startAt: startAt,
+            assetId: assetId,
+            title: title,
+            fallbackURL: source.fallbackURL,
+            sourceLabel: source.label,
+            remotePath: remotePath
+        )
+    }
+
+    private func clearCurrent() async {
         guard let client = model.apiClient else { return }
-        try? await client.clearPlaybackHistory()
+        if activeTab == .galleries {
+            try? await client.clearGalleryHistory()
+        } else {
+            try? await client.clearPlaybackHistory()
+        }
         await load()
     }
 }

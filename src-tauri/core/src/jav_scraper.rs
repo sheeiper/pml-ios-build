@@ -1595,22 +1595,6 @@ fn exact_fc2_url(value: &str, id: &str) -> bool {
     url.scheme() == "https" && url.host_str() == Some("adult.contents.fc2.com") && url.path() == format!("/article/{id}/")
 }
 
-fn fc2_title_has_id(title: &str, id: &str) -> bool {
-    let upper = title.to_ascii_uppercase();
-    [format!("FC2-PPV-{id}"), format!("FC2 PPV {id}")].iter().any(|needle| {
-        let mut from = 0;
-        while let Some(pos) = upper[from..].find(needle) {
-            let start = from + pos;
-            let end = start + needle.len();
-            let before = upper[..start].chars().next_back();
-            let after = upper[end..].chars().next();
-            if !before.is_some_and(|c| c.is_ascii_alphanumeric()) && !after.is_some_and(|c| c.is_ascii_digit()) { return true; }
-            from = end;
-        }
-        false
-    })
-}
-
 fn parse_fc2_html(html: &str, id: &str, base: &str) -> Result<Fc2Parsed, String> {
     let canonical = html.split("<link ").skip(1).filter_map(|s| s.split('>').next()).find_map(|tag| {
         (attribute(tag, "rel").is_some_and(|v| v.split_whitespace().any(|x| x.eq_ignore_ascii_case("canonical"))))
@@ -3415,13 +3399,14 @@ pub fn is_ad_or_promo_asset(file_name: &str, _remote_path: &str, size_bytes: i64
     if size_bytes > 0 && size_bytes < 52_428_800 {
         return true;
     }
-    // 2. Typical promo / ad keywords in filename
+    // 2. Typical promo / ad keywords in filename (strip whitespace so spaced obfuscations like "台 妹 子 ..." still match)
     let lower = file_name.to_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
     let keywords = [
         "直播", "社區", "社区", "最新情報", "最新情报", "決勝負", "决胜负",
         "妹子", "网址", "xuu92", "免费", "首发",
     ];
-    if keywords.iter().any(|k| lower.contains(k)) {
+    if keywords.iter().any(|k| compact.contains(k)) {
         return true;
     }
     false
@@ -4591,7 +4576,8 @@ mod tests {
     #[test]
     fn fc2_filename_normalization_does_not_guess_nonstandard_ids() {
         assert_eq!(extract_jav_number("FC2PPV-4939195.mp4").as_deref(), Some("FC2-4939195"));
-        assert_eq!(extract_jav_number("fc3162920_4K.mp4"), None);
+        assert_eq!(extract_jav_number("fc3162920_4K.mp4").as_deref(), Some("FC2-3162920"));
+        assert_eq!(extract_jav_number("fc123456789.mp4"), None);
     }
 
     #[test]
@@ -4725,7 +4711,7 @@ mod tests {
             ("part2", "SSIS-123-CD2.mkv", "/media/a_1/SSIS-123-CD2.mkv"),
             ("outside", "SSIS-124.mp4", "/media/ax1/SSIS-124.mp4"),
             ("sibling", "SSIS-125.mp4", "/media/a_12/SSIS-125.mp4"),
-        ] { conn.execute("INSERT INTO assets VALUES (?1,?2,?3,0,'video')", params![id, name, path]).unwrap(); }
+        ] { conn.execute("INSERT INTO assets(id, file_name, remote_path, missing, media_type, size_bytes) VALUES (?1,?2,?3,0,'video',100000000)", params![id, name, path]).unwrap(); }
         let (total, numbers) = whitelisted_number_assets(&conn).unwrap();
         assert_eq!(total, 2);
         assert_eq!(numbers.len(), 1);
@@ -4778,7 +4764,7 @@ mod tests {
         let mut conn = database();
         set_scrape_whitelist(&mut conn, vec!["/media".into()]).unwrap();
         for (id, name, path, missing, media) in [("a", "holiday.mp4", "/media/holiday.mp4", 0, "video"), ("b", "SSIS-123.mp4", "/media/ok.mp4", 0, "video"), ("c", "unknown.mp4", "/outside/unknown.mp4", 0, "video"), ("d", "gone.mp4", "/media/gone.mp4", 1, "video"), ("e", "doc.bin", "/media/doc.bin", 0, "image")] {
-            conn.execute("INSERT INTO assets VALUES (?1,?2,?3,?4,?5)", params![id,name,path,missing,media]).unwrap();
+            conn.execute("INSERT INTO assets(id, file_name, remote_path, missing, media_type, size_bytes) VALUES (?1,?2,?3,?4,?5,100000000)", params![id,name,path,missing,media]).unwrap();
         }
         let page = list_unrecognized_videos(&conn, 10, 0).unwrap();
         assert_eq!(page.total, 1); assert_eq!(page.items[0].id, "a");

@@ -1,6 +1,12 @@
 import SwiftUI
 import UIKit
 
+enum PendingPipelineStage: String, CaseIterable, Identifiable {
+    case inbox = "① 收件箱清洗"
+    case curate = "② 待整理归档"
+    var id: String { rawValue }
+}
+
 private enum PendingWorkspaceTab: String, CaseIterable {
     case triage = "待归纳"
     case assigned = "已归纳"
@@ -38,6 +44,12 @@ struct PendingProjectCard: Identifiable, Hashable {
 /// 待收纳整理：两级项目制工作台（大厅 + 项目内「待归纳/已归纳」双分区 + 服务端后台防风控移动与项目锁）
 struct PendingCurationView: View {
     @EnvironmentObject private var model: AppModel
+
+    init(initialStage: PendingPipelineStage = .curate) {
+        _pipelineStage = State(initialValue: initialStage)
+    }
+
+    @State private var pipelineStage: PendingPipelineStage = .curate
 
     // 目录与元数据
     @State private var pendingPath = ""
@@ -269,7 +281,27 @@ struct PendingCurationView: View {
     var body: some View {
         ZStack {
             if selectedProject == nil {
-                projectsHallView
+                VStack(spacing: 0) {
+                    Picker("整理阶段", selection: $pipelineStage) {
+                        ForEach(PendingPipelineStage.allCases) { s in
+                            Text(s.rawValue).tag(s)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .onChange(of: pipelineStage) { _, newStage in
+                        if newStage == .curate {
+                            Task { await reloadAll(forceRefresh: true) }
+                        }
+                    }
+
+                    if pipelineStage == .inbox {
+                        MagnetSearchView(embeddedOrganizeOnly: true)
+                    } else {
+                        projectsHallView
+                    }
+                }
             } else {
                 projectWorkspaceView
             }
@@ -294,7 +326,7 @@ struct PendingCurationView: View {
                 .allowsHitTesting(false)
             }
         }
-        .navigationTitle(selectedProject?.name ?? "待整理项目")
+        .navigationTitle(selectedProject?.name ?? (pipelineStage == .inbox ? "收件箱清洗" : "待整理项目"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if let selected = selectedProject {
@@ -324,7 +356,7 @@ struct PendingCurationView: View {
                     }
                     .disabled(loadingItems || busy || selectedProjectRunningJob != nil)
                 }
-            } else {
+            } else if pipelineStage == .curate {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         showInboxPackSheet = true

@@ -66,8 +66,9 @@ struct GalleriesView: View {
 
     private let pageSize = 60
     private let columns = [
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10),
     ]
 
     private var hasActiveFilters: Bool {
@@ -98,17 +99,13 @@ struct GalleriesView: View {
 
                 if loading && sets.isEmpty {
                     LazyVGrid(columns: columns, spacing: 12) {
-                        ForEach(0..<8, id: \.self) { _ in
-                            VStack(alignment: .leading, spacing: 8) {
-                                PMLSkeletonBlock(cornerRadius: 12)
-                                    .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                        ForEach(0..<12, id: \.self) { _ in
+                            VStack(alignment: .leading, spacing: 6) {
+                                PMLSkeletonBlock(cornerRadius: 8)
+                                    .aspectRatio(2.0 / 3.0, contentMode: .fit)
                                 PMLSkeletonBlock(cornerRadius: 4)
-                                    .frame(height: 13)
-                                PMLSkeletonBlock(cornerRadius: 4)
-                                    .frame(width: 90, height: 10)
+                                    .frame(height: 11)
                             }
-                            .padding(8)
-                            .pmlGlassCard(cornerRadius: 16)
                         }
                     }
                 } else if sets.isEmpty {
@@ -182,10 +179,10 @@ struct GalleriesView: View {
                     }
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .padding(.vertical, 12)
         }
-        .navigationTitle("写真图集")
+        .navigationTitle("漫画与图集")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索图集或模特名称")
         .refreshable { await loadAll() }
@@ -394,6 +391,7 @@ struct GalleriesView: View {
     private func openGallerySet(_ item: GallerySetV2) async {
         guard let client = model.apiClient else { return }
         if item.isArchive, let coverId = item.coverAssetId, !coverId.isEmpty {
+            recordHistoryInBackground(item, coverAssetId: coverId)
             comicTarget = ComicArchiveTarget(id: coverId, title: item.albumName)
             return
         }
@@ -403,6 +401,7 @@ struct GalleriesView: View {
         do {
             let assets = try await client.getGallerySetItems(setId: item.id)
             if item.isArchive, let archive = assets.first {
+                recordHistoryInBackground(item, coverAssetId: item.coverAssetId ?? archive.id)
                 comicTarget = ComicArchiveTarget(id: archive.id, title: item.albumName)
                 return
             }
@@ -422,17 +421,33 @@ struct GalleriesView: View {
                     sources.append(.remoteAsset(assetId: img.id, remotePath: img.remotePath, fallbackURL: fallback))
                 }
                 if !sources.isEmpty {
+                    recordHistoryInBackground(item, coverAssetId: item.coverAssetId ?? images.first?.id, totalPages: Int64(images.count))
                     galleryReaderTarget = GalleryReaderTarget(title: item.albumName, sources: sources)
                 } else {
                     errorText = "无法解析该图集图片地址。"
                 }
             } else if let archive = assets.first(where: \.isComicArchive) {
+                recordHistoryInBackground(item, coverAssetId: item.coverAssetId ?? archive.id)
                 comicTarget = ComicArchiveTarget(id: archive.id, title: item.albumName)
             } else {
                 errorText = "该图集下未找到可浏览的图片。"
             }
         } catch {
             errorText = "打开图集失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func recordHistoryInBackground(_ item: GallerySetV2, coverAssetId: String?, totalPages: Int64? = nil) {
+        guard let client = model.apiClient else { return }
+        let pages = max(totalPages ?? item.itemCount, item.itemCount)
+        Task {
+            try? await client.recordGalleryHistory(
+                setId: item.id,
+                title: item.albumName,
+                coverAssetId: coverAssetId,
+                pageIndex: 0,
+                totalPages: pages
+            )
         }
     }
 }
@@ -443,10 +458,10 @@ private struct GallerySetCardView: View {
     let client: PMLAPIClient?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ZStack {
+        VStack(alignment: .leading, spacing: 5) {
+            ZStack(alignment: .topTrailing) {
                 Color.secondary.opacity(0.12)
-                    .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                    .aspectRatio(2.0 / 3.0, contentMode: .fit)
                     .overlay {
                         CachedImageView(
                             url: client?.v2CoverURL(
@@ -456,63 +471,49 @@ private struct GallerySetCardView: View {
                             ),
                             contentMode: .fill,
                             minHeight: 0,
-                            maxPixel: 540
+                            maxPixel: 420
                         )
                     }
                     .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                 if isOpening {
                     Color.black.opacity(0.35)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     ProgressView().tint(.white)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-
-                VStack {
-                    HStack {
-                        if item.isArchive {
-                            Text("ZIP")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.purple.opacity(0.85), in: Capsule())
-                        }
-                        Spacer()
-                    }
-                    Spacer()
-                    HStack {
-                        Spacer()
-                        Text(item.itemCount > 1 ? "\(item.itemCount) P" : (item.isArchive ? "压缩包" : "\(item.itemCount) P"))
-                            .font(.caption2.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.black.opacity(0.65), in: Capsule())
-                    }
-                }
-                .padding(7)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.albumName)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
 
                 HStack {
-                    Text(item.modelName)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(PMLFormatters.bytes(item.totalBytes))
-                        .monospacedDigit()
+                    if item.isArchive {
+                        Text("ZIP")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.purple.opacity(0.86), in: RoundedRectangle(cornerRadius: 4))
+                            .foregroundStyle(.white)
+                    }
+                    Spacer()
+                    Text(item.itemCount > 1 ? "\(item.itemCount)P" : (item.isArchive ? "压缩包" : "\(item.itemCount)P"))
+                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(.white)
                 }
+                .padding(5)
+            }
+
+            Text(item.albumName)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+
+            Text("\(item.modelName) · \(PMLFormatters.bytes(item.totalBytes))")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 2)
+                .lineLimit(1)
         }
-        .padding(8)
-        .pmlGlassCard(cornerRadius: 16)
     }
 }
 

@@ -196,7 +196,6 @@ struct DuplicateScanRequest {
 struct RemoteChildrenRequest {
     root_id: String,
     path: String,
-    cursor: Option<String>,
     refresh: Option<bool>,
     sort: Option<String>,
 }
@@ -2739,27 +2738,6 @@ async fn dispatch_command(
                     .map_err(|e| format!("获取画册详情失败：{e}"))
             }).await
         }
-        "scan_cleanup_items" => {
-            let root_path = payload.get("rootPath").and_then(Value::as_str).map(str::to_owned);
-            let app = app.clone();
-            blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
-                crate::cleaner::scan_cleanup_items(&conn, root_path.as_deref())
-                    .map_err(|e| format!("扫描垃圾文件失败：{e}"))
-            }).await
-        }
-        "delete_cleanup_items" => {
-            let asset_ids = payload.get("assetIds")
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>())
-                .unwrap_or_default();
-            let app = app.clone();
-            blocking_result_response(move || {
-                let mut conn = four_domains::open_v2(&app)?;
-                crate::cleaner::delete_cleanup_items(&mut conn, &asset_ids)
-                    .map_err(|e| format!("删除垃圾文件失败：{e}"))
-            }).await
-        }
         "list_domain_meta" => {
             let app = app.clone();
             blocking_result_response(move || four_domains::metadata(&app)).await
@@ -2914,6 +2892,63 @@ async fn dispatch_command(
             let args: DuplicateScanRequest = match parse_args(&payload) { Ok(value) => value, Err(error) => return error };
             let app = app.clone();
             blocking_result_response(move || media_library::list_duplicate_groups(app, args.root_id)).await
+        }
+        "analyze_folder_duplicates" => {
+            let query: crate::folder_duplicates::FolderDuplicateQuery = match parse_args(&payload) {
+                Ok(value) => value,
+                Err(error) => return error,
+            };
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::folder_duplicates::analyze_folder_duplicates(&app, query)
+            })
+            .await
+        }
+        "ignore_folder_duplicate_pair" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct IgnoreArgs {
+                pair_key: String,
+                folder_a: String,
+                folder_b: String,
+            }
+            let args: IgnoreArgs = match parse_args(&payload) {
+                Ok(value) => value,
+                Err(error) => return error,
+            };
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::folder_duplicates::ignore_folder_duplicate_pair(
+                    &app,
+                    args.pair_key,
+                    args.folder_a,
+                    args.folder_b,
+                )
+            })
+            .await
+        }
+        "unignore_folder_duplicate_pair" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct UnignoreArgs {
+                pair_key: String,
+            }
+            let args: UnignoreArgs = match parse_args(&payload) {
+                Ok(value) => value,
+                Err(error) => return error,
+            };
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::folder_duplicates::unignore_folder_duplicate_pair(&app, args.pair_key)
+            })
+            .await
+        }
+        "clear_ignored_folder_duplicates" => {
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::folder_duplicates::clear_ignored_folder_duplicates(&app)
+            })
+            .await
         }
         "rescan_failed_directories" => result_response(
             media_library::rescan_failed_directories(app.clone(), app.state::<MediaLibraryState>())
@@ -3085,6 +3120,31 @@ async fn dispatch_command(
         "clear_playback_history" => {
             let app = app.clone();
             blocking_result_response(move || media_library::clear_playback_history(app)).await
+        }
+        "list_movie_playback_history" => {
+            let limit = payload.get("limit").and_then(Value::as_i64);
+            let app = app.clone();
+            blocking_result_response(move || crate::v2_state::list_movie_playback_history(app, limit)).await
+        }
+        "record_gallery_history" => {
+            let set_id = payload.get("setId").and_then(Value::as_str).unwrap_or("").to_owned();
+            let title = payload.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
+            let cover_asset_id = payload.get("coverAssetId").and_then(Value::as_str).map(str::to_owned);
+            let page_index = payload.get("pageIndex").and_then(Value::as_i64).unwrap_or(0);
+            let total_pages = payload.get("totalPages").and_then(Value::as_i64).unwrap_or(0);
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::v2_state::record_gallery_history(app, set_id, title, cover_asset_id, page_index, total_pages)
+            }).await
+        }
+        "list_gallery_history" => {
+            let limit = payload.get("limit").and_then(Value::as_i64);
+            let app = app.clone();
+            blocking_result_response(move || crate::v2_state::list_gallery_history(app, limit)).await
+        }
+        "clear_gallery_history" => {
+            let app = app.clone();
+            blocking_result_response(move || crate::v2_state::clear_gallery_history(app)).await
         }
         "toggle_favorite" => {
             let args: AssetIdRequest = match parse_args(&payload) {
