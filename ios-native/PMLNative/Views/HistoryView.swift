@@ -120,8 +120,8 @@ struct HistoryView: View {
                         ZStack {
                             RoundedRectangle(cornerRadius: 9, style: .continuous)
                                 .fill(.quaternary.opacity(0.35))
-                            if let cover = item.coverUrl, let url = model.apiClient?.proxyScraperImageURL(rawUrl: cover) {
-                                CachedImageView(url: url, headers: model.imageRequestHeaders)
+                            if let cover = item.coverUrl, let url = model.proxyScraperImageURL(rawUrl: cover) {
+                                CachedImageView(url: url, contentMode: .fill, minHeight: 0, maxPixel: 240)
                             } else {
                                 Image(systemName: "film").foregroundStyle(.tint)
                             }
