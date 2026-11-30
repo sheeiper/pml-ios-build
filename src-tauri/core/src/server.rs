@@ -1188,6 +1188,23 @@ async fn dispatch_command(
             })
             .await
         }
+        "set_entity_rating" => {
+            let entity_type = payload.get("entityType").and_then(Value::as_str).unwrap_or("").to_owned();
+            let entity_id = payload.get("entityId").and_then(Value::as_str).unwrap_or("").to_owned();
+            let rating = payload.get("rating").and_then(Value::as_f64);
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::library_modules::set_entity_rating(&app, &entity_type, &entity_id, rating)
+            })
+            .await
+        }
+        "list_entity_ratings" => {
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::library_modules::list_entity_ratings(&app)
+            })
+            .await
+        }
         "list_creators_v2" => {
             let studio = payload.get("studio").and_then(Value::as_str).map(str::to_owned);
             let query = payload.get("query").and_then(Value::as_str).map(str::to_owned);
@@ -2050,7 +2067,20 @@ async fn dispatch_command(
         "get_movie_comments" => {
             let number = payload.get("number").and_then(Value::as_str).unwrap_or("").to_owned();
             let force_refresh = payload.get("forceRefresh").and_then(Value::as_bool).unwrap_or(false);
-            result_response(crate::movie_extras::fetch_javdb_comments(&number, force_refresh).await)
+            let res = crate::movie_extras::fetch_javdb_comments(&number, force_refresh).await;
+            if let Ok(ref comments) = res {
+                if let Some(site_rating) = comments.site_rating {
+                    if let Ok(conn) = crate::four_domains::open_v2(&app) {
+                        let _ = crate::jav_scraper::update_movie_external_rating(
+                            &conn,
+                            &comments.number,
+                            site_rating,
+                            comments.site_rating_count,
+                        );
+                    }
+                }
+            }
+            result_response(res)
         }
         "get_movie_translate_config" => {
             let app = app.clone();

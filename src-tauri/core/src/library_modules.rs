@@ -1725,6 +1725,114 @@ pub struct EntityFavoriteIds {
     pub comics: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntityRatingResult {
+    pub entity_type: String,
+    pub entity_id: String,
+    pub rating: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntityRatingsMap {
+    pub movies: HashMap<String, f64>,
+    pub comics: HashMap<String, f64>,
+}
+
+pub(crate) fn ensure_entity_ratings_table(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS entity_ratings (
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            rating REAL NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY(entity_type, entity_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_entity_ratings_type_score
+            ON entity_ratings(entity_type, rating DESC, updated_at DESC);",
+    )
+}
+
+pub(crate) fn load_entity_ratings_for_type(
+    conn: &Connection,
+    entity_type: &str,
+) -> HashMap<String, f64> {
+    let mut map = HashMap::new();
+    if ensure_entity_ratings_table(conn).is_err() {
+        return map;
+    }
+    if let Ok(mut stmt) = conn.prepare("SELECT entity_id, rating FROM entity_ratings WHERE entity_type=?1") {
+        if let Ok(rows) = stmt.query_map(params![entity_type], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+        }) {
+            for (eid, rating) in rows.flatten() {
+                map.insert(eid, rating);
+            }
+        }
+    }
+    map
+}
+
+pub fn set_entity_rating(
+    app: &AppHandle,
+    entity_type: &str,
+    entity_id: &str,
+    rating: Option<f64>,
+) -> Result<EntityRatingResult, String> {
+    let kind = entity_type.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "movie" | "comic") {
+        return Err(format!("不支持的评分类型：{entity_type}"));
+    }
+    let raw_id = entity_id.trim();
+    if raw_id.is_empty() {
+        return Err("缺少 entityId".into());
+    }
+    let eid = if kind == "movie" {
+        crate::jav_scraper::normalize_jav_number(raw_id)
+            .unwrap_or_else(|| raw_id.to_ascii_uppercase())
+    } else {
+        raw_id.to_string()
+    };
+
+    four_domains::ensure_v2(app)?;
+    let conn = four_domains::open_v2(app)?;
+    ensure_entity_ratings_table(&conn).map_err(|e| e.to_string())?;
+
+    let clean_rating = rating
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v.clamp(0.5, 5.0) * 2.0).round() / 2.0);
+
+    if let Some(score) = clean_rating {
+        conn.execute(
+            "INSERT OR REPLACE INTO entity_ratings(entity_type, entity_id, rating, updated_at) VALUES(?1, ?2, ?3, ?4)",
+            params![kind, eid, score, now()],
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        conn.execute(
+            "DELETE FROM entity_ratings WHERE entity_type=?1 AND entity_id=?2",
+            params![kind, eid],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    Ok(EntityRatingResult {
+        entity_type: kind,
+        entity_id: eid,
+        rating: clean_rating,
+    })
+}
+
+pub fn list_entity_ratings(app: &AppHandle) -> Result<EntityRatingsMap, String> {
+    four_domains::ensure_v2(app)?;
+    let conn = four_domains::open_v2(app)?;
+    Ok(EntityRatingsMap {
+        movies: load_entity_ratings_for_type(&conn, "movie"),
+        comics: load_entity_ratings_for_type(&conn, "comic"),
+    })
+}
+
 pub(crate) fn ensure_entity_favorites_table(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS entity_favorites (

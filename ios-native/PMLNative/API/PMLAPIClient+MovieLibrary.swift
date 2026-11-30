@@ -7,6 +7,14 @@ extension PMLAPIClient {
         return try await command("query_movie_library", arguments: args, as: MovieLibraryPage.self)
     }
 
+    func setEntityRating(entityType: String, entityId: String, rating: Double?) async throws -> EntityRatingResult {
+        var args: [String: Any] = ["entityType": entityType, "entityId": entityId]
+        if let rating {
+            args["rating"] = rating
+        }
+        return try await command("set_entity_rating", arguments: args, as: EntityRatingResult.self)
+    }
+
     func getRandomFeaturedMovies(limit: Int = 20) async throws -> [MovieMetadata] {
         try await command("get_random_featured_movies", arguments: ["limit": limit], as: [MovieMetadata].self)
     }

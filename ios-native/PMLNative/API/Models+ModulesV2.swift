@@ -604,6 +604,7 @@ struct ComicWorkItem: Decodable, Identifiable, Hashable {
     let category: String?
     let publishedAt: String?
     let rating: Double?
+    var userRating: Double?
     let summary: String?
     let updatedAt: Int64
     let lastReadVolumeId: String?
@@ -622,7 +623,7 @@ struct ComicWorkItem: Decodable, Identifiable, Hashable {
     private enum CodingKeys: String, CodingKey {
         case id, title, translatedTitle, authors, circle, parody, eventTag, translators, tags, language
         case isUncensored, isFullColor, isDl, isOngoing, coverAssetId, coverIsArchive, coverPageIndex
-        case volumeCount, totalPages, totalBytes, source, category, publishedAt, rating, summary, updatedAt
+        case volumeCount, totalPages, totalBytes, source, category, publishedAt, rating, userRating, summary, updatedAt
         case lastReadVolumeId, lastReadVolumeLabel, readPage, readTotalPages, readPercent, readStatus, lastReadAt
     }
 
@@ -652,6 +653,7 @@ struct ComicWorkItem: Decodable, Identifiable, Hashable {
         category = try? c.decodeIfPresent(String.self, forKey: .category)
         publishedAt = try? c.decodeIfPresent(String.self, forKey: .publishedAt)
         rating = try? c.decodeIfPresent(Double.self, forKey: .rating)
+        userRating = try? c.decodeIfPresent(Double.self, forKey: .userRating)
         summary = try? c.decodeIfPresent(String.self, forKey: .summary)
         updatedAt = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAt)) ?? 0
         lastReadVolumeId = try? c.decodeIfPresent(String.self, forKey: .lastReadVolumeId)
@@ -702,7 +704,7 @@ struct ComicVolumeItem: Decodable, Identifiable, Hashable {
 }
 
 struct ComicWorkDetail: Decodable {
-    let work: ComicWorkItem
+    var work: ComicWorkItem
     let volumes: [ComicVolumeItem]
     let relatedByAuthor: [ComicWorkItem]
     let relatedByParody: [ComicWorkItem]

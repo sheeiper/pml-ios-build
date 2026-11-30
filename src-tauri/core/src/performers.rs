@@ -447,13 +447,15 @@ pub fn list_performers_filtered(conn: &Connection, fq: &PerformerFilterQuery) ->
 pub fn get_performer(conn: &Connection, id: &str) -> Result<Option<PerformerDetail>, PerformerError> {
     sync_performers(conn)?;
     let Some(person) = read_person(conn, id)? else { return Ok(None); };
+    let _ = crate::library_modules::ensure_entity_ratings_table(conn);
     let mut stmt = conn.prepare(&format!(
-        "SELECT m.number,m.asset_id,m.title,m.original_title,m.actors_json,m.maker,m.label,m.series,
-                m.director,m.release_date,m.duration_minutes,m.cover_url,m.sample_images_json,
-                m.tags_json,m.source,m.updated_at,m.translated_title
-         FROM movie_metadata m WHERE {VERIFIED}
+        "SELECT {}
+         FROM movie_metadata m
+         LEFT JOIN entity_ratings er ON er.entity_type = 'movie' AND er.entity_id = m.number
+         WHERE {VERIFIED}
            AND EXISTS(SELECT 1 FROM movie_cast c WHERE c.number=m.number AND c.person_id=?1)
-         ORDER BY CASE WHEN m.release_date IS NULL OR trim(m.release_date) = '' THEN 1 ELSE 0 END ASC, replace(m.release_date, '/', '-') DESC, m.updated_at DESC, m.number ASC LIMIT 100"
+         ORDER BY CASE WHEN m.release_date IS NULL OR trim(m.release_date) = '' THEN 1 ELSE 0 END ASC, replace(m.release_date, '/', '-') DESC, m.updated_at DESC, m.number ASC LIMIT 100",
+        crate::jav_scraper::MOVIE_SELECT_COLS
     ))?;
     let movies = stmt.query_map([id], crate::jav_scraper::metadata_from_row)?.collect::<Result<Vec<_>, _>>()?;
     let total = person.movie_count;

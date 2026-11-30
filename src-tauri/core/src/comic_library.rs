@@ -55,6 +55,8 @@ pub struct ComicWorkItem {
     pub published_at: Option<String>,
     #[serde(default)]
     pub rating: Option<f64>,
+    #[serde(default)]
+    pub user_rating: Option<f64>,
     pub summary: Option<String>,
     pub updated_at: i64,
     #[serde(default)]
@@ -1861,6 +1863,7 @@ fn map_work_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ComicWorkItem> {
         category: row.get::<_, Option<String>>(22)?.unwrap_or_default(),
         published_at: row.get(23)?,
         rating: row.get(21)?,
+        user_rating: None,
         summary: row.get(19)?,
         updated_at: row.get(20)?,
         last_read_volume_id: None,
@@ -2113,6 +2116,7 @@ pub fn query_comic_library(app: &AppHandle, req: QueryComicLibraryRequest) -> Re
 
     let prog_map = load_work_progress_map(&conn);
     let pages_map = load_work_pages_map(&conn);
+    let user_ratings = crate::library_modules::load_entity_ratings_for_type(&conn, "comic");
     let sql = format!("SELECT {WORK_SELECT_COLS} FROM comic_works {order_sql}");
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let all_rows = stmt.query_map([], map_work_row).map_err(|e| e.to_string())?;
@@ -2139,6 +2143,7 @@ pub fn query_comic_library(app: &AppHandle, req: QueryComicLibraryRequest) -> Re
         if let Some(p) = prog_map.get(&item.id) {
             apply_work_progress(&mut item, p);
         }
+        item.user_rating = user_ratings.get(&item.id).copied();
         if only_fav && !fav_set.contains(&item.id) {
             continue;
         }
@@ -2234,6 +2239,26 @@ pub fn query_comic_library(app: &AppHandle, req: QueryComicLibraryRequest) -> Re
             let db = b.published_at.as_deref().unwrap_or("9999");
             da.cmp(db).then_with(|| a.title.cmp(&b.title))
         });
+    } else if req.sort.as_deref() == Some("user_rating_desc") {
+        matched.sort_by(|a, b| {
+            b.user_rating
+                .is_some()
+                .cmp(&a.user_rating.is_some())
+                .then_with(|| b.user_rating.unwrap_or(0.0).total_cmp(&a.user_rating.unwrap_or(0.0)))
+                .then_with(|| b.rating.is_some().cmp(&a.rating.is_some()))
+                .then_with(|| b.rating.unwrap_or(0.0).total_cmp(&a.rating.unwrap_or(0.0)))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+    } else if req.sort.as_deref() == Some("rating_desc") {
+        matched.sort_by(|a, b| {
+            b.rating
+                .is_some()
+                .cmp(&a.rating.is_some())
+                .then_with(|| b.rating.unwrap_or(0.0).total_cmp(&a.rating.unwrap_or(0.0)))
+                .then_with(|| b.user_rating.is_some().cmp(&a.user_rating.is_some()))
+                .then_with(|| b.user_rating.unwrap_or(0.0).total_cmp(&a.user_rating.unwrap_or(0.0)))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
     }
 
     let total = matched.len() as i64;
@@ -2265,6 +2290,8 @@ pub fn get_comic_work_detail(app: &AppHandle, work_id: &str) -> Result<ComicWork
     if let Some(p) = prog_map.get(&work.id) {
         apply_work_progress(&mut work, p);
     }
+    let user_ratings = crate::library_modules::load_entity_ratings_for_type(&conn, "comic");
+    work.user_rating = user_ratings.get(&work.id).copied();
 
     let mut vol_prog: HashMap<String, (i64, bool)> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare("SELECT volume_id, current_page, completed FROM comic_volume_progress WHERE work_id = ?1") {

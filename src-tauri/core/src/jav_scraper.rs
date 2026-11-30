@@ -22,7 +22,16 @@ pub struct MovieMetadata {
     pub updated_at: i64,
     #[serde(default)]
     pub translated_title: Option<String>,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub rating_count: Option<i32>,
+    #[serde(default)]
+    pub user_rating: Option<f64>,
 }
+
+pub(crate) const MOVIE_SELECT_COLS: &str = "m.number, m.asset_id, m.title, m.original_title, m.actors_json, m.maker, m.label, m.series, m.director, m.release_date, m.duration_minutes, m.cover_url, m.sample_images_json, m.tags_json, m.source, m.updated_at, m.translated_title, m.rating, m.rating_count, er.rating";
+pub(crate) const MOVIE_FROM_JOIN: &str = "FROM movie_metadata m LEFT JOIN entity_ratings er ON er.entity_type = 'movie' AND er.entity_id = m.number";
 
 /// Ensure database schema for movie metadata and scraper whitelist.
 pub fn ensure_scraper_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -116,17 +125,21 @@ pub fn ensure_scraper_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
            );"
     ).ok();
 
-    let (has_version, has_translated) = {
+    let (has_version, has_translated, has_rating, has_rating_count) = {
         let mut stmt = conn.prepare("PRAGMA table_info(movie_metadata)")?;
         let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
         let mut found_ver = false;
         let mut found_tr = false;
+        let mut found_rating = false;
+        let mut found_rating_count = false;
         for name in names {
             let n = name?;
             if n == "verification_version" { found_ver = true; }
             if n == "translated_title" { found_tr = true; }
+            if n == "rating" { found_rating = true; }
+            if n == "rating_count" { found_rating_count = true; }
         }
-        (found_ver, found_tr)
+        (found_ver, found_tr, found_rating, found_rating_count)
     };
     if !has_version {
         // Preserve legacy metadata, but quarantine unverified search-first results.
@@ -135,6 +148,13 @@ pub fn ensure_scraper_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     if !has_translated {
         let _ = conn.execute("ALTER TABLE movie_metadata ADD COLUMN translated_title TEXT", []);
     }
+    if !has_rating {
+        let _ = conn.execute("ALTER TABLE movie_metadata ADD COLUMN rating REAL", []);
+    }
+    if !has_rating_count {
+        let _ = conn.execute("ALTER TABLE movie_metadata ADD COLUMN rating_count INTEGER", []);
+    }
+    crate::library_modules::ensure_entity_ratings_table(conn)?;
     // Normalize FC2/legacy slash dates (e.g. 2026/07/15 -> 2026-07-15) so release_date
     // lexicographical sorting matches true chronological order across all providers.
     let _ = conn.execute(
@@ -396,17 +416,15 @@ pub fn list_movies_by_series(conn: &Connection, series: &str) -> Result<Vec<Movi
     if clean.is_empty() {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT number, asset_id, title, original_title, actors_json, maker, label, series,
-                director, release_date, duration_minutes, cover_url, sample_images_json,
-                tags_json, source, updated_at, translated_title
-         FROM movie_metadata
-         WHERE verification_version = 1
-           AND source NOT IN ('javdb_not_found','not_found','')
-           AND cover_url IS NOT NULL AND cover_url != ''
-           AND series = ?1
-         ORDER BY COALESCE(release_date, '') DESC, updated_at DESC"
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MOVIE_SELECT_COLS}
+         {MOVIE_FROM_JOIN}
+         WHERE m.verification_version = 1
+           AND m.source NOT IN ('javdb_not_found','not_found','')
+           AND m.cover_url IS NOT NULL AND m.cover_url != ''
+           AND m.series = ?1
+         ORDER BY COALESCE(m.release_date, '') DESC, m.updated_at DESC"
+    ))?;
     let rows = stmt.query_map(params![clean], metadata_from_row)?;
     rows.collect()
 }
@@ -1546,6 +1564,125 @@ fn javbus_sample_images(html: &str) -> Vec<String> {
 
 /// Only a card's dedicated <strong> identifier may establish its identity.
 /// Titles mentioning another number must never qualify a search result.
+pub(crate) fn parse_javdb_rating_from_html(html: &str) -> (Option<f64>, Option<i32>) {
+    fn strip_html_plain(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut in_tag = false;
+        for ch in s.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => {
+                    in_tag = false;
+                    out.push(' ');
+                }
+                _ if !in_tag => out.push(ch),
+                _ => {}
+            }
+        }
+        out.replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn extract_score_and_count(text: &str) -> (Option<f64>, Option<i32>) {
+        let mut found_rating: Option<f64> = None;
+        let mut found_count: Option<i32> = None;
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        for i in 0..chars.len() {
+            let (byte_idx, ch) = chars[i];
+            if !(ch.is_ascii_digit()) {
+                continue;
+            }
+            if i > 0 {
+                let prev = chars[i - 1].1;
+                if prev.is_ascii_alphanumeric() || prev == '.' {
+                    continue;
+                }
+            }
+            let mut end_i = i;
+            let mut has_dot = false;
+            while end_i < chars.len() {
+                let c = chars[end_i].1;
+                if c.is_ascii_digit() {
+                    end_i += 1;
+                } else if c == '.' && !has_dot {
+                    has_dot = true;
+                    end_i += 1;
+                } else {
+                    break;
+                }
+            }
+            let num_end = if end_i < chars.len() { chars[end_i].0 } else { text.len() };
+            let num_str = &text[byte_idx..num_end];
+            if num_str.starts_with('.') || num_str.ends_with('.') {
+                continue;
+            }
+            let tail = text[num_end..].trim_start();
+            let looks_like_rating_tail = tail.starts_with("分")
+                || tail.starts_with(", by ")
+                || tail.starts_with(",by ")
+                || tail.starts_with("by ");
+            if !looks_like_rating_tail {
+                continue;
+            }
+            if let Ok(val) = num_str.parse::<f64>() {
+                if val > 0.0 && val <= 5.0 {
+                    found_rating = Some((val * 100.0).round() / 100.0);
+                    let window_end = tail
+                        .char_indices()
+                        .nth(40)
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(tail.len());
+                    let after_window = &tail[..window_end];
+                    for marker in ["由", "by "] {
+                        if let Some((_, count_part)) = after_window.split_once(marker) {
+                            let digits: String = count_part
+                                .trim_start()
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit() || *c == ',')
+                                .filter(|c| c.is_ascii_digit())
+                                .collect();
+                            if let Ok(cnt) = digits.parse::<i32>() {
+                                if cnt >= 0 {
+                                    found_count = Some(cnt);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        (found_rating, found_count)
+    }
+
+    for marker in [
+        "class=\"score\"",
+        "<strong>評分:</strong>",
+        "<strong>评分:</strong>",
+        "<strong>Score:</strong>",
+    ] {
+        for seg in html.split(marker).skip(1) {
+            let end = seg.len().min(500);
+            let mut safe_end = end;
+            while safe_end > 0 && !seg.is_char_boundary(safe_end) {
+                safe_end -= 1;
+            }
+            let plain = strip_html_plain(&seg[..safe_end]);
+            let (rating, count) = extract_score_and_count(&plain);
+            if rating.is_some() {
+                return (rating, count);
+            }
+        }
+    }
+
+    let plain_full = strip_html_plain(html);
+    extract_score_and_count(&plain_full)
+}
+
 fn javdb_exact_card<'a>(html: &'a str, number: &str) -> Option<(String, &'a str)> {
     for part in html.split("<a ").skip(1) {
         let (tag, body) = part.split_once('>')?;
@@ -1655,7 +1792,7 @@ pub async fn scrape_from_fc2(number: &str) -> Result<MovieMetadata, String> {
         return Err(format!("FC2 官方页面未找到作品（软404）【{number}】"));
     }
     let parsed = parse_fc2_html(&html, id, &url)?;
-    Ok(MovieMetadata { number: number.to_string(), asset_id: None, title: parsed.title.clone(), original_title: Some(parsed.title), actors: vec![], maker: Some("FC2".to_string()), label: None, series: None, director: None, release_date: parsed.release_date, duration_minutes: None, cover_url: parsed.cover, sample_images: parsed.samples, tags: vec!["FC2".to_string()], source: "fc2-official".to_string(), updated_at: chrono::Utc::now().timestamp(), translated_title: None })
+    Ok(MovieMetadata { number: number.to_string(), asset_id: None, title: parsed.title.clone(), original_title: Some(parsed.title), actors: vec![], maker: Some("FC2".to_string()), label: None, series: None, director: None, release_date: parsed.release_date, duration_minutes: None, cover_url: parsed.cover, sample_images: parsed.samples, tags: vec!["FC2".to_string()], source: "fc2-official".to_string(), updated_at: chrono::Utc::now().timestamp(), translated_title: None, rating: None, rating_count: None, user_rating: None })
 }
 
 /// Fetch metadata from JavBus by JAV number (Direct, fast, highly reliable for commercial JAV).
@@ -1820,6 +1957,9 @@ pub async fn scrape_from_javbus(number: &str) -> Result<MovieMetadata, String> {
         source: "javbus".to_string(),
         updated_at: now,
         translated_title: None,
+        rating: None,
+        rating_count: None,
+        user_rating: None,
     })
 }
 
@@ -1884,6 +2024,7 @@ pub async fn scrape_from_javdb(number: &str) -> Result<MovieMetadata, String> {
         .and_then(|s| s.split_once('>')).and_then(|(_, s)| s.split_once("</div>"))
         .map(|(s, _)| plain_text(s))
         .and_then(|d| normalize_release_date(Some(&d)));
+    let (search_rating, search_rating_count) = parse_javdb_rating_from_html(card);
 
     let detail_url = format!("https://javdb.com{}", detail_path);
     let detail_resp = client
@@ -1927,6 +2068,9 @@ pub async fn scrape_from_javdb(number: &str) -> Result<MovieMetadata, String> {
                 source: "javdb".to_string(),
                 updated_at: chrono::Utc::now().timestamp(),
                 translated_title: None,
+                rating: search_rating,
+                rating_count: search_rating_count,
+                user_rating: None,
             });
         }
         return Err(format!("JavDB 详情页需要验证或加载失败【{number}】"));
@@ -2137,6 +2281,9 @@ pub async fn scrape_from_javdb(number: &str) -> Result<MovieMetadata, String> {
         return Err(format!("未在 JavDB 找到作品有效标题【{}】", number));
     }
 
+    let (detail_rating, detail_rating_count) = parse_javdb_rating_from_html(&html);
+    let rating = detail_rating.or(search_rating);
+    let rating_count = detail_rating_count.or(search_rating_count);
     let now = chrono::Utc::now().timestamp();
 
     Ok(MovieMetadata {
@@ -2157,6 +2304,9 @@ pub async fn scrape_from_javdb(number: &str) -> Result<MovieMetadata, String> {
         source: "javdb".to_string(),
         updated_at: now,
         translated_title: None,
+        rating,
+        rating_count,
+        user_rating: None,
     })
 }
 
@@ -2246,6 +2396,9 @@ pub async fn scrape_from_caribbeancom(number: &str) -> Result<MovieMetadata, Str
         source: "caribbeancom".to_string(),
         updated_at: now,
         translated_title: None,
+        rating: None,
+        rating_count: None,
+        user_rating: None,
     })
 }
 
@@ -2337,6 +2490,9 @@ pub async fn scrape_from_1pondo(number: &str) -> Result<MovieMetadata, String> {
         source: "1pondo".to_string(),
         updated_at: now,
         translated_title: None,
+        rating: None,
+        rating_count: None,
+        user_rating: None,
     })
 }
 
@@ -2507,6 +2663,9 @@ pub async fn scrape_from_jav321(number: &str) -> Result<MovieMetadata, String> {
         source: "jav321".to_string(),
         updated_at: chrono::Utc::now().timestamp(),
         translated_title: None,
+        rating: None,
+        rating_count: None,
+        user_rating: None,
     })
 }
 
@@ -2575,6 +2734,9 @@ pub async fn scrape_from_avwiki(number: &str) -> Result<MovieMetadata, String> {
         source: "avwiki".to_string(),
         updated_at: chrono::Utc::now().timestamp(),
         translated_title: None,
+        rating: None,
+        rating_count: None,
+        user_rating: None,
     })
 }
 
@@ -2782,6 +2944,9 @@ pub async fn scrape_from_javfree(number: &str) -> Result<MovieMetadata, String> 
         source: "javfree".to_string(),
         updated_at: chrono::Utc::now().timestamp(),
         translated_title: None,
+        rating: None,
+        rating_count: None,
+        user_rating: None,
     })
 }
 
@@ -2890,8 +3055,9 @@ pub fn save_movie_metadata(conn: &Connection, meta: &MovieMetadata) -> Result<()
         "INSERT INTO movie_metadata (
             number, asset_id, title, original_title, actors_json, maker, label, series,
             director, release_date, duration_minutes, cover_url, sample_images_json,
-            tags_json, source, updated_at, verification_version, translated_title
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1, ?17)
+            tags_json, source, updated_at, verification_version, translated_title,
+            rating, rating_count
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1, ?17, ?18, ?19)
         ON CONFLICT(number) DO UPDATE SET
             asset_id = COALESCE(excluded.asset_id, movie_metadata.asset_id),
             title = excluded.title,
@@ -2909,7 +3075,9 @@ pub fn save_movie_metadata(conn: &Connection, meta: &MovieMetadata) -> Result<()
             source = excluded.source,
             updated_at = excluded.updated_at,
             verification_version = excluded.verification_version,
-            translated_title = COALESCE(excluded.translated_title, movie_metadata.translated_title)",
+            translated_title = COALESCE(excluded.translated_title, movie_metadata.translated_title),
+            rating = COALESCE(excluded.rating, movie_metadata.rating),
+            rating_count = COALESCE(excluded.rating_count, movie_metadata.rating_count)",
         params![
             meta.number,
             meta.asset_id,
@@ -2927,7 +3095,9 @@ pub fn save_movie_metadata(conn: &Connection, meta: &MovieMetadata) -> Result<()
             tags_json,
             meta.source,
             meta.updated_at,
-            meta.translated_title
+            meta.translated_title,
+            meta.rating,
+            meta.rating_count
         ],
     )?;
 
@@ -2936,21 +3106,41 @@ pub fn save_movie_metadata(conn: &Connection, meta: &MovieMetadata) -> Result<()
     Ok(())
 }
 
+pub fn update_movie_external_rating(
+    conn: &Connection,
+    number: &str,
+    rating: f64,
+    rating_count: Option<i32>,
+) -> Result<(), rusqlite::Error> {
+    if !rating.is_finite() || rating <= 0.0 || rating > 5.0 {
+        return Ok(());
+    }
+    ensure_scraper_schema(conn)?;
+    let clean_num = normalize_jav_number(number).unwrap_or_else(|| number.trim().to_uppercase());
+    let clean_score = (rating * 100.0).round() / 100.0;
+    conn.execute(
+        "UPDATE movie_metadata
+         SET rating = ?1,
+             rating_count = COALESCE(?2, rating_count)
+         WHERE number = ?3",
+        params![clean_score, rating_count, clean_num],
+    )?;
+    Ok(())
+}
+
 /// Read movie metadata by number or asset_id
 pub fn get_movie_metadata(conn: &Connection, identifier: &str) -> Result<Option<MovieMetadata>, rusqlite::Error> {
     ensure_scraper_schema(conn)?;
     let upper = normalize_jav_number(identifier).unwrap_or_else(|| identifier.to_string());
-    let mut stmt = conn.prepare(
-        "SELECT number, asset_id, title, original_title, actors_json, maker, label, series,
-                director, release_date, duration_minutes, cover_url, sample_images_json,
-                tags_json, source, updated_at, translated_title
-         FROM movie_metadata
-         WHERE (number = ?1 OR asset_id = ?2 OR number IN (SELECT number FROM movie_asset_bindings WHERE asset_id = ?2))
-           AND verification_version = 1
-           AND source NOT IN ('javdb_not_found', 'not_found', '')
-           AND cover_url IS NOT NULL AND cover_url != ''
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MOVIE_SELECT_COLS}
+         {MOVIE_FROM_JOIN}
+         WHERE (m.number = ?1 OR m.asset_id = ?2 OR m.number IN (SELECT number FROM movie_asset_bindings WHERE asset_id = ?2))
+           AND m.verification_version = 1
+           AND m.source NOT IN ('javdb_not_found', 'not_found', '')
+           AND m.cover_url IS NOT NULL AND m.cover_url != ''
          LIMIT 1"
-    )?;
+    ))?;
 
     let res = stmt.query_row(params![upper, identifier], metadata_from_row).optional()?;
 
@@ -2982,16 +3172,14 @@ pub fn set_movie_translated_title(
 /// List recently scraped movie metadata
 pub fn list_movie_metadata(conn: &Connection, limit: u32, offset: u32) -> Result<Vec<MovieMetadata>, rusqlite::Error> {
     ensure_scraper_schema(conn)?;
-    let mut stmt = conn.prepare(
-        "SELECT number, asset_id, title, original_title, actors_json, maker, label, series,
-                director, release_date, duration_minutes, cover_url, sample_images_json,
-                tags_json, source, updated_at, translated_title
-         FROM movie_metadata
-         WHERE verification_version = 1 AND source NOT IN ('javdb_not_found', 'not_found', '')
-           AND cover_url IS NOT NULL AND cover_url != ''
-         ORDER BY updated_at DESC, number ASC
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MOVIE_SELECT_COLS}
+         {MOVIE_FROM_JOIN}
+         WHERE m.verification_version = 1 AND m.source NOT IN ('javdb_not_found', 'not_found', '')
+           AND m.cover_url IS NOT NULL AND m.cover_url != ''
+         ORDER BY m.updated_at DESC, m.number ASC
          LIMIT ?1 OFFSET ?2"
-    )?;
+    ))?;
 
     let rows = stmt.query_map(params![limit, offset], metadata_from_row)?;
 
@@ -3013,6 +3201,9 @@ pub(crate) fn metadata_from_row(row: &rusqlite::Row<'_>) -> Result<MovieMetadata
     let sample_json: String = row.get(12)?;
     let tags_json: String = row.get(13)?;
     let translated_title: Option<String> = row.get(16).ok().flatten();
+    let rating: Option<f64> = row.get(17).ok().flatten();
+    let rating_count: Option<i32> = row.get(18).ok().flatten();
+    let user_rating: Option<f64> = row.get(19).ok().flatten();
     Ok(MovieMetadata {
         number: row.get(0)?, asset_id: row.get(1)?, title: row.get(2)?, original_title: row.get(3)?,
         actors: serde_json::from_str(&actors_json).unwrap_or_default(), maker: row.get(5)?, label: row.get(6)?,
@@ -3020,6 +3211,9 @@ pub(crate) fn metadata_from_row(row: &rusqlite::Row<'_>) -> Result<MovieMetadata
         cover_url: row.get(11)?, sample_images: serde_json::from_str(&sample_json).unwrap_or_default(),
         tags: serde_json::from_str(&tags_json).unwrap_or_default(), source: row.get(14)?, updated_at: row.get(15)?,
         translated_title,
+        rating,
+        rating_count,
+        user_rating,
     })
 }
 
@@ -3046,28 +3240,28 @@ pub fn query_movie_library_filtered(conn: &Connection, query: &str, maker: &str,
     // Keep performer candidates synchronized before any read. Errors are wrapped
     // as rusqlite conversion failures so the public API remains DB-compatible.
     crate::performers::sync_performers(conn).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))))?;
-    let verified_where = " WHERE verification_version = 1 AND source NOT IN ('javdb_not_found','not_found','') AND cover_url IS NOT NULL AND cover_url != ''";
+    let verified_where = " WHERE m.verification_version = 1 AND m.source NOT IN ('javdb_not_found','not_found','') AND m.cover_url IS NOT NULL AND m.cover_url != ''";
     let mut where_sql = verified_where.to_string();
     if only_favorites {
-        where_sql.push_str(" AND EXISTS (SELECT 1 FROM entity_favorites ef WHERE ef.entity_type = 'movie' AND ef.entity_id = movie_metadata.number)");
+        where_sql.push_str(" AND EXISTS (SELECT 1 FROM entity_favorites ef WHERE ef.entity_type = 'movie' AND ef.entity_id = m.number)");
     }
     let q = query.trim();
     let m = maker.trim();
     let a = actor.trim();
     let mut args: Vec<Box<dyn ToSql>> = Vec::new();
     if !q.is_empty() {
-        where_sql.push_str(" AND (lower(number) LIKE lower(?) ESCAPE '\\' OR lower(title) LIKE lower(?) ESCAPE '\\' OR lower(COALESCE(translated_title,'')) LIKE lower(?) ESCAPE '\\' OR lower(COALESCE(original_title,'')) LIKE lower(?) ESCAPE '\\' OR lower(COALESCE(maker,'')) LIKE lower(?) ESCAPE '\\' OR lower(COALESCE(label,'')) LIKE lower(?) ESCAPE '\\' OR lower(COALESCE(series,'')) LIKE lower(?) ESCAPE '\\' OR lower(COALESCE(director,'')) LIKE lower(?) ESCAPE '\\' OR lower(actors_json) LIKE lower(?) ESCAPE '\\' OR lower(tags_json) LIKE lower(?) ESCAPE '\\' OR EXISTS (SELECT 1 FROM movie_cast qc JOIN performers qp ON qp.id=qc.person_id WHERE qc.number=movie_metadata.number AND (lower(qp.name) LIKE lower(?) ESCAPE '\\' OR EXISTS (SELECT 1 FROM json_each(qp.aliases_json) qa WHERE lower(CAST(qa.value AS TEXT)) LIKE lower(?) ESCAPE '\\'))))");
+        where_sql.push_str(" AND (lower(m.number) LIKE lower(?) ESCAPE '\\' OR lower(m.title) LIKE lower(?) ESCAPE '\\' OR lower(COALESCE(m.translated_title,'')) LIKE lower(?) ESCAPE '\\' OR lower(COALESCE(m.original_title,'')) LIKE lower(?) ESCAPE '\\' OR lower(COALESCE(m.maker,'')) LIKE lower(?) ESCAPE '\\' OR lower(COALESCE(m.label,'')) LIKE lower(?) ESCAPE '\\' OR lower(COALESCE(m.series,'')) LIKE lower(?) ESCAPE '\\' OR lower(COALESCE(m.director,'')) LIKE lower(?) ESCAPE '\\' OR lower(m.actors_json) LIKE lower(?) ESCAPE '\\' OR lower(m.tags_json) LIKE lower(?) ESCAPE '\\' OR EXISTS (SELECT 1 FROM movie_cast qc JOIN performers qp ON qp.id=qc.person_id WHERE qc.number=m.number AND (lower(qp.name) LIKE lower(?) ESCAPE '\\' OR EXISTS (SELECT 1 FROM json_each(qp.aliases_json) qa WHERE lower(CAST(qa.value AS TEXT)) LIKE lower(?) ESCAPE '\\'))))");
         let pat = format!("%{}%", escape_like_pattern(q));
         for _ in 0..12 { args.push(Box::new(pat.clone())); }
     }
-    if !m.is_empty() { where_sql.push_str(" AND maker = ?"); args.push(Box::new(m.to_string())); }
+    if !m.is_empty() { where_sql.push_str(" AND m.maker = ?"); args.push(Box::new(m.to_string())); }
     if !a.is_empty() {
         // Actor filter accepts a stable performer id, the original raw credit,
         // or an exact current name/alias. Every comparison is parameterized.
-        where_sql.push_str(" AND (EXISTS (SELECT 1 FROM json_each(actors_json) actor_value WHERE lower(CAST(actor_value.value AS TEXT)) = lower(?)) OR EXISTS (SELECT 1 FROM movie_cast ac WHERE ac.number=movie_metadata.number AND (lower(ac.person_id)=lower(?) OR lower(ac.raw_name)=lower(?) OR EXISTS (SELECT 1 FROM performers ap WHERE ap.id=ac.person_id AND (lower(ap.name)=lower(?) OR EXISTS (SELECT 1 FROM json_each(ap.aliases_json) aa WHERE lower(CAST(aa.value AS TEXT))=lower(?)))))))");
+        where_sql.push_str(" AND (EXISTS (SELECT 1 FROM json_each(m.actors_json) actor_value WHERE lower(CAST(actor_value.value AS TEXT)) = lower(?)) OR EXISTS (SELECT 1 FROM movie_cast ac WHERE ac.number=m.number AND (lower(ac.person_id)=lower(?) OR lower(ac.raw_name)=lower(?) OR EXISTS (SELECT 1 FROM performers ap WHERE ap.id=ac.person_id AND (lower(ap.name)=lower(?) OR EXISTS (SELECT 1 FROM json_each(ap.aliases_json) aa WHERE lower(CAST(aa.value AS TEXT))=lower(?)))))))");
         for _ in 0..5 { args.push(Box::new(a.to_string())); }
     }
-    let total_sql = format!("SELECT COUNT(*) FROM movie_metadata{where_sql}");
+    let total_sql = format!("SELECT COUNT(*) FROM movie_metadata m{where_sql}");
     let total: usize = conn.query_row(&total_sql, rusqlite::params_from_iter(args.iter().map(|v| v.as_ref())), |r| r.get::<_, i64>(0))? as usize;
 
     // Facets intentionally come from the full verified library, not the active
@@ -3084,19 +3278,25 @@ pub fn query_movie_library_filtered(conn: &Connection, query: &str, maker: &str,
     }
 
     let order_sql = match sort.trim().to_ascii_lowercase().as_str() {
-        "number" | "number_asc" => "number ASC, updated_at DESC",
-        "title" | "title_asc" => "title COLLATE NOCASE ASC, number ASC",
+        "number" | "number_asc" => "m.number ASC, m.updated_at DESC",
+        "title" | "title_asc" => "m.title COLLATE NOCASE ASC, m.number ASC",
         "date" | "release_date" | "release_date_desc" => {
-            "CASE WHEN release_date IS NULL OR trim(release_date) = '' THEN 1 ELSE 0 END ASC, replace(release_date, '/', '-') DESC, updated_at DESC, number ASC"
+            "CASE WHEN m.release_date IS NULL OR trim(m.release_date) = '' THEN 1 ELSE 0 END ASC, replace(m.release_date, '/', '-') DESC, m.updated_at DESC, m.number ASC"
         }
         "release_date_asc" => {
-            "CASE WHEN release_date IS NULL OR trim(release_date) = '' THEN 1 ELSE 0 END ASC, replace(release_date, '/', '-') ASC, updated_at DESC, number ASC"
+            "CASE WHEN m.release_date IS NULL OR trim(m.release_date) = '' THEN 1 ELSE 0 END ASC, replace(m.release_date, '/', '-') ASC, m.updated_at DESC, m.number ASC"
         }
-        "updated_at" | "updated_at_desc" | "added" | "added_desc" => "updated_at DESC, number ASC",
-        "updated_at_asc" | "added_asc" => "updated_at ASC, number ASC",
-        _ => "updated_at DESC, number ASC",
+        "user_rating_desc" => {
+            "CASE WHEN er.rating IS NULL THEN 1 ELSE 0 END ASC, er.rating DESC, CASE WHEN m.rating IS NULL THEN 1 ELSE 0 END ASC, m.rating DESC, m.updated_at DESC, m.number ASC"
+        }
+        "rating_desc" => {
+            "CASE WHEN m.rating IS NULL THEN 1 ELSE 0 END ASC, m.rating DESC, COALESCE(m.rating_count, 0) DESC, m.updated_at DESC, m.number ASC"
+        }
+        "updated_at" | "updated_at_desc" | "added" | "added_desc" => "m.updated_at DESC, m.number ASC",
+        "updated_at_asc" | "added_asc" => "m.updated_at ASC, m.number ASC",
+        _ => "m.updated_at DESC, m.number ASC",
     };
-    let sql = format!("SELECT number, asset_id, title, original_title, actors_json, maker, label, series, director, release_date, duration_minutes, cover_url, sample_images_json, tags_json, source, updated_at, translated_title FROM movie_metadata{where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?");
+    let sql = format!("SELECT {MOVIE_SELECT_COLS} {MOVIE_FROM_JOIN}{where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?");
     let mut stmt = conn.prepare(&sql)?;
     let mut page_args: Vec<Box<dyn ToSql>> = args;
     page_args.push(Box::new(limit.min(100)));
@@ -3122,18 +3322,16 @@ pub struct ScrapeIssue {
 pub fn get_random_featured_movies(conn: &Connection, limit: u32) -> Result<Vec<MovieMetadata>, rusqlite::Error> {
     ensure_scraper_schema(conn)?;
     let cap = limit.clamp(1, 30);
-    let mut stmt = conn.prepare(
-        "SELECT number, asset_id, title, original_title, actors_json, maker, label, series,
-                director, release_date, duration_minutes, cover_url, sample_images_json,
-                tags_json, source, updated_at, translated_title
-         FROM movie_metadata
-         WHERE verification_version = 1
-           AND source NOT IN ('javdb_not_found','not_found','')
-           AND cover_url IS NOT NULL AND cover_url != ''
-         ORDER BY CASE WHEN sample_images_json IS NOT NULL AND sample_images_json != '[]' THEN 0 ELSE 1 END ASC,
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MOVIE_SELECT_COLS}
+         {MOVIE_FROM_JOIN}
+         WHERE m.verification_version = 1
+           AND m.source NOT IN ('javdb_not_found','not_found','')
+           AND m.cover_url IS NOT NULL AND m.cover_url != ''
+         ORDER BY CASE WHEN m.sample_images_json IS NOT NULL AND m.sample_images_json != '[]' THEN 0 ELSE 1 END ASC,
                   RANDOM()
          LIMIT ?1"
-    )?;
+    ))?;
     let rows = stmt.query_map(params![cap], metadata_from_row)?;
     rows.collect()
 }
@@ -3451,14 +3649,12 @@ pub fn get_related_movies(conn: &Connection, number: &str, limit: u32) -> Result
     // 1. Same series
     if let Some(ref series) = current.series {
         if !series.is_empty() {
-            let mut stmt = conn.prepare(
-                "SELECT number, asset_id, title, original_title, actors_json, maker, label, series,
-                        director, release_date, duration_minutes, cover_url, sample_images_json,
-                        tags_json, source, updated_at, translated_title
-                 FROM movie_metadata
-                 WHERE verification_version = 1 AND series = ?1 AND number != ?2
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {MOVIE_SELECT_COLS}
+                 {MOVIE_FROM_JOIN}
+                 WHERE m.verification_version = 1 AND m.series = ?1 AND m.number != ?2
                  LIMIT ?3"
-            )?;
+            ))?;
             let rows = stmt.query_map(params![series, current.number, limit], metadata_from_row)?;
             for r in rows.flatten() {
                 if seen_numbers.insert(r.number.clone()) {
@@ -3474,14 +3670,12 @@ pub fn get_related_movies(conn: &Connection, number: &str, limit: u32) -> Result
             break;
         }
         let pattern = format!("%\"{}\"%", actor);
-        let mut stmt = conn.prepare(
-            "SELECT number, asset_id, title, original_title, actors_json, maker, label, series,
-                    director, release_date, duration_minutes, cover_url, sample_images_json,
-                    tags_json, source, updated_at, translated_title
-             FROM movie_metadata
-             WHERE verification_version = 1 AND actors_json LIKE ?1 AND number != ?2
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MOVIE_SELECT_COLS}
+             {MOVIE_FROM_JOIN}
+             WHERE m.verification_version = 1 AND m.actors_json LIKE ?1 AND m.number != ?2
              LIMIT ?3"
-        )?;
+        ))?;
         let rows = stmt.query_map(params![pattern, current.number, limit], metadata_from_row)?;
         for r in rows.flatten() {
             if seen_numbers.insert(r.number.clone()) {
@@ -3496,14 +3690,12 @@ pub fn get_related_movies(conn: &Connection, number: &str, limit: u32) -> Result
     // 3. Same maker if needed
     if related.len() < limit as usize {
         if let Some(ref maker) = current.maker {
-            let mut stmt = conn.prepare(
-                "SELECT number, asset_id, title, original_title, actors_json, maker, label, series,
-                        director, release_date, duration_minutes, cover_url, sample_images_json,
-                        tags_json, source, updated_at, translated_title
-                 FROM movie_metadata
-                 WHERE verification_version = 1 AND maker = ?1 AND number != ?2
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {MOVIE_SELECT_COLS}
+                 {MOVIE_FROM_JOIN}
+                 WHERE m.verification_version = 1 AND m.maker = ?1 AND m.number != ?2
                  LIMIT ?3"
-            )?;
+            ))?;
             let rows = stmt.query_map(params![maker, current.number, (limit as usize - related.len()) as u32], metadata_from_row)?;
             for r in rows.flatten() {
                 if seen_numbers.insert(r.number.clone()) {
@@ -3545,19 +3737,17 @@ pub fn get_related_movies_grouped(conn: &Connection, number: &str, limit_per_gro
         for actor in &actor_names {
             if by_actors.len() >= cap { break; }
             let pattern = format!("%\"{}\"%", escape_like_pattern(actor));
-            let mut stmt = conn.prepare(
-                "SELECT number, asset_id, title, original_title, actors_json, maker, label, series,
-                        director, release_date, duration_minutes, cover_url, sample_images_json,
-                        tags_json, source, updated_at
-                 FROM movie_metadata
-                 WHERE verification_version = 1
-                   AND source NOT IN ('javdb_not_found','not_found','')
-                   AND cover_url IS NOT NULL AND cover_url != ''
-                   AND actors_json LIKE ?1 ESCAPE '\\' AND number != ?2
-                 ORDER BY CASE WHEN release_date IS NULL OR trim(release_date) = '' THEN 1 ELSE 0 END ASC,
-                          replace(release_date, '/', '-') DESC, updated_at DESC, number ASC
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {MOVIE_SELECT_COLS}
+                 {MOVIE_FROM_JOIN}
+                 WHERE m.verification_version = 1
+                   AND m.source NOT IN ('javdb_not_found','not_found','')
+                   AND m.cover_url IS NOT NULL AND m.cover_url != ''
+                   AND m.actors_json LIKE ?1 ESCAPE '\\' AND m.number != ?2
+                 ORDER BY CASE WHEN m.release_date IS NULL OR trim(m.release_date) = '' THEN 1 ELSE 0 END ASC,
+                          replace(m.release_date, '/', '-') DESC, m.updated_at DESC, m.number ASC
                  LIMIT ?3"
-            )?;
+            ))?;
             let rows = stmt.query_map(params![pattern, current.number, cap as u32], metadata_from_row)?;
             for r in rows.flatten() {
                 if seen_numbers.insert(r.number.clone()) {
@@ -3571,19 +3761,17 @@ pub fn get_related_movies_grouped(conn: &Connection, number: &str, limit_per_gro
     let mut by_maker = Vec::new();
     let maker_name = current.maker.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     if let Some(ref maker) = maker_name {
-        let mut stmt = conn.prepare(
-            "SELECT number, asset_id, title, original_title, actors_json, maker, label, series,
-                    director, release_date, duration_minutes, cover_url, sample_images_json,
-                    tags_json, source, updated_at
-             FROM movie_metadata
-             WHERE verification_version = 1
-               AND source NOT IN ('javdb_not_found','not_found','')
-               AND cover_url IS NOT NULL AND cover_url != ''
-               AND maker = ?1 AND number != ?2
-             ORDER BY CASE WHEN release_date IS NULL OR trim(release_date) = '' THEN 1 ELSE 0 END ASC,
-                      replace(release_date, '/', '-') DESC, updated_at DESC, number ASC
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MOVIE_SELECT_COLS}
+             {MOVIE_FROM_JOIN}
+             WHERE m.verification_version = 1
+               AND m.source NOT IN ('javdb_not_found','not_found','')
+               AND m.cover_url IS NOT NULL AND m.cover_url != ''
+               AND m.maker = ?1 AND m.number != ?2
+             ORDER BY CASE WHEN m.release_date IS NULL OR trim(m.release_date) = '' THEN 1 ELSE 0 END ASC,
+                      replace(m.release_date, '/', '-') DESC, m.updated_at DESC, m.number ASC
              LIMIT ?3"
-        )?;
+        ))?;
         let rows = stmt.query_map(params![maker, current.number, (cap + by_actors.len()) as u32], metadata_from_row)?;
         for r in rows.flatten() {
             if seen_numbers.insert(r.number.clone()) {
@@ -4541,6 +4729,7 @@ mod tests {
             director: None, release_date: None, duration_minutes: None,
             cover_url: Some("https://example.com/cover.jpg".into()), sample_images: vec![],
             tags: vec![], source: "javbus".into(), updated_at: 123, translated_title: None,
+            rating: None, rating_count: None, user_rating: None,
         }
     }
 
@@ -4777,5 +4966,35 @@ mod tests {
         assert_eq!(plain_text("<img src='logo.jpg'>"), "");
         let polluted = r#"<div class="star-name"><a href="/star/a">演员甲</a></div><div class="star-name"></div><a href="/"><img src="logo.jpg"></a>"#;
         assert_eq!(javbus_actors(polluted), vec!["演员甲"]);
+    }
+
+    #[test]
+    fn parses_javdb_ratings_across_locales() {
+        let zh_tw = r#"<div class="score"><span class="value">4.38分, 由1,240人評價</span></div>"#;
+        assert_eq!(parse_javdb_rating_from_html(zh_tw), (Some(4.38), Some(1240)));
+        let zh_cn = r#"<strong>评分:</strong> <span class="value">4.1分, 由86人评价</span>"#;
+        assert_eq!(parse_javdb_rating_from_html(zh_cn), (Some(4.1), Some(86)));
+        let en = r#"<span class="score"><span class="value"><span class="score-stars"></span>&nbsp;4.65, by 312 users</span></span>"#;
+        assert_eq!(parse_javdb_rating_from_html(en), (Some(4.65), Some(312)));
+    }
+
+    #[test]
+    fn movie_library_sorts_by_user_rating_and_site_rating() {
+        let conn = database();
+        let mut m1 = metadata("ABP-001", None); m1.rating = Some(3.8); m1.rating_count = Some(50);
+        let mut m2 = metadata("ABP-002", None); m2.rating = Some(4.7); m2.rating_count = Some(200);
+        let m3 = metadata("ABP-003", None);
+        save_movie_metadata(&conn, &m1).unwrap();
+        save_movie_metadata(&conn, &m2).unwrap();
+        save_movie_metadata(&conn, &m3).unwrap();
+        conn.execute("INSERT INTO entity_ratings(entity_type, entity_id, rating, updated_at) VALUES ('movie', 'ABP-001', 5.0, 10)", []).unwrap();
+        conn.execute("INSERT INTO entity_ratings(entity_type, entity_id, rating, updated_at) VALUES ('movie', 'ABP-003', 4.0, 10)", []).unwrap();
+
+        let by_user = query_movie_library(&conn, "", "", "", "user_rating_desc", 10, 0).unwrap();
+        assert_eq!(by_user.items.iter().map(|m| m.number.as_str()).collect::<Vec<_>>(), vec!["ABP-001", "ABP-003", "ABP-002"]);
+        assert_eq!(by_user.items[0].user_rating, Some(5.0));
+
+        let by_site = query_movie_library(&conn, "", "", "", "rating_desc", 10, 0).unwrap();
+        assert_eq!(by_site.items.iter().map(|m| m.number.as_str()).collect::<Vec<_>>(), vec!["ABP-002", "ABP-001", "ABP-003"]);
     }
 }

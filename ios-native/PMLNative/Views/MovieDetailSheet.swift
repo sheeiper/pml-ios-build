@@ -12,6 +12,7 @@ public struct MovieDetailSheet: View {
     public let onPlay: ((String) -> Void)?
     public let onFilterActor: ((String) -> Void)?
     public let onFilterMaker: ((String) -> Void)?
+    public let onRatingUpdated: ((String, Double?, Double?, Int?) -> Void)?
 
     @State private var loading = false
     @State private var errorMessage: String?
@@ -57,6 +58,7 @@ public struct MovieDetailSheet: View {
     @State private var draftTranslatedTitle = ""
     @State private var showMoreInfo = false
     @State private var showAllTags = false
+    @State private var ratingSaving = false
 
     public init(
         number: String? = nil,
@@ -65,7 +67,8 @@ public struct MovieDetailSheet: View {
         remotePath: String? = nil,
         onPlay: ((String) -> Void)? = nil,
         onFilterActor: ((String) -> Void)? = nil,
-        onFilterMaker: ((String) -> Void)? = nil
+        onFilterMaker: ((String) -> Void)? = nil,
+        onRatingUpdated: ((String, Double?, Double?, Int?) -> Void)? = nil
     ) {
         self.number = number
         self.assetId = assetId
@@ -74,6 +77,7 @@ public struct MovieDetailSheet: View {
         self.onPlay = onPlay
         self.onFilterActor = onFilterActor
         self.onFilterMaker = onFilterMaker
+        self.onRatingUpdated = onRatingUpdated
     }
 
     public var body: some View {
@@ -414,6 +418,8 @@ public struct MovieDetailSheet: View {
                         }
 
                         // Play & Streamlined Actions
+                        dualRatingCard(meta)
+
                         VStack(spacing: 8) {
                             HStack(spacing: 8) {
                                 Button {
@@ -1033,11 +1039,96 @@ public struct MovieDetailSheet: View {
         do {
             let res = try await client.getMovieComments(number: number, forceRefresh: forceRefresh)
             commentsData = res
+            if let sr = res.siteRating, sr > 0 {
+                metadata?.rating = sr
+                if let sc = res.siteRatingCount {
+                    metadata?.ratingCount = sc
+                }
+                if let num = metadata?.number ?? currentNumber {
+                    onRatingUpdated?(num, metadata?.userRating, sr, res.siteRatingCount)
+                }
+            }
             commentsError = res.error
         } catch {
             commentsError = error.localizedDescription
         }
         commentsLoading = false
+    }
+
+    @ViewBuilder
+    private func dualRatingCard(_ meta: MovieMetadata) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                if let sr = meta.rating, sr > 0 {
+                    HStack(spacing: 4) {
+                        Image(systemName: "globe")
+                        Text("站外 ★ \(String(format: "%.2f", sr))")
+                        if let cnt = meta.ratingCount, cnt > 0 {
+                            Text("(\(cnt)人)")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.caption.bold())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+                    .foregroundStyle(.orange)
+                } else {
+                    Label("暂无站外评分", systemImage: "globe")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let ur = meta.userRating, ur > 0 {
+                    Button("清除") {
+                        Task { await saveMovieRating(nil, for: meta) }
+                    }
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                    .disabled(ratingSaving)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Text("我的评分")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                ForEach(1...5, id: \.self) { star in
+                    let active = (meta.userRating ?? 0) >= Double(star)
+                    Button {
+                        let nextVal: Double? = (meta.userRating == Double(star)) ? nil : Double(star)
+                        Task { await saveMovieRating(nextVal, for: meta) }
+                    } label: {
+                        Image(systemName: active ? "star.fill" : "star")
+                            .font(.body)
+                            .foregroundStyle(active ? Color.orange : Color.secondary.opacity(0.5))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(ratingSaving)
+                }
+                if let ur = meta.userRating, ur > 0 {
+                    Text(String(format: "%.1f", ur))
+                        .font(.caption.bold())
+                        .foregroundStyle(.orange)
+                }
+                Spacer()
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.18), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func saveMovieRating(_ rating: Double?, for meta: MovieMetadata) async {
+        guard let client = appModel.apiClient, !ratingSaving else { return }
+        ratingSaving = true
+        defer { ratingSaving = false }
+        do {
+            let res = try await client.setEntityRating(entityType: "movie", entityId: meta.number, rating: rating)
+            metadata?.userRating = res.rating
+            onRatingUpdated?(meta.number, res.rating, metadata?.rating, metadata?.ratingCount)
+        } catch {
+            copyToast = "评分保存失败：\(error.localizedDescription)"
+        }
     }
 
     private func translateTitle(for meta: MovieMetadata, manual: String?) async {

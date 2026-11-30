@@ -217,6 +217,12 @@ public struct MovieCommentItem: Codable, Identifiable, Hashable {
     public let text: String
 }
 
+public struct EntityRatingResult: Codable {
+    public let entityType: String
+    public let entityId: String
+    public let rating: Double?
+}
+
 public struct MovieCommentsResult: Codable, Hashable {
     public let number: String
     public let videoUrl: String
@@ -226,6 +232,8 @@ public struct MovieCommentsResult: Codable, Hashable {
     public let geoBlocked: Bool
     public let cached: Bool
     public let error: String?
+    public let siteRating: Double?
+    public let siteRatingCount: Int?
 }
 
 public struct MovieTranslateConfig: Codable, Hashable {

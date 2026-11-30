@@ -195,6 +195,13 @@ public struct MovieLibraryView: View {
                             mode = .movies
                             selectedMaker = makerName
                             resetAndLoad()
+                        },
+                        onRatingUpdated: { num, userRating, siteRating, siteCount in
+                            if let idx = pageItems.firstIndex(where: { $0.number == num }) {
+                                pageItems[idx].userRating = userRating
+                                if let siteRating { pageItems[idx].rating = siteRating }
+                                if let siteCount { pageItems[idx].ratingCount = siteCount }
+                            }
                         }
                     )
                     .environmentObject(model)
@@ -556,6 +563,8 @@ public struct MovieLibraryView: View {
         switch sort {
         case "release_date_desc": return "发行最新"
         case "release_date_asc": return "发行最早"
+        case "user_rating_desc": return "我的评分"
+        case "rating_desc": return "站外评分"
         case "updated_at_desc": return "入库最新"
         case "updated_at_asc": return "入库最早"
         case "number": return "番号 A-Z"
@@ -570,6 +579,9 @@ public struct MovieLibraryView: View {
                 Menu {
                     Button("发行日期：最新优先") { sort = "release_date_desc" }
                     Button("发行日期：最早优先") { sort = "release_date_asc" }
+                    Divider()
+                    Button("我的评分：最高") { sort = "user_rating_desc" }
+                    Button("站外评分：最高") { sort = "rating_desc" }
                     Divider()
                     Button("刮削入库：最新优先") { sort = "updated_at_desc" }
                     Button("刮削入库：最早优先") { sort = "updated_at_asc" }
@@ -745,6 +757,8 @@ public struct MovieLibraryView: View {
                             let opts: [(String, String)] = [
                                 ("release_date_desc", "发行日期：最新"),
                                 ("release_date_asc", "发行日期：最早"),
+                                ("user_rating_desc", "我的评分：最高"),
+                                ("rating_desc", "站外评分：最高"),
                                 ("updated_at_desc", "入库时间：最新"),
                                 ("updated_at_asc", "入库时间：最早"),
                                 ("number", "番号：A - Z"),
@@ -1032,6 +1046,25 @@ public struct MovieLibraryView: View {
                         .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 4))
                         .foregroundStyle(.white)
                         .padding(6)
+                }
+                .overlay(alignment: .bottomLeading) {
+                    if let ur = movie.userRating, ur > 0 {
+                        Text("★ 我的 \(String(format: "%.1f", ur))")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.9), in: RoundedRectangle(cornerRadius: 4))
+                            .foregroundStyle(.white)
+                            .padding(6)
+                    } else if let sr = movie.rating, sr > 0 {
+                        Text("★ \(String(format: "%.2f", sr))")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 4))
+                            .foregroundStyle(.yellow)
+                            .padding(6)
+                    }
                 }
                 .aspectRatio(3 / 2, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))

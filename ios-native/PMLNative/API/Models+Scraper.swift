@@ -19,6 +19,9 @@ public struct MovieMetadata: Codable, Identifiable, Hashable {
     public let source: String
     public let updatedAt: Int64
     public let translatedTitle: String?
+    public var rating: Double?
+    public var ratingCount: Int?
+    public var userRating: Double?
 
     public init(
         number: String,
@@ -37,7 +40,10 @@ public struct MovieMetadata: Codable, Identifiable, Hashable {
         tags: [String] = [],
         source: String = "javdb",
         updatedAt: Int64 = 0,
-        translatedTitle: String? = nil
+        translatedTitle: String? = nil,
+        rating: Double? = nil,
+        ratingCount: Int? = nil,
+        userRating: Double? = nil
     ) {
         self.number = number
         self.assetId = assetId
@@ -56,6 +62,9 @@ public struct MovieMetadata: Codable, Identifiable, Hashable {
         self.source = source
         self.updatedAt = updatedAt
         self.translatedTitle = translatedTitle
+        self.rating = rating
+        self.ratingCount = ratingCount
+        self.userRating = userRating
     }
 }
 

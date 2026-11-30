@@ -63,6 +63,7 @@ struct ComicLibraryView: View {
 
     @State private var selectedWork: ComicWorkItem?
     @State private var workDetail: ComicWorkDetail?
+    @State private var comicRatingSaving = false
     @State private var coverPickerWork: ComicWorkItem?
     @State private var volumeOrderDesc = false
     @State private var comicTarget: ComicArchiveTarget?
@@ -382,6 +383,36 @@ struct ComicLibraryView: View {
                                                 .padding(5)
                                         }
 
+                                        if let ur = work.userRating, ur > 0 {
+                                            VStack {
+                                                HStack {
+                                                    Text("★ 我的 \(String(format: "%.1f", ur))")
+                                                        .font(.system(size: 9, weight: .bold))
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 2)
+                                                        .background(Color.orange.opacity(0.9), in: RoundedRectangle(cornerRadius: 4))
+                                                        .foregroundStyle(.white)
+                                                        .padding(5)
+                                                    Spacer()
+                                                }
+                                                Spacer()
+                                            }
+                                        } else if let sr = work.rating, sr > 0 {
+                                            VStack {
+                                                HStack {
+                                                    Text("★ \(String(format: "%.1f", sr))")
+                                                        .font(.system(size: 9, weight: .bold))
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 2)
+                                                        .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 4))
+                                                        .foregroundStyle(.yellow)
+                                                        .padding(5)
+                                                    Spacer()
+                                                }
+                                                Spacer()
+                                            }
+                                        }
+
                                         if let st = work.readStatus, st != "unread" {
                                             VStack {
                                                 Spacer()
@@ -678,13 +709,48 @@ struct ComicLibraryView: View {
                                     .foregroundStyle(.secondary)
                             }
                             if let rating = workDetail?.work.rating ?? work.rating {
-                                Text("★ \(String(format: "%.1f", rating)) · \((workDetail?.work.source ?? work.source) == "ehentai" ? "E-Hentai" : "Bangumi")")
+                                Text("站外 ★ \(String(format: "%.1f", rating)) · \((workDetail?.work.source ?? work.source) == "ehentai" ? "E-Hentai" : "Bangumi")")
                                     .font(.caption2.bold())
                                     .foregroundStyle(.orange)
                             }
                         }
                     }
                     .padding(.vertical, 4)
+
+                    HStack(spacing: 6) {
+                        let curRating = displayWork.userRating
+                        Text("我的评分")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        ForEach(1...5, id: \.self) { star in
+                            let active = (curRating ?? 0) >= Double(star)
+                            Button {
+                                let nextVal: Double? = (curRating == Double(star)) ? nil : Double(star)
+                                Task { await rateComic(workId: displayWork.id, rating: nextVal) }
+                            } label: {
+                                Image(systemName: active ? "star.fill" : "star")
+                                    .font(.body)
+                                    .foregroundStyle(active ? Color.orange : Color.secondary.opacity(0.5))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(comicRatingSaving)
+                        }
+                        if let ur = curRating, ur > 0 {
+                            Text(String(format: "%.1f", ur))
+                                .font(.caption.bold())
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button("清除") {
+                                Task { await rateComic(workId: displayWork.id, rating: nil) }
+                            }
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
+                            .disabled(comicRatingSaving)
+                        } else {
+                            Spacer()
+                        }
+                    }
+                    .padding(.vertical, 2)
 
                     // 独立整行操作栏（彻底避免在封面右侧窄列里挤压换行）
                     HStack(spacing: 8) {
@@ -1049,6 +1115,8 @@ struct ComicLibraryView: View {
     private func sortLabel(_ raw: String) -> String {
         switch raw {
         case "recent_read": return "最近阅读"
+        case "user_rating_desc": return "我的评分"
+        case "rating_desc": return "站外评分"
         case "published_desc": return "最新出版"
         case "volumes_desc": return "卷数最多"
         case "title_asc": return "书名 A-Z"
@@ -1067,6 +1135,8 @@ struct ComicLibraryView: View {
                     )) {
                         Text("最新入库").tag("")
                         Text("最近阅读").tag("recent_read")
+                        Text("我的评分最高").tag("user_rating_desc")
+                        Text("站外评分最高").tag("rating_desc")
                         Text("最新出版").tag("published_desc")
                         Text("卷数最多").tag("volumes_desc")
                         Text("书名 A-Z").tag("title_asc")
@@ -1267,6 +1337,29 @@ struct ComicLibraryView: View {
                     break
                 }
             }
+        }
+    }
+
+    private func rateComic(workId: String, rating: Double?) async {
+        guard let client = model.apiClient, !comicRatingSaving else { return }
+        comicRatingSaving = true
+        defer { comicRatingSaving = false }
+        do {
+            let res = try await client.setEntityRating(entityType: "comic", entityId: workId, rating: rating)
+            if let idx = items.firstIndex(where: { $0.id == workId }) {
+                items[idx].userRating = res.rating
+            }
+            if let idx = continueReading.firstIndex(where: { $0.id == workId }) {
+                continueReading[idx].userRating = res.rating
+            }
+            if workDetail?.work.id == workId {
+                workDetail?.work.userRating = res.rating
+            }
+            if selectedWork?.id == workId {
+                selectedWork?.userRating = res.rating
+            }
+        } catch {
+            dataFeedback = "评分失败：\(error.localizedDescription)"
         }
     }
 

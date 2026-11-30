@@ -1077,6 +1077,10 @@ pub struct MovieCommentsResult {
     pub geo_blocked: bool,
     pub cached: bool,
     pub error: Option<String>,
+    #[serde(default)]
+    pub site_rating: Option<f64>,
+    #[serde(default)]
+    pub site_rating_count: Option<i32>,
 }
 
 static JAVDB_COMMENTS_CACHE: OnceLock<Mutex<HashMap<String, (i64, MovieCommentsResult)>>> = OnceLock::new();
@@ -1218,6 +1222,8 @@ pub async fn fetch_javdb_comments(number: &str, force_refresh: bool) -> Result<M
     let hosts = javdb_hosts();
     let mut active_host: Option<String> = None;
     let mut video_href: Option<String> = None;
+    let mut card_site_rating: Option<f64> = None;
+    let mut card_site_rating_count: Option<i32> = None;
     let mut saw_geo_block = false;
     let mut last_err = String::new();
 
@@ -1241,12 +1247,15 @@ pub async fn fetch_javdb_comments(number: &str, force_refresh: bool) -> Result<M
                     active_host = Some(host.clone());
                     for seg in html.split("href=\"/v/").skip(1) {
                         let Some((id_part, after)) = seg.split_once('"') else { continue; };
-                        let snippet = prefix_utf8(after, 600);
+                        let snippet = prefix_utf8(after, 800);
                         let snippet_upper = snippet.to_ascii_uppercase();
                         let cand_upper = cand.to_ascii_uppercase();
                         if snippet_upper.contains(&cand_upper)
                             || snippet_upper.contains(&cand_upper.replace('-', ""))
                         {
+                            let (sr, sc) = crate::jav_scraper::parse_javdb_rating_from_html(snippet);
+                            card_site_rating = sr;
+                            card_site_rating_count = sc;
                             video_href = Some(format!("/v/{id_part}"));
                             break 'host_loop;
                         }
@@ -1278,6 +1287,8 @@ pub async fn fetch_javdb_comments(number: &str, force_refresh: bool) -> Result<M
             } else {
                 "无法连接 JavDB".to_string()
             }),
+            site_rating: None,
+            site_rating_count: None,
         });
     }
 
@@ -1291,6 +1302,8 @@ pub async fn fetch_javdb_comments(number: &str, force_refresh: bool) -> Result<M
             geo_blocked: false,
             cached: false,
             error: None,
+            site_rating: None,
+            site_rating_count: None,
         };
         if let Ok(mut guard) = cache.lock() {
             guard.insert(clean_num, (now, res.clone()));
@@ -1304,6 +1317,8 @@ pub async fn fetch_javdb_comments(number: &str, force_refresh: bool) -> Result<M
 
     let mut items = Vec::new();
     let mut total: Option<usize> = None;
+    let mut site_rating = card_site_rating;
+    let mut site_rating_count = card_site_rating_count;
 
     if let Ok(resp) = client
         .get(&reviews_url)
@@ -1332,6 +1347,13 @@ pub async fn fetch_javdb_comments(number: &str, force_refresh: bool) -> Result<M
         if vresp.status().is_success() {
             let vhtml = vresp.text().await.unwrap_or_default();
             if !is_javdb_blocked_page(&vhtml) {
+                let (dr, dc) = crate::jav_scraper::parse_javdb_rating_from_html(&vhtml);
+                if dr.is_some() {
+                    site_rating = dr;
+                    if dc.is_some() {
+                        site_rating_count = dc;
+                    }
+                }
                 for marker in ["評論 (", "评论 (", "Reviews (", "評論（", "评论（"] {
                     if let Some((_, rest)) = vhtml.split_once(marker) {
                         let num_str: String = rest.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -1357,6 +1379,8 @@ pub async fn fetch_javdb_comments(number: &str, force_refresh: bool) -> Result<M
         geo_blocked: false,
         cached: false,
         error: None,
+        site_rating,
+        site_rating_count,
     };
     if let Ok(mut guard) = cache.lock() {
         guard.insert(clean_num, (now, result.clone()));
