@@ -1,6 +1,13 @@
 import SwiftUI
 import AVKit
 
+private struct TelegramOfflineCategoryRequest: Identifiable {
+    let id = UUID()
+    let urls: [String]
+    let title: String?
+    let isBatch: Bool
+}
+
 /// Telegram 订阅流视图：
 /// 专为 iOS 打造的纯净媒体消费中心，只显示用户在 Web/App 端订阅的精选频道。
 /// 具备自动防广告过滤、相册合集聚合展示、评论区资源穿透与手势视频播放器联动。
@@ -60,6 +67,7 @@ struct TelegramFeedView: View {
         }
         return []
     }()
+    @State private var offlineCategoryRequest: TelegramOfflineCategoryRequest?
 
     // 播放器状态
     @State private var activeVideoTarget: VideoTarget?
@@ -168,6 +176,20 @@ struct TelegramFeedView: View {
         }
         .sheet(isPresented: $showChannelFilterSheet) {
             channelFilterSheet
+        }
+        .sheet(item: $offlineCategoryRequest) { request in
+            OfflineCategoryPickerSheet(
+                title: request.isBatch ? "选择批量离线分类" : "选择离线分类",
+                count: request.urls.count
+            ) { option in
+                Task {
+                    if request.isBatch {
+                        await submitOfflineBatch(urls: request.urls, category: option.rawValue)
+                    } else if let url = request.urls.first {
+                        await submitOffline(url: url, title: request.title, category: option.rawValue)
+                    }
+                }
+            }
         }
         .task {
             await offlineStore.ensureLoaded(client: model.apiClient)
@@ -494,15 +516,11 @@ struct TelegramFeedView: View {
                             let isOff = offlineStore.isOfflined(lk.url)
                             Button {
                                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                Task {
-                                    guard let client = model.apiClient else { return }
-                                    do {
-                                        let task = try await offlineStore.submit(client: client, magnet: lk.url, title: lk.name)
-                                        triggerToast("☁️ 已提交离线：\(task.targetDir)")
-                                    } catch {
-                                        triggerToast("❌ 离线失败：\(error.localizedDescription)")
-                                    }
-                                }
+                                offlineCategoryRequest = TelegramOfflineCategoryRequest(
+                                    urls: [lk.url],
+                                    title: lk.name,
+                                    isBatch: false
+                                )
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: isOff ? "checkmark.icloud.fill" : "icloud.and.arrow.down")
@@ -1489,36 +1507,58 @@ struct TelegramFeedView: View {
         triggerToast("✓ 已批量多行复制 \(urlsToCopy.count) 条下载链接")
     }
 
-    private func batchOfflineSelectedLinks() async {
+    private func requestBatchOfflineCategory() {
         guard !selectedDownloadMsgIds.isEmpty else {
             triggerToast("请先勾选需要投送离线的资源项")
             return
         }
-        guard let client = model.apiClient else { return }
-        var urlsToSubmit: [String] = []
-        for msg in downloadableMessages where selectedDownloadMsgIds.contains(msg.id) {
-            for lk in extractOfflineLinks(from: msg) where OfflineHistoryStore.canSubmitOffline(lk.url, linkType: lk.type) {
-                urlsToSubmit.append(lk.url)
-            }
-        }
-        guard !urlsToSubmit.isEmpty else {
+        let urls = downloadableMessages
+            .filter { selectedDownloadMsgIds.contains($0.id) }
+            .flatMap { extractOfflineLinks(from: $0) }
+            .filter { OfflineHistoryStore.canSubmitOffline($0.url, linkType: $0.type) }
+            .map { $0.url }
+        guard !urls.isEmpty else {
             triggerToast("所选项中无可离线链接（如 magnet/ed2k/thunder）")
             return
         }
+        offlineCategoryRequest = TelegramOfflineCategoryRequest(urls: urls, title: nil, isBatch: true)
+    }
+
+    private func submitOffline(url: String, title: String?, category: String) async {
+        guard let client = model.apiClient else { return }
         do {
-            let summary = try await offlineStore.submitBatch(client: client, rawUrls: urlsToSubmit)
-            if summary.succeeded > 0 {
-                triggerToast("☁️ 批量离线：成功 \(summary.succeeded) 条，跳过 \(summary.skipped) 条已离线\(summary.failed > 0 ? "，失败 \(summary.failed) 条" : "")")
-            } else if summary.skipped > 0 && summary.failed == 0 {
-                triggerToast("✓ 所选 \(summary.skipped) 条链接均已离线过")
-            } else {
-                triggerToast("❌ 批量离线失败 \(summary.failed) 条")
-            }
+            let task = try await offlineStore.submit(
+                client: client,
+                magnet: url,
+                title: title,
+                category: category
+            )
+            triggerToast("☁️ 已提交离线：" + task.targetDir)
         } catch {
-            triggerToast("❌ 批量离线失败：\(error.localizedDescription)")
+            triggerToast("❌ 离线失败：" + error.localizedDescription)
         }
     }
 
+    private func submitOfflineBatch(urls: [String], category: String) async {
+        guard let client = model.apiClient else { return }
+        do {
+            let summary = try await offlineStore.submitBatch(
+                client: client,
+                rawUrls: urls,
+                category: category
+            )
+            if summary.succeeded > 0 {
+                let failure = summary.failed > 0 ? "，失败 " + String(summary.failed) + " 条" : ""
+                triggerToast("☁️ 批量离线：成功 " + String(summary.succeeded) + " 条，跳过 " + String(summary.skipped) + " 条" + failure)
+            } else if summary.skipped > 0 && summary.failed == 0 {
+                triggerToast("✅ 所选链接均已离线过")
+            } else {
+                triggerToast("❌ 批量离线失败 " + String(summary.failed) + " 条")
+            }
+        } catch {
+            triggerToast("❌ 批量离线失败：" + error.localizedDescription)
+        }
+    }
     private func getMessageFirstLine(_ text: String?) -> String {
         guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
             return "未命名资源"
@@ -1613,7 +1653,7 @@ struct TelegramFeedView: View {
                     .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
 
                 Button {
-                    Task { await batchOfflineSelectedLinks() }
+                    requestBatchOfflineCategory()
                 } label: {
                     HStack(spacing: 4) {
                         if offlineStore.batchBusy {
@@ -1877,15 +1917,11 @@ struct TelegramFeedView: View {
                                 if OfflineHistoryStore.canSubmitOffline(lk.url, linkType: lk.type) {
                                     let isOff = offlineStore.isOfflined(lk.url)
                                     Button {
-                                        Task {
-                                            guard let client = model.apiClient else { return }
-                                            do {
-                                                let task = try await offlineStore.submit(client: client, magnet: lk.url, title: firstLineTitle)
-                                                triggerToast("☁️ 已离线至 \(task.targetDir)")
-                                            } catch {
-                                                triggerToast("❌ 离线失败：\(error.localizedDescription)")
-                                            }
-                                        }
+                                        offlineCategoryRequest = TelegramOfflineCategoryRequest(
+                                            urls: [lk.url],
+                                            title: firstLineTitle,
+                                            isBatch: false
+                                        )
                                     } label: {
                                         Text(isOff ? "已离线" : "离线")
                                             .font(.caption2.bold())
@@ -1945,6 +1981,7 @@ struct TelegramCommentsSheet: View {
     @State private var offlineLinks: [TelegramNativeOfflineLink] = []
     @State private var parentTitle: String = ""
     @State private var errorText: String?
+    @State private var offlineCategoryRequest: TelegramOfflineCategoryRequest?
 
     var body: some View {
         NavigationStack {
@@ -2025,10 +2062,33 @@ struct TelegramCommentsSheet: View {
                     }
                 }
             }
+            .sheet(item: $offlineCategoryRequest) { request in
+                OfflineCategoryPickerSheet(title: "选择离线分类") { option in
+                    guard let url = request.urls.first else { return }
+                    Task {
+                        await submitOffline(url: url, title: request.title, category: option.rawValue)
+                    }
+                }
+            }
             .task {
                 await offlineStore.ensureLoaded(client: model.apiClient)
                 loadComments()
             }
+        }
+    }
+
+    private func submitOffline(url: String, title: String?, category: String) async {
+        guard let client = model.apiClient else { return }
+        do {
+            let task = try await offlineStore.submit(
+                client: client,
+                magnet: url,
+                title: title,
+                category: category
+            )
+            onToast("Offline submitted: " + task.targetDir)
+        } catch {
+            onToast("Offline failed: " + error.localizedDescription)
         }
     }
 
@@ -2093,15 +2153,11 @@ struct TelegramCommentsSheet: View {
                     let isOff = offlineStore.isOfflined(lk.url)
                     Button {
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        Task {
-                            guard let client = model.apiClient else { return }
-                            do {
-                                let task = try await offlineStore.submit(client: client, magnet: lk.url, title: lk.name)
-                                onToast("☁️ 已提交离线：\(task.targetDir)")
-                            } catch {
-                                onToast("❌ 离线失败：\(error.localizedDescription)")
-                            }
-                        }
+                        offlineCategoryRequest = TelegramOfflineCategoryRequest(
+                            urls: [lk.url],
+                            title: lk.name,
+                            isBatch: false
+                        )
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: isOff ? "checkmark.icloud.fill" : "icloud.and.arrow.down")

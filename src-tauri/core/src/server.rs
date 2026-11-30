@@ -25,8 +25,6 @@ use futures_util::StreamExt;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-#[cfg(feature = "tauri")]
-use tauri::Manager;
 use crate::four_domains;
 use crate::telegram_public;
 use crate::AppHandle;
@@ -341,57 +339,25 @@ pub fn start_on_loopback(app: AppHandle, port: u16) -> Result<u16, String> {
     };
     let state = ServerState { app, auth };
 
-    // 纯 Rust（iOS）模式：直接在当前 tokio 运行时里绑定，
-    // 避免 std -> tokio 转换在非运行时上下文里失败。
-    #[cfg(not(feature = "tauri"))]
-    {
-        let runtime = crate::rt::runtime();
-        let listener = runtime
-            .block_on(async move { tokio::net::TcpListener::bind(("127.0.0.1", port)).await })
-            .map_err(|error| {
-                let message = format!("本地 API 端口绑定失败：{error}");
-                record_server_error(&message);
-                message
-            })?;
-        let bound_port = listener
-            .local_addr()
-            .map(|address| address.port())
-            .map_err(|error| format!("本地 API 端口读取失败：{error}"))?;
-        crate::rt::spawn(async move {
-            let router = build_router(state, static_dir);
-            if let Err(error) = axum::serve(listener, router).await {
-                record_server_error(&format!("本地 API 服务停止：{error}"));
-            }
-        });
-        return Ok(bound_port);
-    }
-
-    #[cfg(feature = "tauri")]
-    {
-        let std_listener = std::net::TcpListener::bind(("127.0.0.1", port))
-            .map_err(|error| format!("本地 API 端口绑定失败：{error}"))?;
-        std_listener
-            .set_nonblocking(true)
-            .map_err(|error| format!("本地 API 端口设置失败：{error}"))?;
-        let bound_port = std_listener
-            .local_addr()
-            .map(|address| address.port())
-            .unwrap_or(port);
-        crate::rt::spawn(async move {
-            let listener = match tokio::net::TcpListener::from_std(std_listener) {
-                Ok(listener) => listener,
-                Err(error) => {
-                    record_server_error(&format!("本地 API 启动失败：{error}"));
-                    return;
-                }
-            };
-            let router = build_router(state, static_dir);
-            if let Err(error) = axum::serve(listener, router).await {
-                record_server_error(&format!("本地 API 服务停止：{error}"));
-            }
-        });
-        Ok(bound_port)
-    }
+    let runtime = crate::rt::runtime();
+    let listener = runtime
+        .block_on(async move { tokio::net::TcpListener::bind(("127.0.0.1", port)).await })
+        .map_err(|error| {
+            let message = format!("本地 API 端口绑定失败：{error}");
+            record_server_error(&message);
+            message
+        })?;
+    let bound_port = listener
+        .local_addr()
+        .map(|address| address.port())
+        .map_err(|error| format!("本地 API 端口读取失败：{error}"))?;
+    crate::rt::spawn(async move {
+        let router = build_router(state, static_dir);
+        if let Err(error) = axum::serve(listener, router).await {
+            record_server_error(&format!("本地 API 服务停止：{error}"));
+        }
+    });
+    Ok(bound_port)
 }
 
 static LAST_SERVER_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -2865,23 +2831,6 @@ async fn dispatch_command(
         "list_library_roots" => {
             let app = app.clone();
             blocking_result_response(move || media_library::list_library_roots(app)).await
-        }
-        "list_library_nodes" => {
-            let args: RootIdRequest = match parse_args(&payload) {
-                Ok(value) => value,
-                Err(error) => return error,
-            };
-            let parent_path = payload
-                .get("parentPath")
-                .and_then(Value::as_str)
-                .unwrap_or("/");
-            let app = app.clone();
-            let root_id = args.root_id;
-            let parent_path = parent_path.to_owned();
-            blocking_result_response(move || {
-                media_library::list_library_nodes(app, root_id, parent_path)
-            })
-            .await
         }
         "add_library_root" => {
             let args: RootRequest = match parse_args(&payload) {

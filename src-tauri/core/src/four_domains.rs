@@ -7,9 +7,9 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Mutex as StdMutex, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -257,29 +257,12 @@ fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
         fs::create_dir_all(&path).map_err(|error| format!("无法创建数据目录：{error}"))?;
         return Ok(path);
     }
-    #[cfg(feature = "tauri")]
-    {
-        use tauri::Manager;
-        let path = app
-            .path()
-            .app_data_dir()
-            .map_err(|error| format!("无法获取应用数据目录：{error}"))?;
-        fs::create_dir_all(&path).map_err(|error| format!("无法创建数据目录：{error}"))?;
-        return Ok(path);
-    }
-    #[cfg(not(feature = "tauri"))]
-    {
-        let path = app
-            .path()
-            .app_data_dir()
-            .map_err(|error| format!("无法获取应用数据目录：{error}"))?;
-        fs::create_dir_all(&path).map_err(|error| format!("无法创建数据目录：{error}"))?;
-        Ok(path)
-    }
-}
-
-pub(crate) fn legacy_path(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(data_dir(app)?.join("personal-media-library.sqlite3"))
+    let path = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("无法获取应用数据目录：{error}"))?;
+    fs::create_dir_all(&path).map_err(|error| format!("无法创建数据目录：{error}"))?;
+    Ok(path)
 }
 
 pub(crate) fn v2_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -542,176 +525,9 @@ pub(crate) fn ensure_v2(app: &AppHandle) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
 
     crate::v2_state::ensure_state_schema(&mut connection).map_err(|error| error.to_string())?;
-    ensure_domain_roots(&connection, app)?;
     crate::library_modules::ensure_module_schema(&connection)?;
-    if !migration_done(&connection)? {
-        migrate_vault(&connection, app)?;
-    }
-    crate::v2_import::migrate(&connection, app)?;
 
     guard.insert(path);
-    Ok(())
-}
-
-fn migration_done(connection: &Connection) -> Result<bool, String> {
-    connection
-        .query_row(
-            "SELECT value FROM schema_meta WHERE key='vault_migrated'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map(|value| value.as_deref() == Some("1"))
-        .map_err(|error| error.to_string())
-}
-
-fn ensure_domain_roots(connection: &Connection, app: &AppHandle) -> Result<(), String> {
-    let initialized = connection.query_row(
-        "SELECT 1 FROM schema_meta WHERE key='domain_roots_initialized'", [], |_| Ok(true))
-        .optional().map_err(|error| error.to_string())?.unwrap_or(false);
-    if initialized { return Ok(()); }
-    let legacy = legacy_path(app)?;
-    if !legacy.exists() {
-        return Ok(());
-    }
-    let legacy_conn = Connection::open_with_flags(&legacy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|error| format!("旧数据库打开失败：{error}"))?;
-    let mut roots = Vec::new();
-    if let Ok(mut statement) = legacy_conn.prepare("SELECT id, kind, remote_path FROM library_roots") {
-        if let Ok(rows) = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        }) {
-            for row in rows.flatten() {
-                roots.push(row);
-            }
-        }
-    }
-    let mut settings = HashMap::new();
-    if let Ok(mut statement) = legacy_conn.prepare("SELECT key, value FROM settings") {
-        if let Ok(rows) = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        }) {
-            for row in rows.flatten() {
-                settings.insert(row.0, row.1);
-            }
-        }
-    }
-    let configured = |key: &str| settings.get(key).map(|value| value.trim_end_matches('/').to_owned());
-    let recent = configured("dir_recent");
-    let pending = configured("dir_pending");
-    let _vault = configured("dir_vault");
-    let comics = configured("dir_comics");
-
-    let mut chosen: HashMap<&str, (String, String)> = HashMap::new();
-    for (id, kind, path) in &roots {
-        let normalized = path.trim_end_matches('/');
-        let domain = if kind == "comics"
-            || comics.as_deref() == Some(normalized)
-            || normalized.contains("漫画")
-        {
-            "comics"
-        } else if recent.as_deref() == Some(normalized) || normalized.contains("云下载") {
-            "recent"
-        } else if pending.as_deref() == Some(normalized)
-            || normalized.contains("暂存")
-            || normalized.contains("未分类")
-        {
-            "pending"
-        } else {
-            "vault"
-        };
-        chosen.entry(domain).or_insert((id.clone(), path.clone()));
-    }
-    // Fallbacks for a fresh/partial legacy database.
-    for (domain, path) in [
-        ("recent", "/115open/云下载"),
-        ("pending", "/115open/暂存文件/{未分类}"),
-        ("vault", "/115open/文件"),
-        ("comics", "/115open/漫画"),
-    ] {
-        if !chosen.contains_key(domain) {
-            if let Some((id, _, _)) = roots
-                .iter()
-                .find(|(_, _, p)| p.trim_end_matches('/') == path)
-            {
-                chosen.insert(domain, (id.clone(), path.to_owned()));
-            }
-        }
-    }
-    for (domain, (root_id, remote_path)) in chosen {
-        connection
-            .execute(
-                "INSERT INTO domain_roots(domain, root_id, remote_path, updated_at)
-                 VALUES(?1, ?2, ?3, ?4)
-                 ON CONFLICT(domain) DO NOTHING",
-                params![domain, root_id, remote_path, now()],
-            )
-            .map_err(|error| format!("域根目录写入失败：{error}"))?;
-    }
-    connection.execute("INSERT OR IGNORE INTO schema_meta(key,value) VALUES('domain_roots_initialized','1')", []).map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-fn migrate_vault(connection: &Connection, app: &AppHandle) -> Result<(), String> {
-    let legacy = legacy_path(app)?;
-    if !legacy.exists() {
-        connection
-            .execute(
-                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('vault_migrated','1')",
-                [],
-            )
-            .map_err(|error| error.to_string())?;
-        return Ok(());
-    }
-    // Consistent snapshot before touching the legacy database.
-    let backup = data_dir(app)?.join("personal-media-library-v1-fourdomain-backup.sqlite3");
-    if !backup.exists() {
-        if let Ok(legacy_conn) = Connection::open_with_flags(&legacy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            let _ = legacy_conn.execute(
-                "VACUUM INTO ?1",
-                params![backup.to_string_lossy().to_string()],
-            );
-        }
-    }
-
-    let mut legacy_uri = url::Url::from_file_path(&legacy)
-        .map_err(|_| "旧数据库路径无法转换为只读 URI".to_string())?;
-    legacy_uri.query_pairs_mut().append_pair("mode", "ro");
-    connection
-        .execute(
-            "ATTACH DATABASE ?1 AS legacy",
-            params![legacy_uri.as_str()],
-        )
-        .map_err(|error| format!("挂载旧数据库失败：{error}"))?;
-
-    let result = (|| -> Result<(), String> {
-        connection
-            .execute_batch(
-                "INSERT OR IGNORE INTO authors(id,name,aliases_json,avatar_asset_id,banner_asset_id,origin,created_at)
-                 SELECT id,name,aliases_json,avatar_asset_id,banner_asset_id,origin,created_at FROM legacy.authors;
-                 INSERT OR IGNORE INTO categories(id,name,parent_id,origin,created_at)
-                 SELECT id,name,parent_id,origin,created_at FROM legacy.categories;
-                 INSERT OR IGNORE INTO collections(id,root_id,author_id,name,anchor_path,parent_id,origin,created_at)
-                 SELECT id,root_id,author_id,name,anchor_path,parent_id,origin,created_at FROM legacy.collections;",
-            )
-            .map_err(|error| format!("迁移作者/分类/合集失败：{error}"))?;
-
-        Ok(())
-    })();
-
-    let detach = connection.execute("DETACH DATABASE legacy", []);
-    let _ = detach;
-    result?;
-    connection
-        .execute(
-            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('vault_migrated','1')",
-            [],
-        )
-        .map_err(|error| error.to_string())?;
     Ok(())
 }
 

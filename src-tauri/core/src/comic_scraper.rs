@@ -6,8 +6,6 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::{comic_library, four_domains, media_library, AppHandle, State};
-#[cfg(feature = "tauri")]
-use tauri::Manager;
 
 fn now() -> i64 {
     SystemTime::now()

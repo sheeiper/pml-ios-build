@@ -97,13 +97,19 @@ final class OfflineHistoryStore: ObservableObject {
         client: PMLAPIClient,
         magnet: String,
         title: String? = nil,
-        targetDir: String? = nil
+        targetDir: String? = nil,
+        category: String? = nil
     ) async throws -> OfflineDownloadTask {
         let clean = Self.cleanURL(magnet)
         let key = clean.lowercased()
         busyKey = key
         defer { busyKey = "" }
-        let task = try await client.submitOfflineMagnet(magnet: clean, title: title, targetDir: targetDir)
+        let task = try await client.submitOfflineMagnet(
+            magnet: clean,
+            title: title,
+            targetDir: targetDir,
+            category: category
+        )
         markOfflined(magnet: clean, infoHash: task.infoHash)
         return task
     }
@@ -111,7 +117,8 @@ final class OfflineHistoryStore: ObservableObject {
     func submitBatch(
         client: PMLAPIClient,
         rawUrls: [String],
-        targetDir: String? = nil
+        targetDir: String? = nil,
+        category: String? = nil
     ) async throws -> BatchOfflineSummary {
         var seen: Set<String> = []
         var cleanList: [String] = []
@@ -140,7 +147,8 @@ final class OfflineHistoryStore: ObservableObject {
             let chunk = Array(toSubmit[idx..<end])
             let res = try await client.submitOfflineMagnetsBatch(
                 urlsText: chunk.joined(separator: "\n"),
-                targetDir: targetDir
+                targetDir: targetDir,
+                category: category
             )
             succeeded += res.succeeded
             failed += res.failed

@@ -77,6 +77,11 @@ struct ComicLibraryView: View {
     @State private var sourceQuery = ""
     @State private var sourceLoading = false
     @State private var sourceCandidates: [ComicExternalCandidate] = []
+    @State private var translatingTitles = false
+    @State private var translationMessage = ""
+    @State private var showEditTitleAlert = false
+    @State private var editTranslatedTitle = ""
+    @State private var editTitleWork: ComicWorkItem?
 
     private let columns = [
         GridItem(.flexible(), spacing: 10),
@@ -131,6 +136,19 @@ struct ComicLibraryView: View {
                         Image(systemName: activeFilterCount > 0 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                     }
                     .accessibilityLabel("筛选与排序")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await translateCurrentPage() }
+                    } label: {
+                        if translatingTitles {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "character.book.closed")
+                        }
+                    }
+                    .accessibilityLabel("翻译本页")
+                    .disabled(translatingTitles || items.filter { $0.translatedTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false }.isEmpty)
                 }
             } else if tab == .online {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -233,7 +251,7 @@ struct ComicLibraryView: View {
                                                 .frame(height: 3)
                                                 .clipShape(RoundedRectangle(cornerRadius: 2))
                                             }
-                                            Text(cw.title)
+                                            Text(cw.displayTitle)
                                                 .font(.caption2.weight(.semibold))
                                                 .foregroundStyle(.primary)
                                                 .lineLimit(1)
@@ -380,7 +398,7 @@ struct ComicLibraryView: View {
                                         }
                                     }
 
-                                    Text(work.title)
+                                    Text(work.displayTitle)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.primary)
                                         .lineLimit(2)
@@ -425,6 +443,12 @@ struct ComicLibraryView: View {
 
                 if loadingMore {
                     ProgressView().frame(maxWidth: .infinity).padding()
+                }
+                if !translationMessage.isEmpty {
+                    Text(translationMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 14)
                 }
             }
             .padding(.vertical, 8)
@@ -588,6 +612,7 @@ struct ComicLibraryView: View {
     }
 
     private func comicDetailSheet(_ work: ComicWorkItem) -> some View {
+        let displayWork = workDetail?.work ?? work
         let vols = workDetail?.volumes ?? []
         let orderedVols = volumeOrderDesc ? Array(vols.reversed()) : vols
         let resumeVol: ComicVolumeItem? = {
@@ -615,7 +640,12 @@ struct ComicLibraryView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8))
 
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(work.title).font(.headline)
+                            Text(displayWork.displayTitle).font(.headline)
+                            if displayWork.displayTitle != displayWork.title {
+                                Text(displayWork.title)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                             if !work.authors.isEmpty {
                                 Text("作者：\(work.authors.joined(separator: " / "))")
                                     .font(.caption)
@@ -695,6 +725,22 @@ struct ComicLibraryView: View {
                                 .padding(.horizontal, 4)
                         }
                         .buttonStyle(.bordered)
+                        Button {
+                            Task { await translateTitle(for: displayWork) }
+                        } label: {
+                            Label("AI 翻译标题", systemImage: "character.book.closed")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        Button {
+                            editTitleWork = displayWork
+                            editTranslatedTitle = displayWork.translatedTitle ?? ""
+                            showEditTitleAlert = true
+                        } label: {
+                            Label("编辑译名", systemImage: "pencil")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
                     }
                     .padding(.vertical, 2)
                     if let summary = workDetail?.work.summary ?? work.summary, !summary.isEmpty {
@@ -755,6 +801,22 @@ struct ComicLibraryView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("关闭") { selectedWork = nil }
                 }
+            }
+            .alert("编辑译名", isPresented: $showEditTitleAlert) {
+                TextField("译名", text: $editTranslatedTitle)
+                Button("恢复原名", role: .destructive) {
+                    if let target = editTitleWork {
+                        Task { await clearTranslatedTitle(for: target) }
+                    }
+                }
+                Button("取消", role: .cancel) {}
+                Button("保存") {
+                    if let target = editTitleWork {
+                        Task { await saveTranslatedTitle(for: target, title: editTranslatedTitle) }
+                    }
+                }
+            } message: {
+                Text("留空后保存会使用原名")
             }
             .sheet(isPresented: $showSourceSheet) {
                 NavigationStack {
@@ -838,6 +900,78 @@ struct ComicLibraryView: View {
         .frame(maxWidth: .infinity)
     }
 
+    private func translateCurrentPage() async {
+        guard let client = model.apiClient, !translatingTitles else { return }
+        let pending = items.filter {
+            $0.translatedTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+        }.prefix(40)
+        guard !pending.isEmpty else {
+            translationMessage = "本页作品都已有译名"
+            return
+        }
+        translatingTitles = true
+        translationMessage = ""
+        defer { translatingTitles = false }
+        do {
+            let result = try await client.translateComicTitlesBatch(workIds: pending.map { $0.id })
+            await loadShelf(reset: true)
+            await loadContinueReading()
+            translationMessage = "已翻译 " + String(result.translatedCount) + " 部"
+        } catch {
+            translationMessage = "翻译失败：" + error.localizedDescription
+        }
+    }
+
+    private func translateTitle(for work: ComicWorkItem) async {
+        guard let client = model.apiClient, !translatingTitles else { return }
+        translatingTitles = true
+        translationMessage = ""
+        defer { translatingTitles = false }
+        do {
+            _ = try await client.translateComicTitle(workId: work.id)
+            await refreshTranslatedWork(work.id)
+            translationMessage = "标题已翻译"
+        } catch {
+            translationMessage = "翻译失败：" + error.localizedDescription
+        }
+    }
+
+    private func saveTranslatedTitle(for work: ComicWorkItem, title: String) async {
+        guard let client = model.apiClient else { return }
+        do {
+            _ = try await client.translateComicTitle(
+                workId: work.id,
+                manualTitle: title.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            await refreshTranslatedWork(work.id)
+            translationMessage = "译名已保存"
+        } catch {
+            translationMessage = "保存失败：" + error.localizedDescription
+        }
+    }
+
+    private func clearTranslatedTitle(for work: ComicWorkItem) async {
+        guard let client = model.apiClient else { return }
+        do {
+            _ = try await client.translateComicTitle(workId: work.id, clear: true)
+            await refreshTranslatedWork(work.id)
+            translationMessage = "已恢复原名"
+        } catch {
+            translationMessage = "恢复失败：" + error.localizedDescription
+        }
+    }
+
+    private func refreshTranslatedWork(_ workId: String) async {
+        await loadShelf(reset: true)
+        await loadContinueReading()
+        if selectedWork?.id == workId, let client = model.apiClient {
+            workDetail = try? await client.getComicWorkDetail(workId: workId)
+            if let updated = workDetail?.work {
+                selectedWork = updated
+                editTitleWork = updated
+            }
+        }
+    }
     private func openDetail(_ work: ComicWorkItem) {
         selectedWork = work
         workDetail = nil
@@ -883,7 +1017,11 @@ struct ComicLibraryView: View {
             }
             try? await Task.sleep(nanoseconds: 320_000_000)
             if vol.isArchive {
-                comicTarget = ComicArchiveTarget(id: vol.assetId, title: vol.fileName)
+                let readerTitle = items.first(where: { $0.id == workId })?.displayTitle
+                    ?? continueReading.first(where: { $0.id == workId })?.displayTitle
+                    ?? workDetail?.work.displayTitle
+                    ?? vol.fileName
+                comicTarget = ComicArchiveTarget(id: vol.assetId, title: readerTitle)
             } else if let folder = vol.folderPath {
                 let roots = (try? await model.apiClient?.libraryRoots()) ?? []
                 let root = roots.first(where: { $0.kind == "comics" })

@@ -394,6 +394,7 @@ struct AuthorProfileView: View {
     @State private var imageViewerContext: ImageViewerContext?
     @State private var comicTarget: ComicArchiveTarget?
     @State private var showEditSheet = false
+    @State private var showWorksFeed = true
 
     private let columns = [
         GridItem(.flexible(), spacing: 12),
@@ -451,6 +452,12 @@ struct AuthorProfileView: View {
                     }
                 }
 
+                Picker("视图模式", selection: $showWorksFeed) {
+                    Text("作品流").tag(true)
+                    Text("原始目录").tag(false)
+                }
+                .pickerStyle(.segmented)
+
                 if !toastText.isEmpty {
                     Text(toastText)
                         .font(.footnote)
@@ -463,7 +470,19 @@ struct AuthorProfileView: View {
                         .foregroundStyle(.red)
                 }
 
-                if loading && page == nil {
+                if showWorksFeed {
+                    SmartWorksFeedView(
+                        source: .creator(authorId: authorId, studio: selectedStudio),
+                        coverActionLabel: "设为头像",
+                        secondaryCoverActionLabel: "设为背景",
+                        onSetCover: { assetId in
+                            Task { await setAuthorImage(assetId: assetId, isBanner: false) }
+                        },
+                        onSetSecondaryCover: { assetId in
+                            Task { await setAuthorImage(assetId: assetId, isBanner: true) }
+                        }
+                    )
+                } else if loading && page == nil {
                     HStack(spacing: 10) {
                         ProgressView()
                         Text("加载作品目录…").foregroundStyle(.secondary)
@@ -510,6 +529,13 @@ struct AuthorProfileView: View {
                 }
                 .disabled(activeCreator == nil)
                 .accessibilityLabel("编辑创作者资料")
+
+                Button {
+                    showWorksFeed.toggle()
+                } label: {
+                    Image(systemName: showWorksFeed ? "folder" : "square.stack.3d.up")
+                }
+                .accessibilityLabel(showWorksFeed ? "切换到原始目录" : "切换到作品流")
             }
         }
         .sheet(isPresented: $showEditSheet) {

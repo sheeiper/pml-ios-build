@@ -3,6 +3,11 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
 
+    private enum OfflineDirectoryField: String, Identifiable {
+        case inboxPath, movieDir, comicDir, creatorPendingDir, galleryPendingDir, collectionPendingDir
+        var id: String { rawValue }
+    }
+
     @State private var cache: CacheStats?
     @State private var accel = AlistAccelConfig(
         enabled: false,
@@ -21,6 +26,15 @@ struct SettingsView: View {
     @State private var historyMessage = ""
     @State private var selfCheckMessage = ""
     @State private var checkingServer = false
+    @State private var offlineInboxPath = ""
+    @State private var offlineMovieDir = ""
+    @State private var offlineComicDir = ""
+    @State private var offlineCreatorPendingDir = ""
+    @State private var offlineGalleryPendingDir = ""
+    @State private var offlineCollectionPendingDir = ""
+    @State private var offlineMessage = ""
+    @State private var offlineConfigLoaded: OfflineDownloadConfig?
+    @State private var offlineFolderField: OfflineDirectoryField?
     @AppStorage("pml.privacy.shield") private var privacyShieldEnabled = true
 
     var body: some View {
@@ -67,6 +81,7 @@ struct SettingsView: View {
 
             accelSection
             translateSection
+            offlineDownloadSection
             cleanupSection
             cacheSection
             historySection
@@ -160,6 +175,8 @@ struct SettingsView: View {
 
     private var translateSection: some View {
         Section {
+            Text("影视 / 漫画通用")
+                .font(.subheadline.weight(.semibold))
             TextField("API 地址（留空默认智谱 GLM-4-Flash）", text: $translateConfig.endpoint)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -205,9 +222,80 @@ struct SettingsView: View {
                 Text(translateMessage).font(.caption).foregroundStyle(.secondary)
             }
         } header: {
-            Text("影片标题日译中引擎（可选）")
+            Text("影视 / 漫画通用翻译引擎（可选）")
         } footer: {
             Text("可填写 GLM / OpenAI 兼容接口密钥，留空则自动使用 Google → MyMemory 免费翻译。")
+        }
+    }
+
+    private var offlineDownloadSection: some View {
+        Section("离线下载位置与归档目录") {
+            offlinePathRow("离线下载收件箱", path: offlineInboxPath, field: .inboxPath)
+            offlinePathRow("影视归档目录", path: offlineMovieDir, field: .movieDir)
+            offlinePathRow("漫画归档目录", path: offlineComicDir, field: .comicDir)
+            offlinePathRow("创作者待整理目录", path: offlineCreatorPendingDir, field: .creatorPendingDir)
+            offlinePathRow("图集待整理目录", path: offlineGalleryPendingDir, field: .galleryPendingDir)
+            offlinePathRow("合集待整理目录", path: offlineCollectionPendingDir, field: .collectionPendingDir)
+            Button("保存离线目录") {
+                Task { await saveOfflineConfig() }
+            }
+            if !offlineMessage.isEmpty {
+                Text(offlineMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .sheet(item: $offlineFolderField) { field in
+            CloudFolderPickerSheet(
+                title: "选择离线目录",
+                initialPath: offlinePath(for: field).isEmpty ? "/115open" : offlinePath(for: field)
+            ) { picked in
+                setOfflinePath(picked, for: field)
+            }
+            .environmentObject(model)
+        }
+    }
+
+    private func offlinePathRow(
+        _ label: String,
+        path: String,
+        field: OfflineDirectoryField
+    ) -> some View {
+        Button {
+            offlineFolderField = field
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Text(label)
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text(path.isEmpty ? "未设置" : path)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.trailing)
+            }
+        }
+    }
+
+    private func offlinePath(for field: OfflineDirectoryField) -> String {
+        switch field {
+        case .inboxPath: return offlineInboxPath
+        case .movieDir: return offlineMovieDir
+        case .comicDir: return offlineComicDir
+        case .creatorPendingDir: return offlineCreatorPendingDir
+        case .galleryPendingDir: return offlineGalleryPendingDir
+        case .collectionPendingDir: return offlineCollectionPendingDir
+        }
+    }
+
+    private func setOfflinePath(_ path: String, for field: OfflineDirectoryField) {
+        switch field {
+        case .inboxPath: offlineInboxPath = path
+        case .movieDir: offlineMovieDir = path
+        case .comicDir: offlineComicDir = path
+        case .creatorPendingDir: offlineCreatorPendingDir = path
+        case .galleryPendingDir: offlineGalleryPendingDir = path
+        case .collectionPendingDir: offlineCollectionPendingDir = path
         }
     }
 
@@ -270,8 +358,45 @@ struct SettingsView: View {
         if let tcfg = try? await client.getMovieTranslateConfig() {
             translateConfig = tcfg
         }
+        if let config = try? await client.getOfflineDownloadConfig() {
+            offlineConfigLoaded = config
+            offlineInboxPath = config.inboxPath
+            offlineMovieDir = config.movieDir
+            offlineComicDir = config.comicPendingDir ?? config.comicDir
+            offlineCreatorPendingDir = config.creatorPendingDir ?? ""
+            offlineGalleryPendingDir = config.galleryPendingDir ?? config.galleryDir
+            offlineCollectionPendingDir = config.collectionPendingDir ?? ""
+        }
     }
 
+    private func saveOfflineConfig() async {
+        guard let client = model.apiClient else { return }
+        let previousInbox = offlineConfigLoaded?.inboxPath
+        do {
+            let config = try await client.saveOfflineDownloadConfig(
+                inboxPath: offlineInboxPath,
+                movieDir: offlineMovieDir,
+                comicDir: offlineComicDir,
+                galleryDir: offlineGalleryPendingDir,
+                creatorPendingDir: offlineCreatorPendingDir,
+                galleryPendingDir: offlineGalleryPendingDir,
+                comicPendingDir: offlineComicDir,
+                collectionPendingDir: offlineCollectionPendingDir
+            )
+            offlineConfigLoaded = config
+            offlineInboxPath = config.inboxPath
+            offlineMovieDir = config.movieDir
+            offlineComicDir = config.comicPendingDir ?? config.comicDir
+            offlineCreatorPendingDir = config.creatorPendingDir ?? ""
+            offlineGalleryPendingDir = config.galleryPendingDir ?? config.galleryDir
+            offlineCollectionPendingDir = config.collectionPendingDir ?? ""
+            offlineMessage = previousInbox != nil && previousInbox != config.inboxPath
+                ? "目录已保存，收件箱变更后旧快照已清理"
+                : "离线目录已保存"
+        } catch {
+            offlineMessage = "保存失败：" + error.localizedDescription
+        }
+    }
     private func saveTranslateConfig() async {
         guard let client = model.apiClient else { return }
         do {

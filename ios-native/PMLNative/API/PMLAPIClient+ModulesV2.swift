@@ -139,6 +139,31 @@ extension PMLAPIClient {
         return try await command("set_comic_work_cover", arguments: args)
     }
 
+    func translateComicTitle(
+        workId: String,
+        manualTitle: String? = nil,
+        clear: Bool = false,
+        saveToDb: Bool = true
+    ) async throws -> ComicTranslateResult {
+        var args: [String: Any] = [
+            "workId": workId,
+            "clear": clear,
+            "saveToDb": saveToDb,
+        ]
+        if let manualTitle, !manualTitle.isEmpty { args["manualTitle"] = manualTitle }
+        return try await command("translate_comic_title", arguments: args)
+    }
+
+    func translateComicTitlesBatch(
+        workIds: [String],
+        saveToDb: Bool = true
+    ) async throws -> ComicBatchTranslateResult {
+        try await command(
+            "translate_comic_titles_batch",
+            arguments: ["workIds": workIds, "saveToDb": saveToDb]
+        )
+    }
+
     func getOnlineComicConfig() async throws -> OnlineComicConfigView {
         try await command("get_online_comic_config")
     }
@@ -294,10 +319,16 @@ extension PMLAPIClient {
         try await command("save_offline_download_config", arguments: ["inboxPath": inboxPath])
     }
 
-    func submitOfflineMagnet(magnet: String, title: String? = nil, targetDir: String? = nil) async throws -> OfflineDownloadTask {
+    func submitOfflineMagnet(
+        magnet: String,
+        title: String? = nil,
+        targetDir: String? = nil,
+        category: String? = nil
+    ) async throws -> OfflineDownloadTask {
         var args: [String: Any] = ["magnet": magnet]
         if let title, !title.isEmpty { args["title"] = title }
         if let targetDir, !targetDir.isEmpty { args["targetDir"] = targetDir }
+        if let category, !category.isEmpty { args["category"] = category }
         return try await command("submit_offline_magnet", arguments: args)
     }
 
@@ -317,9 +348,14 @@ extension PMLAPIClient {
         try await command("get_offline_cloud_status", arguments: ["page": page])
     }
 
-    func submitOfflineMagnetsBatch(urlsText: String, targetDir: String? = nil) async throws -> BatchOfflineSubmitResponse {
+    func submitOfflineMagnetsBatch(
+        urlsText: String,
+        targetDir: String? = nil,
+        category: String? = nil
+    ) async throws -> BatchOfflineSubmitResponse {
         var args: [String: Any] = ["urlsText": urlsText]
         if let targetDir, !targetDir.isEmpty { args["targetDir"] = targetDir }
+        if let category, !category.isEmpty { args["category"] = category }
         return try await command("submit_offline_magnets_batch", arguments: args)
     }
 
@@ -503,6 +539,29 @@ extension PMLAPIClient {
         return try await command("browse_creator_folder", arguments: args)
     }
 
+    func browseCreatorWorks(
+        authorId: String,
+        studio: String? = nil,
+        filter: String = "all",
+        group: String? = nil,
+        q: String? = nil,
+        sort: String = "recent",
+        offset: Int = 0,
+        limit: Int = 60
+    ) async throws -> SmartWorksPage {
+        var args: [String: Any] = [
+            "authorId": authorId,
+            "filter": filter,
+            "sort": sort,
+            "offset": offset,
+            "limit": limit,
+        ]
+        if let studio, !studio.isEmpty { args["studio"] = studio }
+        if let group, !group.isEmpty { args["group"] = group }
+        if let q, !q.isEmpty { args["q"] = q }
+        return try await command("browse_creator_works", arguments: args)
+    }
+
     func updateCreatorProfile(
         authorId: String,
         aliases: [String]? = nil,
@@ -590,6 +649,39 @@ extension PMLAPIClient {
         if let subPath, !subPath.isEmpty { args["subPath"] = subPath }
         if let query, !query.isEmpty { args["query"] = query }
         return try await command("browse_collection_folder", arguments: args)
+    }
+
+    func browseCollectionWorks(
+        albumId: String? = nil,
+        channel: String? = nil,
+        filter: String = "all",
+        group: String? = nil,
+        q: String? = nil,
+        sort: String = "recent",
+        offset: Int = 0,
+        limit: Int = 60
+    ) async throws -> SmartWorksPage {
+        var args: [String: Any] = [
+            "filter": filter,
+            "sort": sort,
+            "offset": offset,
+            "limit": limit,
+        ]
+        if let albumId, !albumId.isEmpty { args["albumId"] = albumId }
+        if let channel, !channel.isEmpty { args["channel"] = channel }
+        if let group, !group.isEmpty { args["group"] = group }
+        if let q, !q.isEmpty { args["q"] = q }
+        return try await command("browse_collection_works", arguments: args)
+    }
+
+    func setCollectionCover(albumId: String, assetId: String?) async throws -> CollectionAlbumV2 {
+        var args: [String: Any] = ["albumId": albumId]
+        if let assetId, !assetId.isEmpty {
+            args["assetId"] = assetId
+        } else {
+            args["assetId"] = NSNull()
+        }
+        return try await command("set_collection_cover", arguments: args)
     }
 
     // MARK: 写真图集 V2

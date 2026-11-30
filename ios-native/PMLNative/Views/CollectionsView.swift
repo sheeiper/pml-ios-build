@@ -348,6 +348,7 @@ struct CollectionFolderView: View {
     @State private var playingVideo: V2VideoPlayPayload?
     @State private var imageViewerContext: ImageViewerContext?
     @State private var comicTarget: ComicArchiveTarget?
+    @State private var showWorksFeed = true
 
     private let columns = [
         GridItem(.flexible(), spacing: 12),
@@ -363,7 +364,25 @@ struct CollectionFolderView: View {
                         .foregroundStyle(.red)
                 }
 
-                if loading && page == nil {
+                if subPath == nil {
+                    Picker("视图模式", selection: $showWorksFeed) {
+                        Text("作品流").tag(true)
+                        Text("原始目录").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                if subPath == nil && showWorksFeed {
+                    SmartWorksFeedView(
+                        source: .collection(albumId: albumId, channel: album?.channel),
+                        coverActionLabel: "设为合集封面",
+                        secondaryCoverActionLabel: nil,
+                        onSetCover: { assetId in
+                            Task { await setCollectionCover(assetId: assetId) }
+                        },
+                        onSetSecondaryCover: nil
+                    )
+                } else if loading && page == nil {
                     HStack(spacing: 10) {
                         ProgressView()
                         Text("加载合集目录…").foregroundStyle(.secondary)
@@ -463,6 +482,26 @@ struct CollectionFolderView: View {
         .navigationTitle(albumTitle)
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await load() }
+        .toolbar {
+            if subPath == nil {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showWorksFeed.toggle()
+                    } label: {
+                        Image(systemName: showWorksFeed ? "folder" : "square.stack.3d.up")
+                    }
+                    .accessibilityLabel(showWorksFeed ? "切换到原始目录" : "切换到作品流")
+
+                    Menu {
+                        Button("重置自动封面") {
+                            Task { await setCollectionCover(assetId: nil) }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                }
+            }
+        }
         .fullScreenCover(item: $playingVideo) { payload in
             GestureVideoPlayerSheet(
                 url: payload.url,
@@ -499,6 +538,15 @@ struct CollectionFolderView: View {
             )
             album = resp.album
             page = resp.page
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func setCollectionCover(assetId: String?) async {
+        guard let client = model.apiClient else { return }
+        do {
+            album = try await client.setCollectionCover(albumId: albumId, assetId: assetId)
         } catch {
             errorText = error.localizedDescription
         }

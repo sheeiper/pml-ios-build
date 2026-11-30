@@ -1079,7 +1079,12 @@ struct OnlineMovieDetailSheet: View {
     private func submitOffline(magnet: String, title: String?) async {
         guard let client = model.apiClient, offlineStore.busyKey.isEmpty else { return }
         do {
-            let task = try await offlineStore.submit(client: client, magnet: magnet, title: title)
+            let task = try await offlineStore.submit(
+                client: client,
+                magnet: magnet,
+                title: title,
+                category: "movie"
+            )
             showToast("已加入离线下载：\(task.targetDir)")
         } catch {
             showToast("离线失败：\(error.localizedDescription)")

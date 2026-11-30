@@ -289,6 +289,237 @@ struct CollectionFolderResponse: Decodable {
     let page: FolderBrowsePage
 }
 
+// MARK: - 创作者 / 合集智能作品
+
+struct SmartWorkMediaItem: Codable, Identifiable {
+    let assetId: String
+    let name: String
+    let displayTitle: String
+    let remotePath: String
+    let mediaType: String
+    let sizeBytes: Int64
+    let durationSec: Double?
+    let thumbnailAssetId: String?
+    let updatedAt: Int64
+
+    var id: String { assetId }
+
+    init(
+        assetId: String,
+        name: String,
+        displayTitle: String,
+        remotePath: String,
+        mediaType: String,
+        sizeBytes: Int64,
+        durationSec: Double? = nil,
+        thumbnailAssetId: String? = nil,
+        updatedAt: Int64 = 0
+    ) {
+        self.assetId = assetId
+        self.name = name
+        self.displayTitle = displayTitle
+        self.remotePath = remotePath
+        self.mediaType = mediaType
+        self.sizeBytes = sizeBytes
+        self.durationSec = durationSec
+        self.thumbnailAssetId = thumbnailAssetId
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        assetId = (try? c.decodeIfPresent(String.self, forKey: .assetId)) ?? ""
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        displayTitle = (try? c.decodeIfPresent(String.self, forKey: .displayTitle)) ?? name
+        remotePath = (try? c.decodeIfPresent(String.self, forKey: .remotePath)) ?? ""
+        mediaType = (try? c.decodeIfPresent(String.self, forKey: .mediaType)) ?? ""
+        sizeBytes = (try? c.decodeIfPresent(Int64.self, forKey: .sizeBytes)) ?? 0
+        durationSec = try? c.decodeIfPresent(Double.self, forKey: .durationSec)
+        thumbnailAssetId = try? c.decodeIfPresent(String.self, forKey: .thumbnailAssetId)
+        updatedAt = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAt)) ?? 0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case assetId, name, displayTitle, remotePath, mediaType, sizeBytes, durationSec, thumbnailAssetId, updatedAt
+    }
+}
+
+struct SmartWorkItem: Codable, Identifiable {
+    let id: String
+    let kind: String
+    let title: String
+    let groupName: String?
+    let studioName: String?
+    let folderPath: String
+    let videoCount: Int
+    let imageCount: Int
+    let totalSizeBytes: Int64
+    let latestUpdatedAt: Int64
+    let coverAssetId: String?
+    let previewAssetIds: [String]
+    let primaryVideo: SmartWorkMediaItem?
+    let videos: [SmartWorkMediaItem]
+    let images: [SmartWorkMediaItem]
+
+    init(
+        id: String,
+        kind: String,
+        title: String,
+        groupName: String? = nil,
+        studioName: String? = nil,
+        folderPath: String = "",
+        videoCount: Int = 0,
+        imageCount: Int = 0,
+        totalSizeBytes: Int64 = 0,
+        latestUpdatedAt: Int64 = 0,
+        coverAssetId: String? = nil,
+        previewAssetIds: [String] = [],
+        primaryVideo: SmartWorkMediaItem? = nil,
+        videos: [SmartWorkMediaItem] = [],
+        images: [SmartWorkMediaItem] = []
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.groupName = groupName
+        self.studioName = studioName
+        self.folderPath = folderPath
+        self.videoCount = videoCount
+        self.imageCount = imageCount
+        self.totalSizeBytes = totalSizeBytes
+        self.latestUpdatedAt = latestUpdatedAt
+        self.coverAssetId = coverAssetId
+        self.previewAssetIds = previewAssetIds
+        self.primaryVideo = primaryVideo
+        self.videos = videos
+        self.images = images
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        kind = (try? c.decodeIfPresent(String.self, forKey: .kind)) ?? "album"
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        groupName = try? c.decodeIfPresent(String.self, forKey: .groupName)
+        studioName = try? c.decodeIfPresent(String.self, forKey: .studioName)
+        folderPath = (try? c.decodeIfPresent(String.self, forKey: .folderPath)) ?? ""
+        videoCount = (try? c.decodeIfPresent(Int.self, forKey: .videoCount)) ?? 0
+        imageCount = (try? c.decodeIfPresent(Int.self, forKey: .imageCount)) ?? 0
+        totalSizeBytes = (try? c.decodeIfPresent(Int64.self, forKey: .totalSizeBytes)) ?? 0
+        latestUpdatedAt = (try? c.decodeIfPresent(Int64.self, forKey: .latestUpdatedAt)) ?? 0
+        coverAssetId = try? c.decodeIfPresent(String.self, forKey: .coverAssetId)
+        previewAssetIds = (try? c.decodeIfPresent([String].self, forKey: .previewAssetIds)) ?? []
+        primaryVideo = try? c.decodeIfPresent(SmartWorkMediaItem.self, forKey: .primaryVideo)
+        videos = (try? c.decodeIfPresent([SmartWorkMediaItem].self, forKey: .videos)) ?? []
+        images = (try? c.decodeIfPresent([SmartWorkMediaItem].self, forKey: .images)) ?? []
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, title, groupName, studioName, folderPath, videoCount, imageCount
+        case totalSizeBytes, latestUpdatedAt, coverAssetId, previewAssetIds, primaryVideo, videos, images
+    }
+}
+
+struct SmartWorkGroupCount: Codable, Identifiable {
+    let name: String
+    let count: Int
+
+    var id: String { name }
+
+    init(name: String, count: Int = 0) {
+        self.name = name
+        self.count = count
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        count = (try? c.decodeIfPresent(Int.self, forKey: .count)) ?? 0
+    }
+
+    private enum CodingKeys: String, CodingKey { case name, count }
+}
+
+struct SmartWorksStats: Codable {
+    let totalWorks: Int
+    let singleVideoCount: Int
+    let albumCount: Int
+    let totalVideoCount: Int
+    let totalImageCount: Int
+    let archiveCount: Int
+
+    init(
+        totalWorks: Int = 0,
+        singleVideoCount: Int = 0,
+        albumCount: Int = 0,
+        totalVideoCount: Int = 0,
+        totalImageCount: Int = 0,
+        archiveCount: Int = 0
+    ) {
+        self.totalWorks = totalWorks
+        self.singleVideoCount = singleVideoCount
+        self.albumCount = albumCount
+        self.totalVideoCount = totalVideoCount
+        self.totalImageCount = totalImageCount
+        self.archiveCount = archiveCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        totalWorks = (try? c.decodeIfPresent(Int.self, forKey: .totalWorks)) ?? 0
+        singleVideoCount = (try? c.decodeIfPresent(Int.self, forKey: .singleVideoCount)) ?? 0
+        albumCount = (try? c.decodeIfPresent(Int.self, forKey: .albumCount)) ?? 0
+        totalVideoCount = (try? c.decodeIfPresent(Int.self, forKey: .totalVideoCount)) ?? 0
+        totalImageCount = (try? c.decodeIfPresent(Int.self, forKey: .totalImageCount)) ?? 0
+        archiveCount = (try? c.decodeIfPresent(Int.self, forKey: .archiveCount)) ?? 0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case totalWorks, singleVideoCount, albumCount, totalVideoCount, totalImageCount, archiveCount
+    }
+}
+
+struct SmartWorksPage: Codable {
+    let items: [SmartWorkItem]
+    let total: Int
+    let hasMore: Bool
+    let groups: [SmartWorkGroupCount]
+    let archives: [SmartWorkMediaItem]
+    let allVideos: [SmartWorkMediaItem]
+    let stats: SmartWorksStats
+
+    init(
+        items: [SmartWorkItem] = [],
+        total: Int = 0,
+        hasMore: Bool = false,
+        groups: [SmartWorkGroupCount] = [],
+        archives: [SmartWorkMediaItem] = [],
+        allVideos: [SmartWorkMediaItem] = [],
+        stats: SmartWorksStats = SmartWorksStats()
+    ) {
+        self.items = items
+        self.total = total
+        self.hasMore = hasMore
+        self.groups = groups
+        self.archives = archives
+        self.allVideos = allVideos
+        self.stats = stats
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = (try? c.decodeIfPresent([SmartWorkItem].self, forKey: .items)) ?? []
+        total = (try? c.decodeIfPresent(Int.self, forKey: .total)) ?? items.count
+        hasMore = (try? c.decodeIfPresent(Bool.self, forKey: .hasMore)) ?? false
+        groups = (try? c.decodeIfPresent([SmartWorkGroupCount].self, forKey: .groups)) ?? []
+        archives = (try? c.decodeIfPresent([SmartWorkMediaItem].self, forKey: .archives)) ?? []
+        allVideos = (try? c.decodeIfPresent([SmartWorkMediaItem].self, forKey: .allVideos)) ?? []
+        stats = (try? c.decodeIfPresent(SmartWorksStats.self, forKey: .stats)) ?? SmartWorksStats()
+    }
+
+    private enum CodingKeys: String, CodingKey { case items, total, hasMore, groups, archives, allVideos, stats }
+}
+
 // MARK: - V2 写真图集
 
 struct GalleryModelStat: Decodable, Identifiable, Hashable {
@@ -351,6 +582,7 @@ enum PMLFormatters {
 struct ComicWorkItem: Decodable, Identifiable, Hashable {
     let id: String
     let title: String
+    let translatedTitle: String?
     let authors: [String]
     let circle: String?
     let parody: String?
@@ -381,6 +613,76 @@ struct ComicWorkItem: Decodable, Identifiable, Hashable {
     let readPercent: Int64?
     let readStatus: String?
     let lastReadAt: Int64?
+
+    var displayTitle: String {
+        let translated = translatedTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return translated.isEmpty ? title : translated
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, translatedTitle, authors, circle, parody, eventTag, translators, tags, language
+        case isUncensored, isFullColor, isDl, isOngoing, coverAssetId, coverIsArchive, coverPageIndex
+        case volumeCount, totalPages, totalBytes, source, category, publishedAt, rating, summary, updatedAt
+        case lastReadVolumeId, lastReadVolumeLabel, readPage, readTotalPages, readPercent, readStatus, lastReadAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        translatedTitle = try? c.decodeIfPresent(String.self, forKey: .translatedTitle)
+        authors = (try? c.decodeIfPresent([String].self, forKey: .authors)) ?? []
+        circle = try? c.decodeIfPresent(String.self, forKey: .circle)
+        parody = try? c.decodeIfPresent(String.self, forKey: .parody)
+        eventTag = try? c.decodeIfPresent(String.self, forKey: .eventTag)
+        translators = (try? c.decodeIfPresent([String].self, forKey: .translators)) ?? []
+        tags = (try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []
+        language = (try? c.decodeIfPresent(String.self, forKey: .language)) ?? ""
+        isUncensored = (try? c.decodeIfPresent(Bool.self, forKey: .isUncensored)) ?? false
+        isFullColor = (try? c.decodeIfPresent(Bool.self, forKey: .isFullColor)) ?? false
+        isDl = (try? c.decodeIfPresent(Bool.self, forKey: .isDl)) ?? false
+        isOngoing = (try? c.decodeIfPresent(Bool.self, forKey: .isOngoing)) ?? false
+        coverAssetId = try? c.decodeIfPresent(String.self, forKey: .coverAssetId)
+        coverIsArchive = (try? c.decodeIfPresent(Bool.self, forKey: .coverIsArchive)) ?? false
+        coverPageIndex = try? c.decodeIfPresent(Int.self, forKey: .coverPageIndex)
+        volumeCount = (try? c.decodeIfPresent(Int64.self, forKey: .volumeCount)) ?? 0
+        totalPages = try? c.decodeIfPresent(Int64.self, forKey: .totalPages)
+        totalBytes = (try? c.decodeIfPresent(Int64.self, forKey: .totalBytes)) ?? 0
+        source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? ""
+        category = try? c.decodeIfPresent(String.self, forKey: .category)
+        publishedAt = try? c.decodeIfPresent(String.self, forKey: .publishedAt)
+        rating = try? c.decodeIfPresent(Double.self, forKey: .rating)
+        summary = try? c.decodeIfPresent(String.self, forKey: .summary)
+        updatedAt = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAt)) ?? 0
+        lastReadVolumeId = try? c.decodeIfPresent(String.self, forKey: .lastReadVolumeId)
+        lastReadVolumeLabel = try? c.decodeIfPresent(String.self, forKey: .lastReadVolumeLabel)
+        readPage = try? c.decodeIfPresent(Int64.self, forKey: .readPage)
+        readTotalPages = try? c.decodeIfPresent(Int64.self, forKey: .readTotalPages)
+        readPercent = try? c.decodeIfPresent(Int64.self, forKey: .readPercent)
+        readStatus = try? c.decodeIfPresent(String.self, forKey: .readStatus)
+        lastReadAt = try? c.decodeIfPresent(Int64.self, forKey: .lastReadAt)
+    }
+}
+
+struct ComicTranslateResult: Codable {
+    let workId: String
+    let originalTitle: String
+    let translatedTitle: String?
+    let engine: String
+}
+
+struct ComicBatchTranslateItem: Codable, Identifiable {
+    let workId: String
+    let originalTitle: String
+    let translatedTitle: String?
+
+    var id: String { workId }
+}
+
+struct ComicBatchTranslateResult: Codable {
+    let items: [ComicBatchTranslateItem]
+    let translatedCount: Int
+    let engine: String
 }
 
 struct ComicVolumeItem: Decodable, Identifiable, Hashable {
@@ -670,6 +972,24 @@ struct OfflineDownloadConfig: Decodable {
     let galleryPendingDir: String?
     let comicPendingDir: String?
     let collectionPendingDir: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case inboxPath, trashPath, movieDir, comicDir, galleryDir
+        case creatorPendingDir, galleryPendingDir, comicPendingDir, collectionPendingDir
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        inboxPath = (try? c.decodeIfPresent(String.self, forKey: .inboxPath)) ?? ""
+        trashPath = (try? c.decodeIfPresent(String.self, forKey: .trashPath)) ?? ""
+        movieDir = (try? c.decodeIfPresent(String.self, forKey: .movieDir)) ?? ""
+        comicDir = (try? c.decodeIfPresent(String.self, forKey: .comicDir)) ?? ""
+        galleryDir = (try? c.decodeIfPresent(String.self, forKey: .galleryDir)) ?? ""
+        creatorPendingDir = try? c.decodeIfPresent(String.self, forKey: .creatorPendingDir)
+        galleryPendingDir = try? c.decodeIfPresent(String.self, forKey: .galleryPendingDir)
+        comicPendingDir = try? c.decodeIfPresent(String.self, forKey: .comicPendingDir)
+        collectionPendingDir = try? c.decodeIfPresent(String.self, forKey: .collectionPendingDir)
+    }
 }
 
 struct OfflineDownloadTask: Decodable, Identifiable, Hashable {

@@ -26,8 +26,6 @@ use reqwest::{
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-#[cfg(feature = "tauri")]
-use tauri::Manager;
 use crate::{AppHandle, State};
 use tokio::{
     fs as tokio_fs,
@@ -584,7 +582,6 @@ pub(crate) struct MediaProxy {
     sources: Arc<Mutex<HashMap<String, ProxySource>>>,
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn get_library_status(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -619,7 +616,6 @@ pub async fn get_library_status(
 }
 
 /// Perform a lightweight, read-only health check against the configured provider.
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn get_alist_diagnostics(
     _app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -716,7 +712,6 @@ pub async fn get_alist_diagnostics(
     })
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn restore_alist_connection(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -775,7 +770,6 @@ pub async fn list_provider_entries(
         .collect())
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn list_remote_directory(
     state: State<'_, MediaLibraryState>,
     path: String,
@@ -837,7 +831,6 @@ fn natural_name_key(name: &str) -> String {
 /// Browse exactly one remote directory through AList's native API. SQLite is
 /// used only to register visible playable files
 /// so favorites, progress and the media proxy keep stable asset identifiers.
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn list_remote_children(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -889,7 +882,6 @@ pub struct DirectorySyncSummary {
 
 /// Search the complete remote subtree through AList instead of limiting the
 /// result to the pages currently rendered by the browser.
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn search_remote_files(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -1193,7 +1185,6 @@ fn register_search_assets_v2(
 }
 
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn list_library_roots(app: AppHandle) -> Result<Vec<LibraryRoot>, String> {
     let connection = crate::v2_config::open(&app)?;
     let mut statement = connection.prepare(
@@ -1225,7 +1216,6 @@ pub fn list_library_roots(app: AppHandle) -> Result<Vec<LibraryRoot>, String> {
     .collect()
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn add_library_root(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -1236,13 +1226,11 @@ pub async fn add_library_root(
     Err("V2 使用固定四域根目录，请通过目录配置指定域和路径".into())
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn remove_library_root(app: AppHandle, root_id: String) -> Result<(), String> {
     let _ = (app, root_id);
     Err("V2 不支持直接删除根目录，请通过目录配置清除对应域路径".into())
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn scan_library(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -1300,7 +1288,6 @@ fn launch_scan(
     crate::rt::spawn(async move {run_scan_library(app,roots,progress,targets).await;});
     Ok(ScanResult {roots_scanned:0,files_indexed:0,message:"扫描任务已在后台启动，可查看实时进度".into()})
 }
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn get_scan_progress(state: State<'_, MediaLibraryState>) -> ScanProgress {
     state
         .scan_progress
@@ -1311,7 +1298,6 @@ pub fn get_scan_progress(state: State<'_, MediaLibraryState>) -> ScanProgress {
 
 /// 启动资料库扫描并立即返回；进度通过 `get_scan_progress` 轮询。
 /// 长扫描不再占用一个 HTTP 请求，避免客户端超时/取消。
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn start_scan(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -1354,7 +1340,6 @@ pub struct MediaStreamInfo {
 }
 
 /// 判断当前媒体是否满足 115 直连加速条件，供播放器显示来源标记。
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn get_media_stream_info(app: AppHandle, asset_id: String) -> Result<MediaStreamInfo, String> {
     let connection = open_media_database(&app)?;
     let remote_path: String = connection
@@ -1388,7 +1373,6 @@ pub fn get_media_stream_info(app: AppHandle, asset_id: String) -> Result<MediaSt
 
 const SCAN_FAILED_DIRECTORIES_KEY: &str = "scan_failed_directories";
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn rescan_failed_directories(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -1501,12 +1485,10 @@ async fn run_scan_library(
         }
     });
 }
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn get_library_overview(app: AppHandle) -> Result<LibraryOverview, String> {
     crate::v2_catalog::get_library_overview(app)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn list_library_assets(
     app: AppHandle,
     filter: Option<String>,
@@ -1524,7 +1506,6 @@ pub fn list_library_assets(
 /// Returns a true-random, non-repeating shuffle of eligible short videos.
 /// Supports optional author scoping and max duration constraint.
 /// Sub-millisecond B-tree binary seek directly by rowid; zero linear offset scanning.
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn list_short_video_feed(
     app: AppHandle,
     _cursor: Option<String>,
@@ -1547,7 +1528,6 @@ pub struct ComicFolderSummary {
 
 /// Return only immediate comic subfolders. The client does not need to load
 /// every comic asset just to render the folder browser.
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn list_comic_folders(
     app: AppHandle,
     root_id: String,
@@ -1682,7 +1662,6 @@ fn natural_category_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn list_library_categories(
     app: AppHandle,
     filter: Option<String>,
@@ -1691,7 +1670,6 @@ pub fn list_library_categories(
     crate::v2_catalog::list_library_categories(app, filter, parent_id)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn list_library_authors(
     app: AppHandle,
     category_id: Option<String>,
@@ -1701,7 +1679,6 @@ pub fn list_library_authors(
     crate::v2_catalog::list_library_authors(app, category_id, filter, author_id)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn list_library_collections(
     app: AppHandle,
     author_id: Option<String>,
@@ -1711,7 +1688,6 @@ pub fn list_library_collections(
     crate::v2_catalog::list_library_collections(app, author_id, parent_id, category_id)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn assign_asset_metadata(
     app: AppHandle,
     asset_id: String,
@@ -1780,7 +1756,6 @@ pub fn assign_asset_metadata(
     connection.commit().map_err(database_error)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn set_asset_duration(
     app: AppHandle,
     asset_id: String,
@@ -1799,12 +1774,10 @@ pub fn set_asset_duration(
     Ok(())
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn get_asset_playback_progress(app: AppHandle, asset_id: String) -> Result<f64, String> {
     crate::v2_state::get_asset_playback_progress(app, asset_id)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn set_asset_playback_progress(
     app: AppHandle,
     asset_id: String,
@@ -1813,7 +1786,6 @@ pub fn set_asset_playback_progress(
     crate::v2_state::set_asset_playback_progress(app, asset_id, position_seconds)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn list_playback_history(
     app: AppHandle,
     limit: Option<i64>,
@@ -1821,60 +1793,14 @@ pub fn list_playback_history(
     crate::v2_state::list_playback_history(app, limit)
 }
 
-/// Return only immediate indexed directory children. This is deliberately a
-/// local SQLite lookup; browsing must never re-list a large remote root.
-#[cfg_attr(feature = "tauri", tauri::command)]
-pub fn list_library_nodes(
-    app: AppHandle,
-    root_id: String,
-    parent_path: String,
-) -> Result<Vec<LibraryNode>, String> {
-    let connection = open_media_database(&app)?;
-    let parent = if parent_path.trim().is_empty() {
-        "/".to_owned()
-    } else {
-        parent_path.trim_end_matches('/').to_owned()
-    };
-    let mut statement = connection
-        .prepare(
-            "WITH prefix AS (
-                SELECT CASE WHEN ?2 = '/' THEN '/' ELSE ?2 || '/' END AS path
-             ), descendants AS (
-                SELECT substr(a.remote_path,length(p.path)+1) AS relative,p.path AS prefix
-                FROM assets a CROSS JOIN prefix p
-                WHERE a.root_id = ?1 AND a.missing = 0 AND substr(a.remote_path,1,length(p.path)) = p.path
-             ), nodes AS (
-                SELECT remote_path,name FROM provider_directory_entries
-                WHERE root_id = ?1 AND parent_path = ?2 AND is_directory = 1
-                UNION
-                SELECT prefix || substr(relative,1,instr(relative,'/')-1),
-                       substr(relative,1,instr(relative,'/')-1)
-                FROM descendants WHERE instr(relative,'/') > 0
-             ) SELECT remote_path,name FROM nodes ORDER BY name COLLATE NOCASE",
-        )
-        .map_err(database_error)?;
-    let rows = statement
-        .query_map(params![root_id, parent], |row| {
-            Ok(LibraryNode {
-                path: row.get(0)?,
-                name: row.get(1)?,
-            })
-        })
-        .map_err(database_error)?;
-    rows.map(|row| row.map_err(database_error)).collect()
-}
-
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn clear_playback_history(app: AppHandle) -> Result<(), String> {
     crate::v2_state::clear_playback_history(app)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn toggle_favorite(app: AppHandle, asset_id: String) -> Result<bool, String> {
     crate::v2_state::toggle_favorite(app, asset_id)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn list_favorite_assets(
     app: AppHandle,
     limit: Option<i64>,
@@ -1883,22 +1809,18 @@ pub fn list_favorite_assets(
     crate::v2_state::list_favorite_assets(app, limit, offset)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn list_favorite_ids(app: AppHandle) -> Result<Vec<String>, String> {
     crate::v2_state::list_favorite_ids(app)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn sync_favorites(app: AppHandle, asset_ids: Vec<String>) -> Result<(), String> {
     crate::v2_state::sync_favorites(app, asset_ids)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn get_favorite_count(app: AppHandle) -> Result<i64, String> {
     crate::v2_state::get_favorite_count(app)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn get_cache_stats(app: AppHandle) -> Result<CacheStats, String> {
     let cache_base = cache_base_path(&app)?;
     let connection = open_media_database(&app)?;
@@ -1944,7 +1866,6 @@ pub fn get_cache_stats(app: AppHandle) -> Result<CacheStats, String> {
     })
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn clear_cache(app: AppHandle, target: String) -> Result<(), String> {
     let cache_base = cache_base_path(&app)?;
     match target.as_str() {
@@ -2018,12 +1939,10 @@ pub fn get_automation_settings_internal(app: &AppHandle) -> Result<AutomationSet
     })
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn get_automation_settings(app: AppHandle) -> Result<AutomationSettings, String> {
     get_automation_settings_internal(&app)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn set_automation_settings(app: AppHandle, settings: AutomationSettings) -> Result<(), String> {
     let connection = crate::v2_config::open(&app)?;
     let mut stmt = connection.prepare(
@@ -2093,7 +2012,6 @@ pub fn invalidate_alist_accel_url_cache(path_part: &str) {
     }
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn get_alist_accel_config(app: AppHandle) -> Result<AlistAccelConfig, String> {
     let connection = crate::v2_config::open(&app)?;
     let get_val = |k: &str| -> Option<String> {
@@ -2109,7 +2027,6 @@ pub fn get_alist_accel_config(app: AppHandle) -> Result<AlistAccelConfig, String
     })
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn set_alist_accel_config(app: AppHandle, config: AlistAccelConfig) -> Result<(), String> {
     let connection = crate::v2_config::open(&app)?;
     let mut stmt = connection.prepare(
@@ -2136,7 +2053,6 @@ pub fn set_alist_accel_config(app: AppHandle, config: AlistAccelConfig) -> Resul
     Ok(())
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn test_alist_accel_connection(config: AlistAccelConfig) -> Result<AlistTestResult, String> {
     let client = &*ALIST_ACCEL_CLIENT;
     let base_url = config.api_url.trim().trim_end_matches('/');
@@ -2678,7 +2594,6 @@ fn remove_cache_directory(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn open_media_source(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -2688,7 +2603,6 @@ pub async fn open_media_source(
 }
 
 /// 原生端需要用绝对地址访问本地代理（`http://127.0.0.1:{port}/...`）。
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn get_media_proxy_origin(
     state: State<'_, MediaLibraryState>,
 ) -> Result<String, String> {
@@ -2822,7 +2736,6 @@ async fn generate_heic_thumbnail(
     Ok(cached_cover_url(asset_id, &saved_path))
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn open_media_thumbnail_source(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -2878,7 +2791,6 @@ pub struct ThumbnailInput {
     pub cached_url: Option<String>,
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn get_thumbnail_input(app: AppHandle, state: State<'_, MediaLibraryState>, asset_id: String, force: Option<bool>) -> Result<ThumbnailInput,String> {
     if let Ok(path) = cache_base_path(&app) {
         if let Ok(mut lock) = state.thumbnails_dir.lock() {
@@ -2935,7 +2847,6 @@ pub async fn get_thumbnail_input(app: AppHandle, state: State<'_, MediaLibrarySt
     Ok(ThumbnailInput { version,remote_path,media_type,source,cached,cached_url })
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn get_asset_thumbnail(
     app: AppHandle,
     asset_id: String,
@@ -3013,7 +2924,6 @@ fn persist_thumbnail_jpeg_bytes(
     Ok(path)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn save_asset_thumbnail(
     app: AppHandle,
     asset_id: String,
@@ -3034,7 +2944,6 @@ pub fn save_asset_thumbnail(
     Ok(())
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn set_comic_cover_page(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -3063,7 +2972,6 @@ pub async fn set_comic_cover_page(
     Ok(url)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn set_directory_cover(
     app: AppHandle,
     root_id: String,
@@ -3092,7 +3000,6 @@ pub fn set_directory_cover(
     Ok(url)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn upload_custom_cover(
     app: AppHandle,
     root_id: Option<String>,
@@ -3564,7 +3471,6 @@ pub struct ComicArchivePageData {
 
 /// Downloads a ZIP/CBZ once into the application cache and returns its sorted
 /// image entries. The WebView never parses the remote archive itself.
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn inspect_comic_archive(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -3647,7 +3553,6 @@ pub async fn get_comic_archive_manifest(
     Ok(ComicArchiveManifest { remote_path, pages })
 }
 /// Reads one page from the cached archive and returns a compact data payload.
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn read_comic_archive_page(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -5278,7 +5183,6 @@ pub struct ProviderConfig {
     pub alist_token: Option<String>,
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn get_provider_config(app: AppHandle) -> Result<ProviderConfig, String> {
     let connection = crate::v2_config::open(&app)?;
     let get_val = |k: &str| -> Option<String> {
@@ -5300,7 +5204,6 @@ pub fn get_provider_config(app: AppHandle) -> Result<ProviderConfig, String> {
     })
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn save_provider_config(
     app: AppHandle,
     config: ProviderConfig,
@@ -6389,18 +6292,15 @@ fn duplicate_groups_from_connection(connection: &Connection, root_id: Option<&st
     Ok(groups)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn get_duplicate_scan_progress(state: State<'_, MediaLibraryState>) -> DuplicateScanProgress {
     state.duplicate_progress.lock().unwrap_or_else(|error| error.into_inner()).clone()
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn cancel_duplicate_scan(state: State<'_, MediaLibraryState>) -> DuplicateScanProgress {
     state.duplicate_cancel.store(true, Ordering::Relaxed);
     state.duplicate_progress.lock().unwrap_or_else(|error| error.into_inner()).clone()
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn start_duplicate_scan(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -6488,7 +6388,6 @@ async fn duplicate_scan_worker(
     current.message = if groups.is_empty() { "检查完成，未发现重复文件".into() } else { format!("检查完成，发现 {} 组重复文件", groups.len()) };
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn list_duplicate_groups(app: AppHandle, root_id: Option<String>) -> Result<Vec<DuplicateGroup>, String> {
     let connection = open_media_database(&app)?;
     duplicate_groups_from_connection(&connection, root_id.as_deref())
@@ -9187,12 +9086,10 @@ pub fn get_curator_config_internal(app: &AppHandle) -> Result<CuratorConfig, Str
     Ok(config)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn get_curator_config(app: AppHandle) -> Result<CuratorConfig, String> {
     get_curator_config_internal(&app)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn save_curator_config(app: AppHandle, config: CuratorConfigUpdate) -> Result<(), String> {
     let connection = crate::v2_config::open(&app)?;
     let mut current = get_curator_config_internal(&app).unwrap_or_default();
@@ -9379,7 +9276,6 @@ fn moved_index_message(result: Result<(), String>) -> String {
     }
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn curate_move_item(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -9488,7 +9384,6 @@ pub async fn curate_move_item(
     }
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn curate_batch_move(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -9602,7 +9497,6 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn list_curate_move_jobs() -> Result<Vec<CurateMoveJobSnapshot>, String> {
     let store = curate_job_store()
         .lock()
@@ -9613,7 +9507,6 @@ pub fn list_curate_move_jobs() -> Result<Vec<CurateMoveJobSnapshot>, String> {
     Ok(out)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn cancel_curate_move_job(job_id: String) -> Result<CurateMoveJobSnapshot, String> {
     let mut store = curate_job_store()
         .lock()
@@ -9627,7 +9520,6 @@ pub fn cancel_curate_move_job(job_id: String) -> Result<CurateMoveJobSnapshot, S
     Ok(record.snapshot.clone())
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn start_curate_move_job(
     app: AppHandle,
     request: StartCurateMoveJobRequest,
@@ -9841,7 +9733,6 @@ pub struct PackInboxResult {
     pub target_batch_path: String,
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn open_raw_media_source(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -9880,7 +9771,6 @@ pub async fn open_raw_media_source(
     Ok(format!("http://{}/media/{token}", proxy.address))
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn delete_empty_pending_batch(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -9937,7 +9827,6 @@ pub async fn delete_empty_pending_batch(
     }
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn curate_delete_file(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -9967,7 +9856,6 @@ pub async fn curate_delete_file(
     }
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn pack_inbox_to_pending_batch(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -10017,7 +9905,6 @@ pub async fn pack_inbox_to_pending_batch(
     })
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn purge_pending_assets(app: AppHandle, pending_path: String) -> Result<usize, String> {
     let mut connection = open_media_database(&app)?;
     let normalized = normalize_remote_path(&pending_path)?;
@@ -10048,7 +9935,6 @@ fn validate_pending_subtree(connection:&Connection,path:&str)->Result<String,Str
     Ok(root_id)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn set_author_avatar(
     app: AppHandle,
     author_id: String,
@@ -10064,7 +9950,6 @@ pub fn set_author_avatar(
     Ok(())
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn upload_author_avatar(
     app: AppHandle,
     author_id: String,
@@ -10101,7 +9986,6 @@ pub fn upload_author_avatar(
     Ok(avatar_asset_key)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn set_author_banner(
     app: AppHandle,
     author_id: String,
@@ -10126,7 +10010,6 @@ pub fn set_author_banner(
     Ok(())
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn upload_author_banner(
     app: AppHandle,
     author_id: String,
@@ -10163,7 +10046,6 @@ pub fn upload_author_banner(
     Ok(banner_asset_key)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn update_author_aliases(
     app: AppHandle,
     author_id: String,
@@ -10246,7 +10128,6 @@ pub fn ensure_preview_file_asset(connection: &Connection, root_id: &str, path: &
     Ok(asset)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn prepare_curation_preview(
     app: AppHandle,
     _state: State<'_, MediaLibraryState>,
@@ -10870,7 +10751,6 @@ fn pml_basename(path: &str) -> String {
         .to_string()
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn get_directory_config(app: AppHandle) -> Result<DirectoryConfig, String> {
     let connection = crate::v2_config::open(&app)?;
     directory_config_from_connection(&connection)
@@ -10922,7 +10802,6 @@ fn pml_ensure_root(
     Ok(())
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn save_directory_config(app: AppHandle, config: DirectoryConfig) -> Result<DirectoryConfig, String> {
     let normalize = |value: Option<String>| -> Result<Option<String>, String> {
         match value {
@@ -10999,7 +10878,6 @@ pub fn save_directory_config(app: AppHandle, config: DirectoryConfig) -> Result<
     Ok(config)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn list_media_source_directories(
     state: State<'_, MediaLibraryState>,
     path: String,
@@ -11067,7 +10945,6 @@ async fn pml_alist_session(config: &AlistAccelConfig) -> Result<Session, String>
     })
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn list_alist_directories(
     app: AppHandle,
     path: String,
@@ -11087,7 +10964,6 @@ pub async fn list_alist_directories(
     Ok(SourceDirectoryListing { path, directories })
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn validate_alist_mapping(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -11174,7 +11050,6 @@ fn pml_subtitle_stem(name: &str) -> &str {
     name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub async fn find_asset_subtitles(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
@@ -11269,7 +11144,6 @@ pub struct SiblingVideo {
     pub remote_path: String,
 }
 
-#[cfg_attr(feature = "tauri", tauri::command)]
 pub fn list_sibling_videos(app: AppHandle, asset_id: String) -> Result<Vec<SiblingVideo>, String> {
     let connection = open_media_database(&app)?;
     let (root_id, parent_path, media_type): (String, String, String) = connection

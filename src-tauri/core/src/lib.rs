@@ -16,20 +16,13 @@ pub mod performers;
 pub mod album_bundler;
 pub mod cleaner;
 mod v2_config;
-mod v2_import;
 mod v2_moves;
 pub mod rt;
 pub mod server;
 pub mod releases;
 
-#[cfg(not(feature = "tauri"))]
 pub mod compat;
-
-#[cfg(not(feature = "tauri"))]
 pub use compat::{AppHandle, State};
 
-#[cfg(feature = "tauri")]
-pub use tauri::{AppHandle, State};
-
-#[cfg(all(feature = "ios-ffi", not(feature = "tauri")))]
+#[cfg(feature = "ios-ffi")]
 pub mod ios_ffi;
