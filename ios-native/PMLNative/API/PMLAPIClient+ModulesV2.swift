@@ -384,6 +384,64 @@ extension PMLAPIClient {
         try await command("scan_offline_inbox")
     }
 
+    func getInboxOrganizeState() async throws -> InboxOrganizeState {
+        try await command("get_inbox_organize_state")
+    }
+
+    func startInboxScan() async throws -> InboxOrganizeState {
+        try await command("start_inbox_scan")
+    }
+
+    func recomputeInboxPlan() async throws -> InboxOrganizeState {
+        try await command("recompute_inbox_plan")
+    }
+
+    func recomputeInboxItemCategory(itemPath: String, category: String) async throws -> InboxPlanItem {
+        try await command("recompute_inbox_item_category", arguments: [
+            "itemPath": itemPath,
+            "category": category,
+        ])
+    }
+
+    func enqueueInboxClean(items: [[String: Any]]) async throws -> InboxOrganizeState {
+        try await command("enqueue_inbox_clean", arguments: ["items": items])
+    }
+
+    func clearFinishedInboxCleanJobs() async throws -> InboxOrganizeState {
+        try await command("clear_finished_inbox_clean_jobs")
+    }
+
+    func listInboxCleanRules() async throws -> [InboxCleanRule] {
+        try await command("list_inbox_clean_rules")
+    }
+
+    func saveInboxCleanRule(
+        id: String? = nil,
+        ruleType: String,
+        pattern: String,
+        replacement: String = "",
+        isRegex: Bool = false,
+        maxSizeMb: Double? = nil,
+        enabled: Bool = true,
+        note: String = ""
+    ) async throws -> InboxCleanRule {
+        var args: [String: Any] = [
+            "ruleType": ruleType,
+            "pattern": pattern,
+            "replacement": replacement,
+            "isRegex": isRegex,
+            "enabled": enabled,
+            "note": note,
+        ]
+        if let id, !id.isEmpty { args["id"] = id }
+        if let maxSizeMb, maxSizeMb > 0 { args["maxSizeMb"] = maxSizeMb }
+        return try await command("save_inbox_clean_rule", arguments: args)
+    }
+
+    func deleteInboxCleanRule(id: String) async throws -> DeleteInboxCleanRuleResponse {
+        try await command("delete_inbox_clean_rule", arguments: ["id": id])
+    }
+
     func executeInboxClean(
         itemPath: String,
         trashPaths: [String],

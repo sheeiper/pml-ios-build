@@ -371,11 +371,19 @@ struct MagnetSearchView: View {
     @State private var cloudPageCount = 1
     @State private var dlSubTab = 0 // 0 = 正在下载, 1 = 失败, 2 = 完成记录
     @State private var batchResult: BatchOfflineSubmitResponse?
-    @State private var inboxScanning = false
+    @AppStorage("pml.archive_after_clean") private var archiveAfterClean = true
+    @State private var inboxStateLoaded = false
+    @State private var inboxScanStarting = false
     @State private var inboxHasScanned = false
+    @State private var inboxScannedAt: Int64?
+    @State private var inboxScanProgress: InboxScanProgress?
+    @State private var inboxCleanJobs: [InboxCleanJob] = []
+    @State private var inboxActiveCleanCount = 0
     @State private var inboxError = ""
     @State private var inboxItems: [InboxPlanItem] = []
     @State private var orgBusyPath = ""
+    @State private var recomputingCategoryPath = ""
+    @State private var activeInboxCategory = "all"
     @State private var offlineMovieDir = ""
     @State private var offlineCreatorPendingDir = ""
     @State private var offlineComicDir = ""
@@ -384,11 +392,26 @@ struct MagnetSearchView: View {
     @State private var cleanPreviewTarget: InboxPlanItem?
     @State private var cleanPreviewNewName = ""
     @State private var uncheckedJunkPaths: Set<String> = []
+    @State private var manualTrashPaths: Set<String> = []
     @State private var selectedCleanPaths: Set<String> = []
     @State private var selectedArchivePaths: Set<String> = []
     @State private var itemCategories: [String: String] = [:]
+    @State private var customRenameMap: [String: String] = [:]
+    @State private var flattenAllMap: [String: Bool] = [:]
     @State private var batchOrgRunning = false
     @State private var batchOrgProgress = ""
+    @State private var organizePollTask: Task<Void, Never>?
+    @State private var showRulesSheet = false
+    @State private var cleanRules: [InboxCleanRule] = []
+    @State private var rulesLoading = false
+    @State private var rulesSaving = false
+    @State private var rulesError = ""
+    @State private var ruleFormType = "junk_delete"
+    @State private var ruleFormPattern = ""
+    @State private var ruleFormReplacement = ""
+    @State private var ruleFormIsRegex = false
+    @State private var ruleFormMaxSizeMb = ""
+    @State private var ruleFormNote = ""
     @State private var showTrashSheet = false
     @State private var trashLoading = false
     @State private var trashError = ""
@@ -414,6 +437,18 @@ struct MagnetSearchView: View {
         ("javbus", "JavBus"),
         ("sukebei", "Sukebei"),
         ("btdig", "BTDig"),
+    ]
+
+    private var inboxScanning: Bool {
+        inboxScanStarting || (inboxScanProgress?.running ?? false)
+    }
+
+    private let inboxCategoryMeta: [(id: String, label: String, destination: String)] = [
+        ("movie", "影视", "媒体库直达"),
+        ("comic", "漫画", "漫画库直达"),
+        ("gallery", "图集", "图集待整理目录"),
+        ("creator", "创作者", "创作者待整理目录"),
+        ("collection", "合集", "合集待整理目录"),
     ]
 
     private var loading: Bool { buckets.contains(where: { $0.loading }) }
@@ -487,7 +522,15 @@ struct MagnetSearchView: View {
                 }
             }
         }
-        .task { await loadOfflineState() }
+        .task {
+            await loadOfflineState()
+            if embeddedOrganizeOnly {
+                await loadInboxOrganizeState(autoScanIfEmpty: false)
+            }
+        }
+        .onDisappear {
+            stopOrganizePolling()
+        }
         .sheet(item: $filesTarget) { t in
             MagnetFilesSheetView(target: t).environmentObject(model)
         }
@@ -499,6 +542,9 @@ struct MagnetSearchView: View {
         }
         .sheet(isPresented: $showTrashSheet) {
             trashSheetView
+        }
+        .sheet(isPresented: $showRulesSheet) {
+            cleanRulesSheetView
         }
     }
 
@@ -568,9 +614,36 @@ struct MagnetSearchView: View {
     }
 
     private func cleanPreviewSheetView(_ target: InboxPlanItem) -> some View {
-            NavigationStack {
+            let currentCat = effectiveCategory(for: target)
+            let isFlattenAll = currentCat != "comic" && (flattenAllMap[target.fullPath] ?? false)
+            return NavigationStack {
                 List {
-                    Section("主文件夹命名对比") {
+                    Section("主文件夹与分类设置") {
+                        HStack {
+                            Text("当前分类")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Picker("分类", selection: Binding(
+                                get: { effectiveCategory(for: target) },
+                                set: { newCat in
+                                    Task { await handleCategoryChange(target, newCategory: newCat) }
+                                }
+                            )) {
+                                ForEach(inboxCategoryMeta, id: \.id) { opt in
+                                    Text(opt.label).tag(opt.id)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .disabled(!recomputingCategoryPath.isEmpty || !orgBusyPath.isEmpty)
+                        }
+                        if currentCat != "comic" {
+                            Toggle("全部展平到根目录（剥离所有子目录）", isOn: Binding(
+                                get: { flattenAllMap[target.fullPath] ?? false },
+                                set: { flattenAllMap[target.fullPath] = $0 }
+                            ))
+                            .font(.caption)
+                        }
                         VStack(alignment: .leading, spacing: 4) {
                             Text("清洗前").font(.caption2).foregroundStyle(.secondary)
                             Text(target.name).font(.caption).foregroundStyle(.secondary)
@@ -582,14 +655,25 @@ struct MagnetSearchView: View {
                         }
                     }
 
-                    Section("清洗前 · 原文件列表（点选可取消误删）") {
+                    Section("清洗前 · 原文件列表（点选可保留或手动剔除）") {
                         ForEach(target.keptFiles, id: \.fullPath) { kf in
-                            HStack {
-                                Image(systemName: "doc").foregroundStyle(.secondary)
-                                Text(relativePath(kf.fullPath, root: target.fullPath))
-                                    .font(.caption)
-                                Spacer()
-                                Text(kf.sizeText).font(.caption2).foregroundStyle(.secondary)
+                            let manualTrash = manualTrashPaths.contains(kf.fullPath)
+                            Button {
+                                if manualTrash { manualTrashPaths.remove(kf.fullPath) }
+                                else { manualTrashPaths.insert(kf.fullPath) }
+                            } label: {
+                                HStack {
+                                    Image(systemName: manualTrash ? "trash.circle.fill" : "doc")
+                                        .foregroundStyle(manualTrash ? .red : .secondary)
+                                    Text(relativePath(kf.fullPath, root: target.fullPath))
+                                        .font(.caption)
+                                        .strikethrough(manualTrash)
+                                        .foregroundStyle(manualTrash ? Color.red : Color.primary)
+                                    Spacer()
+                                    Text(manualTrash ? "手动剔除" : kf.sizeText)
+                                        .font(.caption2)
+                                        .foregroundStyle(manualTrash ? Color.red : Color.secondary)
+                                }
                             }
                         }
                         ForEach(target.junkFiles, id: \.fullPath) { jf in
@@ -603,7 +687,7 @@ struct MagnetSearchView: View {
                         Label("\(finalTitle)/", systemImage: "folder.fill")
                             .font(.caption.bold())
                             .foregroundStyle(.green)
-                        let afterList = computeCleanAfterRows(target)
+                        let afterList = computeCleanAfterRows(target, flattenAll: isFlattenAll)
                         ForEach(afterList, id: \.fullPath) { row in
                             HStack {
                                 Image(systemName: row.renamed ? "pencil.circle.fill" : "checkmark.circle.fill")
@@ -631,10 +715,11 @@ struct MagnetSearchView: View {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             Task {
-                                await runCleanItem(
+                                await enqueueSingleClean(
                                     target,
                                     customName: cleanPreviewNewName,
-                                    excludedTrash: uncheckedJunkPaths
+                                    excludedTrash: uncheckedJunkPaths,
+                                    flattenAll: isFlattenAll
                                 )
                                 cleanPreviewTarget = nil
                             }
@@ -642,13 +727,130 @@ struct MagnetSearchView: View {
                             if orgBusyPath == target.fullPath {
                                 ProgressView().controlSize(.mini)
                             } else {
-                                Text("确认清洗").bold()
+                                Text("提交后台清洗").bold()
                             }
                         }
-                        .disabled(!orgBusyPath.isEmpty)
+                        .disabled(!orgBusyPath.isEmpty || !recomputingCategoryPath.isEmpty)
                     }
                 }
             }
+    }
+
+    private var cleanRulesSheetView: some View {
+        NavigationStack {
+            List {
+                if !rulesError.isEmpty {
+                    Section {
+                        Text(rulesError).font(.caption).foregroundStyle(.red)
+                    }
+                }
+
+                Section("新增自定义清洗规则") {
+                    Picker("规则类型", selection: $ruleFormType) {
+                        Text("自动删广告").tag("junk_delete")
+                        Text("保护防误删").tag("keep_whitelist")
+                        Text("去水印/替换").tag("rename_strip")
+                        Text("保持原名").tag("rename_protect")
+                    }
+                    TextField("匹配关键词或正则表达式", text: $ruleFormPattern)
+                        .font(.caption)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    if ruleFormType == "rename_strip" {
+                        TextField("替换为（留空表示删除匹配文字）", text: $ruleFormReplacement)
+                            .font(.caption)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    }
+                    if ruleFormType == "junk_delete" {
+                        TextField("仅删除小于等于此 MB 的文件（可选）", text: $ruleFormMaxSizeMb)
+                            .font(.caption)
+                            .keyboardType(.decimalPad)
+                    }
+                    Toggle("启用正则匹配", isOn: $ruleFormIsRegex)
+                        .font(.caption)
+                    TextField("备注说明（可选）", text: $ruleFormNote)
+                        .font(.caption)
+                    Button {
+                        Task { await saveNewCleanRule() }
+                    } label: {
+                        HStack {
+                            if rulesSaving { ProgressView().controlSize(.mini) }
+                            Label("保存规则并即时重算", systemImage: "plus.circle.fill")
+                        }
+                    }
+                    .disabled(ruleFormPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || rulesSaving)
+                }
+
+                Section("已保存规则 (\(cleanRules.count))") {
+                    if rulesLoading && cleanRules.isEmpty {
+                        ProgressView("读取规则中…")
+                    } else if cleanRules.isEmpty {
+                        Text("暂无自定义规则").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(cleanRules) { rule in
+                            HStack(alignment: .top, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(ruleTypeLabel(rule.ruleType))
+                                            .font(.caption2.bold())
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.accentColor.opacity(0.16), in: Capsule())
+                                        if rule.isRegex {
+                                            Text("正则")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if let mb = rule.maxSizeMb, rule.ruleType == "junk_delete" {
+                                            Text("≤ \(Int(mb))MB")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Text(rule.pattern)
+                                        .font(.caption.monospaced())
+                                        .lineLimit(2)
+                                    if !rule.note.isEmpty {
+                                        Text(rule.note)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { rule.enabled },
+                                    set: { _ in Task { await toggleCleanRuleEnabled(rule) } }
+                                ))
+                                .labelsHidden()
+                                Button(role: .destructive) {
+                                    Task { await removeCleanRule(rule) }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("清洗规则库")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("刷新") { Task { await loadCleanRules() } }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { showRulesSheet = false }
+                }
+            }
+            .task {
+                if cleanRules.isEmpty {
+                    await loadCleanRules()
+                }
+            }
+        }
     }
 
     private func junkFileRow(_ jf: InboxFileEntry, root: String) -> some View {
@@ -1164,43 +1366,32 @@ struct MagnetSearchView: View {
     private var inboxOrganizeTabView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("收件箱整理").font(.subheadline.bold())
-                        Text(offlineInboxPath).font(.caption2).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button {
-                        showTrashSheet = true
-                        Task { await loadTrash() }
-                    } label: {
-                        Image(systemName: "trash")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    Button {
-                        Task { await runScanInbox() }
-                    } label: {
-                        if inboxScanning {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Label("扫描收件箱", systemImage: "magnifyingglass")
-                                .font(.caption.bold())
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(inboxScanning)
-                }
-                .padding(12)
-                .pmlGlassCard(cornerRadius: 14)
+                inboxHeaderCard
 
                 if !inboxError.isEmpty {
                     Text(inboxError).font(.caption).foregroundStyle(.red)
                 }
+                if !offlineMessage.isEmpty {
+                    Text(offlineMessage).font(.caption).foregroundStyle(.green)
+                }
 
-                if !inboxHasScanned && !inboxScanning {
-                    ContentUnavailableView("手动扫描收件箱", systemImage: "folder.badge.gearshape", description: Text("点击上方「扫描收件箱」安全预览待清洗与待归档项目"))
+                if let scan = inboxScanProgress, scan.running {
+                    inboxScanBanner(scan)
+                }
+
+                if !inboxCleanJobs.isEmpty {
+                    inboxQueuePanel
+                }
+
+                if !inboxStateLoaded && !inboxHasScanned {
+                    HStack {
+                        Spacer()
+                        ProgressView("正在读取服务端整理快照…")
+                        Spacer()
+                    }
+                    .padding(.top, 24)
+                } else if !inboxHasScanned && !inboxScanning {
+                    ContentUnavailableView("后台整理收件箱", systemImage: "folder.badge.gearshape", description: Text("点击上方「刷新清单」启动服务端后台安全扫描"))
                         .padding(.top, 24)
                 } else if inboxItems.isEmpty && !inboxScanning {
                     ContentUnavailableView("收件箱已整理干净", systemImage: "checkmark.circle")
@@ -1218,157 +1409,39 @@ struct MagnetSearchView: View {
                         .background(Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                     }
 
-                    let pending = inboxItems.filter { $0.needsClean }
-                    let ready = inboxItems.filter { !$0.needsClean }
+                    inboxCategoryFilterBar
 
-                    if !pending.isEmpty {
-                        let allCleanSelected = !pending.isEmpty && pending.allSatisfy { selectedCleanPaths.contains($0.fullPath) }
-                        let selCleanCount = pending.filter { selectedCleanPaths.contains($0.fullPath) }.count
-                        HStack(spacing: 8) {
-                            Button {
-                                if allCleanSelected {
-                                    selectedCleanPaths.removeAll()
-                                } else {
-                                    selectedCleanPaths = Set(pending.map(\.fullPath))
-                                }
-                            } label: {
-                                Label(allCleanSelected ? "取消全选" : "全选", systemImage: allCleanSelected ? "checkmark.circle.fill" : "circle")
-                                    .font(.caption.bold())
+                    let pendingAll = inboxItems.filter { $0.needsClean }
+                    let readyAll = inboxItems.filter { !$0.needsClean }
+                    let pending = activeInboxCategory == "all"
+                        ? pendingAll
+                        : pendingAll.filter { effectiveCategory(for: $0) == activeInboxCategory }
+                    let ready = activeInboxCategory == "all"
+                        ? readyAll
+                        : readyAll.filter { effectiveCategory(for: $0) == activeInboxCategory }
+
+                    if pending.isEmpty && ready.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "line.3.horizontal.decrease.circle")
+                                .font(.title2)
+                                .foregroundStyle(.secondary)
+                            Text("当前分类下暂无待整理项目")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button("查看全部分类") {
+                                activeInboxCategory = "all"
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-
-                            Text("① 待清洗 (\(selCleanCount)/\(pending.count))")
-                                .font(.caption.bold())
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button {
-                                Task { await runBatchClean(pending) }
-                            } label: {
-                                Label("批量清洗", systemImage: "sparkles")
-                                    .font(.caption.bold())
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(selCleanCount == 0 || batchOrgRunning || !orgBusyPath.isEmpty)
                         }
-                        ForEach(pending) { it in
-                            let isChecked = selectedCleanPaths.contains(it.fullPath)
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Button {
-                                        if isChecked { selectedCleanPaths.remove(it.fullPath) }
-                                        else { selectedCleanPaths.insert(it.fullPath) }
-                                    } label: {
-                                        Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
-                                            .font(.title3)
-                                            .foregroundStyle(isChecked ? Color.accentColor : Color.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    Text(it.name).font(.subheadline.weight(.semibold)).lineLimit(2)
-                                }
-                                Text("规范名称 → \(it.suggestedName)").font(.caption).foregroundStyle(.blue)
-                                Text("保留 \(it.keptFiles.count) 项（\(it.totalSizeText)） · 移入 _Trash \(it.junkFiles.count) 项")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                                Button {
-                                    cleanPreviewNewName = it.suggestedName
-                                    uncheckedJunkPaths = []
-                                    cleanPreviewTarget = it
-                                } label: {
-                                    if orgBusyPath == it.fullPath {
-                                        ProgressView().controlSize(.mini)
-                                    } else {
-                                        Label("对比并清洗", systemImage: "sparkles")
-                                            .font(.caption.bold())
-                                            .frame(maxWidth: .infinity)
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .disabled(batchOrgRunning || !orgBusyPath.isEmpty)
-                            }
-                            .padding(12)
-                            .pmlGlassCard(cornerRadius: 12)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                    } else {
+                        if !pending.isEmpty {
+                            inboxPendingSection(pending)
                         }
-                    }
-
-                    if !ready.isEmpty {
-                        let allReadySelected = !ready.isEmpty && ready.allSatisfy { selectedArchivePaths.contains($0.fullPath) }
-                        let selReadyCount = ready.filter { selectedArchivePaths.contains($0.fullPath) }.count
-                        HStack(spacing: 8) {
-                            Button {
-                                if allReadySelected {
-                                    selectedArchivePaths.removeAll()
-                                } else {
-                                    selectedArchivePaths = Set(ready.map(\.fullPath))
-                                }
-                            } label: {
-                                Label(allReadySelected ? "取消全选" : "全选", systemImage: allReadySelected ? "checkmark.circle.fill" : "circle")
-                                    .font(.caption.bold())
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-
-                            Text("② 待归档 (\(selReadyCount)/\(ready.count))")
-                                .font(.caption.bold())
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Menu {
-                                Button("按推荐分类批量归档") {
-                                    Task { await runBatchArchive(ready, fixedCategory: nil) }
-                                }
-                                Divider()
-                                Button("全部送入：影视库") { Task { await runBatchArchive(ready, fixedCategory: "movie") } }
-                                Button("全部送入：创作者") { Task { await runBatchArchive(ready, fixedCategory: "creator") } }
-                                Button("全部送入：图集") { Task { await runBatchArchive(ready, fixedCategory: "gallery") } }
-                                Button("全部送入：漫画") { Task { await runBatchArchive(ready, fixedCategory: "comic") } }
-                                Button("全部送入：合集") { Task { await runBatchArchive(ready, fixedCategory: "collection") } }
-                            } label: {
-                                Label("批量归档", systemImage: "folder.badge.plus")
-                                    .font(.caption.bold())
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.green)
-                            .controlSize(.small)
-                            .disabled(selReadyCount == 0 || batchOrgRunning || !orgBusyPath.isEmpty)
-                        }
-                        ForEach(ready) { it in
-                            let isChecked = selectedArchivePaths.contains(it.fullPath)
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Button {
-                                        if isChecked { selectedArchivePaths.remove(it.fullPath) }
-                                        else { selectedArchivePaths.insert(it.fullPath) }
-                                    } label: {
-                                        Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
-                                            .font(.title3)
-                                            .foregroundStyle(isChecked ? Color.green : Color.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    Text(it.name).font(.subheadline.weight(.semibold)).lineLimit(2)
-                                    Spacer()
-                                    Text("推荐: \(categoryDisplayLabel(itemCategories[it.fullPath] ?? it.suggestedCategory))")
-                                        .font(.caption2.bold())
-                                        .foregroundStyle(.green)
-                                }
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 6) {
-                                        Button("影视库") { Task { await runArchiveItem(it, cat: "movie") } }
-                                            .buttonStyle(.bordered).controlSize(.small)
-                                        Button("创作者") { Task { await runArchiveItem(it, cat: "creator") } }
-                                            .buttonStyle(.bordered).controlSize(.small)
-                                        Button("图集") { Task { await runArchiveItem(it, cat: "gallery") } }
-                                            .buttonStyle(.bordered).controlSize(.small)
-                                        Button("漫画") { Task { await runArchiveItem(it, cat: "comic") } }
-                                            .buttonStyle(.bordered).controlSize(.small)
-                                        Button("合集") { Task { await runArchiveItem(it, cat: "collection") } }
-                                            .buttonStyle(.bordered).controlSize(.small)
-                                    }
-                                }
-                                .disabled(batchOrgRunning || !orgBusyPath.isEmpty)
-                            }
-                            .padding(12)
-                            .pmlGlassCard(cornerRadius: 12)
+                        if !ready.isEmpty {
+                            inboxReadySection(ready)
                         }
                     }
                 }
@@ -1376,6 +1449,484 @@ struct MagnetSearchView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
         }
+        .refreshable {
+            await loadInboxOrganizeState(autoScanIfEmpty: false, preserveEdits: true, silent: true)
+        }
+    }
+
+    private var inboxHeaderCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("收件箱清洗（多端后台同步）").font(.subheadline.bold())
+                    Text(offlineInboxPath).font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    showRulesSheet = true
+                    Task { await loadCleanRules() }
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityLabel("清洗规则")
+
+                Button {
+                    showTrashSheet = true
+                    Task { await loadTrash() }
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityLabel("回收站")
+
+                Button {
+                    Task { await runStartInboxScan() }
+                } label: {
+                    if inboxScanning {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Label("刷新清单", systemImage: "arrow.clockwise")
+                            .font(.caption.bold())
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(inboxScanning)
+            }
+            HStack {
+                Text("上次同步：\(formatRelativeScanTime(inboxScannedAt)) · 垃圾仅移入 _Trash")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("目标目录") {
+                    showOfflineSheet = true
+                }
+                .font(.caption2.bold())
+            }
+        }
+        .padding(12)
+        .pmlGlassCard(cornerRadius: 14)
+    }
+
+    private func inboxScanBanner(_ scan: InboxScanProgress) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.mini)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(scan.totalItems > 0
+                     ? "服务端后台扫描中 (\(scan.scannedItems)/\(scan.totalItems))"
+                     : "服务端后台扫描中…")
+                    .font(.caption.bold())
+                if !scan.currentName.isEmpty {
+                    Text(scan.currentName)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var inboxQueuePanel: some View {
+        let finishedCount = inboxCleanJobs.filter { $0.status == "done" || $0.status == "failed" }.count
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(
+                    inboxActiveCleanCount > 0
+                        ? "后台清洗队列（进行中 \(inboxActiveCleanCount) 项）"
+                        : "后台清洗队列（最近 \(inboxCleanJobs.count) 项）",
+                    systemImage: inboxActiveCleanCount > 0 ? "gearshape.2.fill" : "checkmark.circle.fill"
+                )
+                .font(.caption.bold())
+                Spacer()
+                if finishedCount > 0 {
+                    Button("清除已完成") {
+                        Task { await runClearFinishedCleanJobs() }
+                    }
+                    .font(.caption2.bold())
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+            ForEach(inboxCleanJobs.prefix(8)) { job in
+                HStack(spacing: 8) {
+                    Text(cleanJobStatusLabel(job.status))
+                        .font(.system(size: 10, weight: .bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(cleanJobStatusColor(job.status).opacity(0.16), in: Capsule())
+                        .foregroundStyle(cleanJobStatusColor(job.status))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(job.itemName).font(.caption.weight(.semibold)).lineLimit(1)
+                        Text(cleanJobSubtitle(job))
+                            .font(.caption2)
+                            .foregroundStyle(job.status == "failed" ? Color.red : Color.secondary)
+                            .lineLimit(2)
+                        if job.status == "running" && job.progressTotal > 0 {
+                            ProgressView(value: Double(job.progressDone), total: Double(job.progressTotal))
+                                .progressViewStyle(.linear)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .pmlGlassCard(cornerRadius: 12)
+    }
+
+    private var inboxCategoryFilterBar: some View {
+        let counts = inboxCategoryCounts
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                inboxCategoryPill(id: "all", label: "全部", count: counts["all"] ?? inboxItems.count)
+                ForEach(inboxCategoryMeta, id: \.id) { opt in
+                    inboxCategoryPill(id: opt.id, label: opt.label, count: counts[opt.id] ?? 0)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func inboxCategoryPill(id: String, label: String, count: Int) -> some View {
+        let isActive = activeInboxCategory == id
+        return Button {
+            activeInboxCategory = id
+        } label: {
+            HStack(spacing: 5) {
+                Text(label).font(.caption.bold())
+                Text("\(count)")
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(isActive ? Color.white.opacity(0.24) : Color.secondary.opacity(0.16), in: Capsule())
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(isActive ? Color.accentColor : Color.secondary.opacity(0.12), in: Capsule())
+            .foregroundStyle(isActive ? Color.white : (count == 0 ? Color.secondary : Color.primary))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func inboxPendingSection(_ pending: [InboxPlanItem]) -> some View {
+        let allCleanSelected = !pending.isEmpty && pending.allSatisfy { selectedCleanPaths.contains($0.fullPath) }
+        let selCleanCount = pending.filter { selectedCleanPaths.contains($0.fullPath) }.count
+        let groups = buildInboxCategoryGroups(pending)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    if allCleanSelected {
+                        for it in pending { selectedCleanPaths.remove(it.fullPath) }
+                    } else {
+                        for it in pending { selectedCleanPaths.insert(it.fullPath) }
+                    }
+                } label: {
+                    Label(allCleanSelected ? "取消全选" : "全选", systemImage: allCleanSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.caption.bold())
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Text("① 待清洗 (\(selCleanCount)/\(pending.count))")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    Task { await runBatchClean(pending) }
+                } label: {
+                    Label("后台批量清洗", systemImage: "sparkles")
+                        .font(.caption.bold())
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(selCleanCount == 0 || batchOrgRunning || !orgBusyPath.isEmpty || !recomputingCategoryPath.isEmpty)
+            }
+
+            Toggle(isOn: $archiveAfterClean) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("清洗后自动归档").font(.caption.bold())
+                    Text("提交清洗时同时按各条目当前分类自动归档").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .pmlGlassCard(cornerRadius: 10)
+
+            ForEach(groups) { grp in
+                if activeInboxCategory == "all" {
+                    inboxCategoryGroupHeader(grp, isArchiveSection: false)
+                }
+                ForEach(grp.items) { it in
+                    inboxPendingCard(it)
+                }
+            }
+        }
+    }
+
+    private func inboxPendingCard(_ it: InboxPlanItem) -> some View {
+        let isChecked = selectedCleanPaths.contains(it.fullPath)
+        let activeJob = activeCleanJob(for: it.fullPath)
+        let cat = effectiveCategory(for: it)
+        let displayNewName = customRenameMap[it.fullPath] ?? it.suggestedName
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Button {
+                    if isChecked { selectedCleanPaths.remove(it.fullPath) }
+                    else { selectedCleanPaths.insert(it.fullPath) }
+                } label: {
+                    Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isChecked ? Color.accentColor : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(activeJob != nil)
+
+                Text(it.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+                Spacer()
+                if let job = activeJob {
+                    Text(job.status == "running" ? "清洗中 \(job.progressDone)/\(job.progressTotal)" : "排队中")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.blue.opacity(0.16), in: Capsule())
+                        .foregroundStyle(.blue)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text("当前分类").font(.caption2).foregroundStyle(.secondary)
+                Picker("分类", selection: Binding(
+                    get: { cat },
+                    set: { newCat in Task { await handleCategoryChange(it, newCategory: newCat) } }
+                )) {
+                    ForEach(inboxCategoryMeta, id: \.id) { opt in
+                        Text(opt.label).tag(opt.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .disabled(activeJob != nil || !recomputingCategoryPath.isEmpty || !orgBusyPath.isEmpty || batchOrgRunning)
+
+                if it.presetCategory != nil {
+                    Text("已定性")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.16), in: Capsule())
+                        .foregroundStyle(.green)
+                }
+                Spacer()
+                if recomputingCategoryPath == it.fullPath {
+                    ProgressView().controlSize(.mini)
+                } else if archiveAfterClean {
+                    Text(categoryDestinationLabel(cat))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Text("规范名称 → \(displayNewName)").font(.caption).foregroundStyle(.blue)
+            HStack(spacing: 8) {
+                Text("保留 \(it.keptFiles.count) 项（\(it.totalSizeText)） · 移入 _Trash \(it.junkFiles.count) 项")
+                    .font(.caption2).foregroundStyle(.secondary)
+                if let lv = it.flattenLevels, lv > 0 {
+                    Text("剥离 \(lv) 层空壳")
+                        .font(.caption2)
+                        .foregroundStyle(.cyan)
+                }
+            }
+
+            if let renames = it.fileRenames, !renames.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("文件去水印预览（\(renames.count) 项）")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.blue)
+                    ForEach(renames.prefix(3)) { fr in
+                        Text("\(fr.oldName) → \(fr.newName)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            Button {
+                cleanPreviewNewName = displayNewName
+                uncheckedJunkPaths = []
+                manualTrashPaths = []
+                cleanPreviewTarget = it
+            } label: {
+                if orgBusyPath == it.fullPath || activeJob?.status == "running" {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Label(activeJob != nil ? "后台清洗中…" : "对比并清洗", systemImage: "sparkles")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(batchOrgRunning || activeJob != nil || !orgBusyPath.isEmpty || !recomputingCategoryPath.isEmpty)
+        }
+        .padding(12)
+        .pmlGlassCard(cornerRadius: 12)
+    }
+
+    private func inboxReadySection(_ ready: [InboxPlanItem]) -> some View {
+        let allReadySelected = !ready.isEmpty && ready.allSatisfy { selectedArchivePaths.contains($0.fullPath) }
+        let selReadyCount = ready.filter { selectedArchivePaths.contains($0.fullPath) }.count
+        let groups = buildInboxCategoryGroups(ready)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    if allReadySelected {
+                        for it in ready { selectedArchivePaths.remove(it.fullPath) }
+                    } else {
+                        for it in ready { selectedArchivePaths.insert(it.fullPath) }
+                    }
+                } label: {
+                    Label(allReadySelected ? "取消全选" : "全选", systemImage: allReadySelected ? "checkmark.circle.fill" : "circle")
+                        .font(.caption.bold())
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Text("② 已清洗 · 待归档 (\(selReadyCount)/\(ready.count))")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Menu {
+                    Button("按各自当前分类批量归档") {
+                        Task { await runBatchArchive(ready, fixedCategory: nil) }
+                    }
+                    Divider()
+                    ForEach(inboxCategoryMeta, id: \.id) { opt in
+                        Button("全部送入：\(opt.label)") {
+                            Task { await runBatchArchive(ready, fixedCategory: opt.id) }
+                        }
+                    }
+                } label: {
+                    Label("批量归档", systemImage: "folder.badge.plus")
+                        .font(.caption.bold())
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+                .controlSize(.small)
+                .disabled(selReadyCount == 0 || batchOrgRunning || !orgBusyPath.isEmpty)
+            }
+
+            ForEach(groups) { grp in
+                if activeInboxCategory == "all" {
+                    inboxCategoryGroupHeader(grp, isArchiveSection: true)
+                }
+                ForEach(grp.items) { it in
+                    inboxReadyCard(it)
+                }
+            }
+        }
+    }
+
+    private func inboxReadyCard(_ it: InboxPlanItem) -> some View {
+        let isChecked = selectedArchivePaths.contains(it.fullPath)
+        let cat = effectiveCategory(for: it)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button {
+                    if isChecked { selectedArchivePaths.remove(it.fullPath) }
+                    else { selectedArchivePaths.insert(it.fullPath) }
+                } label: {
+                    Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isChecked ? Color.green : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                Text(it.name).font(.subheadline.weight(.semibold)).lineLimit(2)
+                Spacer()
+                Text("推荐: \(categoryDisplayLabel(cat))")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.green)
+            }
+            Text("\(it.keptFiles.count) 个文件 · \(it.totalSizeText)")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    Button("手动精调") {
+                        cleanPreviewNewName = customRenameMap[it.fullPath] ?? it.suggestedName
+                        uncheckedJunkPaths = []
+                        manualTrashPaths = []
+                        cleanPreviewTarget = it
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    ForEach(inboxCategoryMeta, id: \.id) { opt in
+                        if opt.id == cat {
+                            Button(opt.label) { Task { await runArchiveItem(it, cat: opt.id) } }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.green)
+                                .controlSize(.small)
+                        } else {
+                            Button(opt.label) { Task { await runArchiveItem(it, cat: opt.id) } }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                    }
+                }
+            }
+            .disabled(batchOrgRunning || !orgBusyPath.isEmpty)
+        }
+        .padding(12)
+        .pmlGlassCard(cornerRadius: 12)
+    }
+
+    private func inboxCategoryGroupHeader(_ grp: InboxCategoryGroup, isArchiveSection: Bool) -> some View {
+        let selSet = isArchiveSection ? selectedArchivePaths : selectedCleanPaths
+        let allSelected = !grp.items.isEmpty && grp.items.allSatisfy { selSet.contains($0.fullPath) }
+        return HStack(spacing: 8) {
+            Text(grp.label)
+                .font(.caption2.bold())
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(categoryBadgeColor(grp.category).opacity(0.18), in: Capsule())
+                .foregroundStyle(categoryBadgeColor(grp.category))
+            Text(grp.destination)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text("\(grp.items.count) 项")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Button(allSelected ? "取消本类" : "选本类") {
+                if isArchiveSection {
+                    for it in grp.items {
+                        if allSelected { selectedArchivePaths.remove(it.fullPath) }
+                        else { selectedArchivePaths.insert(it.fullPath) }
+                    }
+                } else {
+                    for it in grp.items {
+                        if allSelected { selectedCleanPaths.remove(it.fullPath) }
+                        else { selectedCleanPaths.insert(it.fullPath) }
+                    }
+                }
+            }
+            .font(.caption2.bold())
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
     }
 
     private func dirPickerRow(label: String, text: Binding<String>, field: CloudFolderPickerField) -> some View {
@@ -1402,7 +1953,7 @@ struct MagnetSearchView: View {
         return fullPath.split(separator: "/").last.map(String.init) ?? fullPath
     }
 
-    private func computeCleanAfterRows(_ it: InboxPlanItem) -> [(fullPath: String, rel: String, sizeText: String, renamed: Bool, rescued: Bool)] {
+    private func computeCleanAfterRows(_ it: InboxPlanItem, flattenAll: Bool = false) -> [(fullPath: String, rel: String, sizeText: String, renamed: Bool, rescued: Bool)] {
         var renameMap: [String: String] = [:]
         for r in (it.fileRenames ?? []) {
             renameMap[r.fullPath] = r.newName
@@ -1418,19 +1969,22 @@ struct MagnetSearchView: View {
             var rel = (!flatPrefix.isEmpty && fp.hasPrefix(flatPrefix))
                 ? String(fp.dropFirst(flatPrefix.count))
                 : relativePath(fp, root: it.fullPath)
+            var renamed = false
+            var fileName = rel.split(separator: "/").last.map(String.init) ?? rel
             if let nn = renameMap[fp] {
+                fileName = nn
+                renamed = true
                 if let idx = rel.lastIndex(of: "/") {
                     rel = String(rel[...idx]) + nn
                 } else {
                     rel = nn
                 }
-                return (rel, true)
             }
-            return (rel, false)
+            return (flattenAll ? fileName : rel, renamed)
         }
 
         var rows: [(String, String, String, Bool, Bool)] = []
-        for f in it.keptFiles {
+        for f in it.keptFiles where !manualTrashPaths.contains(f.fullPath) {
             let (rel, renamed) = mapPath(f.fullPath)
             rows.append((f.fullPath, rel, f.sizeText, renamed, false))
         }
@@ -1467,72 +2021,427 @@ struct MagnetSearchView: View {
             offlineMessage = res.message
             await loadTrash()
             if inboxHasScanned {
-                await runScanInbox()
+                await runStartInboxScan()
             }
         } catch {
             trashError = error.localizedDescription
         }
     }
 
-    private func runScanInbox() async {
-        guard let client = model.apiClient else { return }
-        inboxScanning = true
-        inboxError = ""
-        defer { inboxScanning = false }
-        do {
-            let res = try await client.scanOfflineInbox()
-            inboxItems = res.items
+    private func effectiveCategory(for it: InboxPlanItem) -> String {
+        itemCategories[it.fullPath] ?? it.presetCategory ?? it.suggestedCategory
+    }
+
+    private var inboxCategoryCounts: [String: Int] {
+        var counts: [String: Int] = ["all": inboxItems.count]
+        for opt in inboxCategoryMeta { counts[opt.id] = 0 }
+        for it in inboxItems {
+            let cat = effectiveCategory(for: it)
+            counts[cat, default: 0] += 1
+        }
+        return counts
+    }
+
+    private func buildInboxCategoryGroups(_ items: [InboxPlanItem]) -> [InboxCategoryGroup] {
+        var buckets: [String: [InboxPlanItem]] = [:]
+        for it in items {
+            let cat = effectiveCategory(for: it)
+            buckets[cat, default: []].append(it)
+        }
+        var groups: [InboxCategoryGroup] = []
+        for opt in inboxCategoryMeta {
+            if let list = buckets.removeValue(forKey: opt.id), !list.isEmpty {
+                groups.append(InboxCategoryGroup(category: opt.id, label: opt.label, destination: opt.destination, items: list))
+            }
+        }
+        for (cat, list) in buckets.sorted(by: { $0.key < $1.key }) where !list.isEmpty {
+            groups.append(InboxCategoryGroup(category: cat, label: categoryDisplayLabel(cat), destination: "按分类归档", items: list))
+        }
+        return groups
+    }
+
+    private func activeCleanJob(for path: String) -> InboxCleanJob? {
+        inboxCleanJobs.first { $0.itemPath == path && ($0.status == "running" || $0.status == "queued") }
+    }
+
+    private func categoryDestinationLabel(_ cat: String) -> String {
+        inboxCategoryMeta.first(where: { $0.id == cat })?.destination ?? "按分类归档"
+    }
+
+    private func categoryBadgeColor(_ cat: String) -> Color {
+        switch cat {
+        case "movie": return .blue
+        case "comic": return .pink
+        case "gallery": return .purple
+        case "creator": return .teal
+        case "collection": return .orange
+        default: return .accentColor
+        }
+    }
+
+    private func cleanJobStatusLabel(_ status: String) -> String {
+        switch status {
+        case "running": return "清洗中"
+        case "queued": return "排队中"
+        case "done": return "已完成"
+        default: return "失败"
+        }
+    }
+
+    private func cleanJobStatusColor(_ status: String) -> Color {
+        switch status {
+        case "running": return .blue
+        case "queued": return .orange
+        case "done": return .green
+        default: return .red
+        }
+    }
+
+    private func cleanJobSubtitle(_ job: InboxCleanJob) -> String {
+        if job.status == "running" {
+            return "\(job.stage) (\(job.progressDone)/\(job.progressTotal))"
+        }
+        if job.status == "queued" {
+            return job.stage.isEmpty ? "等待服务端串行通道…" : job.stage
+        }
+        if job.status == "done" {
+            return job.message.isEmpty ? "清洗完成" : job.message
+        }
+        return job.error.isEmpty ? "清洗失败" : job.error
+    }
+
+    private func formatRelativeScanTime(_ ts: Int64?) -> String {
+        guard let ts, ts > 0 else { return "尚未扫描" }
+        let now = Int64(Date().timeIntervalSince1970)
+        let diff = max(0, now - ts)
+        if diff < 60 { return "刚刚" }
+        if diff < 3600 { return "\(diff / 60) 分钟前" }
+        if diff < 86400 { return "\(diff / 3600) 小时前" }
+        let df = DateFormatter()
+        df.dateFormat = "MM-dd HH:mm"
+        return df.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+    }
+
+    private func stopOrganizePolling() {
+        organizePollTask?.cancel()
+        organizePollTask = nil
+    }
+
+    private func ensureOrganizePolling(shouldPoll: Bool) {
+        if !shouldPoll {
+            stopOrganizePolling()
+            return
+        }
+        guard organizePollTask == nil else { return }
+        organizePollTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if Task.isCancelled { break }
+                await loadInboxOrganizeState(autoScanIfEmpty: false, preserveEdits: true, silent: true)
+            }
+        }
+    }
+
+    @MainActor
+    private func applyOrganizeState(_ st: InboxOrganizeState, preserveEdits: Bool) {
+        let prevScannedAt = inboxScannedAt
+        let wasScanning = inboxScanProgress?.running ?? false
+        let prevActiveClean = inboxActiveCleanCount
+        let prevMap = Dictionary(uniqueKeysWithValues: inboxItems.map { ($0.fullPath, $0) })
+
+        inboxItems = st.items
+        inboxHasScanned = st.hasSnapshot
+        inboxScannedAt = st.scannedAt
+        inboxScanProgress = st.scan
+        inboxCleanJobs = st.cleanJobs
+        inboxActiveCleanCount = st.activeCleanCount
+        inboxStateLoaded = true
+
+        offlineInboxPath = st.config.inboxPath
+        offlineMovieDir = st.config.movieDir
+        offlineCreatorPendingDir = st.config.creatorPendingDir ?? ""
+        offlineGalleryDir = st.config.galleryPendingDir ?? st.config.galleryDir
+        offlineComicDir = st.config.comicPendingDir ?? st.config.comicDir
+        offlineCollectionPendingDir = st.config.collectionPendingDir ?? ""
+
+        if let err = st.scan.lastError, !st.scan.running, !err.isEmpty {
+            inboxError = err
+        }
+
+        let validPaths = Set(st.items.map(\.fullPath))
+        if !preserveEdits || (prevScannedAt != nil && st.scannedAt != nil && st.scannedAt != prevScannedAt) {
             selectedCleanPaths = []
             selectedArchivePaths = []
-            var cats: [String: String] = [:]
-            for it in res.items { cats[it.fullPath] = it.suggestedCategory }
-            itemCategories = cats
-            inboxHasScanned = true
-            offlineInboxPath = res.config.inboxPath
-            offlineMovieDir = res.config.movieDir
-            offlineCreatorPendingDir = res.config.creatorPendingDir ?? ""
-            offlineComicDir = res.config.comicPendingDir ?? res.config.comicDir
-            offlineGalleryDir = res.config.galleryPendingDir ?? res.config.galleryDir
-            offlineCollectionPendingDir = res.config.collectionPendingDir ?? ""
+            uncheckedJunkPaths = []
+            manualTrashPaths = []
+            flattenAllMap = [:]
+            var catMap: [String: String] = [:]
+            var renMap: [String: String] = [:]
+            for it in st.items {
+                catMap[it.fullPath] = it.presetCategory ?? it.suggestedCategory
+                renMap[it.fullPath] = it.suggestedName
+            }
+            itemCategories = catMap
+            customRenameMap = renMap
+        } else {
+            var catMap = itemCategories
+            var renMap = customRenameMap
+            for it in st.items {
+                let prev = prevMap[it.fullPath]
+                if catMap[it.fullPath] == nil || catMap[it.fullPath] == (prev?.presetCategory ?? prev?.suggestedCategory) {
+                    catMap[it.fullPath] = it.presetCategory ?? it.suggestedCategory
+                }
+                if renMap[it.fullPath] == nil || renMap[it.fullPath] == prev?.suggestedName {
+                    renMap[it.fullPath] = it.suggestedName
+                }
+            }
+            itemCategories = catMap
+            customRenameMap = renMap
+            selectedCleanPaths = selectedCleanPaths.intersection(validPaths)
+            selectedArchivePaths = selectedArchivePaths.intersection(validPaths)
+        }
+
+        if let cur = cleanPreviewTarget {
+            if let updated = st.items.first(where: { $0.fullPath == cur.fullPath }) {
+                cleanPreviewTarget = updated
+            } else {
+                cleanPreviewTarget = nil
+            }
+        }
+
+        if wasScanning && !st.scan.running && (st.scan.lastError ?? "").isEmpty {
+            offlineMessage = "收件箱后台扫描完成，共 \(st.items.count) 项"
+        } else if prevActiveClean > 0 && st.activeCleanCount == 0 {
+            offlineMessage = "服务端后台清洗队列已全部处理完成"
+        }
+
+        ensureOrganizePolling(shouldPoll: st.scan.running || st.activeCleanCount > 0)
+    }
+
+    private func loadInboxOrganizeState(
+        autoScanIfEmpty: Bool = false,
+        preserveEdits: Bool = true,
+        silent: Bool = false
+    ) async {
+        guard let client = model.apiClient else { return }
+        if !silent {
+            inboxError = ""
+        }
+        do {
+            let st = try await client.getInboxOrganizeState()
+            applyOrganizeState(st, preserveEdits: preserveEdits)
+            if autoScanIfEmpty && !st.hasSnapshot && !st.scan.running {
+                await runStartInboxScan()
+            }
+        } catch {
+            if !silent {
+                inboxError = error.localizedDescription
+            }
+            inboxStateLoaded = true
+        }
+    }
+
+    private func runStartInboxScan() async {
+        guard let client = model.apiClient else { return }
+        inboxScanStarting = true
+        inboxError = ""
+        defer { inboxScanStarting = false }
+        do {
+            let st = try await client.startInboxScan()
+            applyOrganizeState(st, preserveEdits: true)
+            offlineMessage = "已启动服务端后台扫描，可随时切换页面"
         } catch {
             inboxError = error.localizedDescription
         }
     }
 
-    private func runCleanItem(
+    private func handleCategoryChange(_ it: InboxPlanItem, newCategory: String) async {
+        guard let client = model.apiClient, recomputingCategoryPath.isEmpty else { return }
+        recomputingCategoryPath = it.fullPath
+        inboxError = ""
+        defer { recomputingCategoryPath = "" }
+        do {
+            let updated = try await client.recomputeInboxItemCategory(itemPath: it.fullPath, category: newCategory)
+            if let idx = inboxItems.firstIndex(where: { $0.fullPath == it.fullPath }) {
+                inboxItems[idx] = updated
+            }
+            itemCategories[it.fullPath] = newCategory
+            customRenameMap[it.fullPath] = updated.suggestedName
+            if newCategory == "comic" {
+                flattenAllMap.removeValue(forKey: it.fullPath)
+            }
+            if cleanPreviewTarget?.fullPath == it.fullPath {
+                cleanPreviewTarget = updated
+                cleanPreviewNewName = updated.suggestedName
+            }
+            offlineMessage = "已切换为\(categoryDisplayLabel(newCategory))，清洗方案已重算"
+        } catch {
+            inboxError = error.localizedDescription
+        }
+    }
+
+    private func buildCleanRequestDict(
         _ it: InboxPlanItem,
         customName: String? = nil,
-        excludedTrash: Set<String> = []
+        excludedTrash: Set<String> = [],
+        flattenAll: Bool? = nil
+    ) -> [String: Any] {
+        let cat = effectiveCategory(for: it)
+        var trashPaths = it.junkFiles.map(\.fullPath).filter { !excludedTrash.contains($0) }
+        trashPaths.append(contentsOf: it.keptFiles.map(\.fullPath).filter { manualTrashPaths.contains($0) })
+        let trashSet = Set(trashPaths)
+        let targetName = (customName ?? customRenameMap[it.fullPath] ?? it.suggestedName)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveFlatten = cat != "comic" && (flattenAll ?? flattenAllMap[it.fullPath] ?? false)
+
+        var dict: [String: Any] = [
+            "itemPath": it.fullPath,
+            "trashPaths": trashPaths,
+            "category": cat,
+            "archiveAfterClean": archiveAfterClean,
+            "flattenAllToRoot": effectiveFlatten,
+        ]
+        let renames = (it.fileRenames ?? []).filter { !trashSet.contains($0.fullPath) }
+        if !renames.isEmpty {
+            dict["fileRenames"] = renames.map { ["fullPath": $0.fullPath, "oldName": $0.oldName, "newName": $0.newName] }
+        }
+        if let src = it.flattenSourceDir, !src.isEmpty { dict["flattenSourceDir"] = src }
+        if let wrap = it.flattenWrapperDir, !wrap.isEmpty { dict["flattenWrapperDir"] = wrap }
+        if !targetName.isEmpty && targetName != it.name { dict["newName"] = targetName }
+        return dict
+    }
+
+    private func enqueueSingleClean(
+        _ it: InboxPlanItem,
+        customName: String? = nil,
+        excludedTrash: Set<String> = [],
+        flattenAll: Bool = false
     ) async {
         guard let client = model.apiClient else { return }
         orgBusyPath = it.fullPath
         inboxError = ""
         defer { orgBusyPath = "" }
-        let selectedTrash = it.junkFiles
-            .map { $0.fullPath }
-            .filter { !excludedTrash.contains($0) }
-        let targetName = (customName ?? it.suggestedName).trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            let res = try await client.executeInboxClean(
-                itemPath: it.fullPath,
-                trashPaths: selectedTrash,
-                fileRenames: it.fileRenames,
-                flattenSourceDir: it.flattenSourceDir,
-                flattenWrapperDir: it.flattenWrapperDir,
-                newName: (!targetName.isEmpty && targetName != it.name) ? targetName : nil
-            )
-            if let idx = inboxItems.firstIndex(where: { $0.fullPath == it.fullPath }) {
-                let prevCat = itemCategories[it.fullPath] ?? it.suggestedCategory
-                inboxItems[idx].fullPath = res.newPath
-                if !targetName.isEmpty { inboxItems[idx].name = targetName }
-                inboxItems[idx].junkFiles = it.junkFiles.filter { !selectedTrash.contains($0.fullPath) }
-                inboxItems[idx].fileRenames = []
-                inboxItems[idx].needsClean = false
-                itemCategories[res.newPath] = prevCat
-            }
+            let req = buildCleanRequestDict(it, customName: customName, excludedTrash: excludedTrash, flattenAll: flattenAll)
+            let st = try await client.enqueueInboxClean(items: [req])
+            applyOrganizeState(st, preserveEdits: true)
             selectedCleanPaths.remove(it.fullPath)
+            offlineMessage = "已提交「\(it.name)」至服务端后台清洗队列"
         } catch {
             inboxError = error.localizedDescription
+        }
+    }
+
+    private func runBatchClean(_ pending: [InboxPlanItem]) async {
+        guard let client = model.apiClient else { return }
+        let targets = pending.filter { selectedCleanPaths.contains($0.fullPath) && activeCleanJob(for: $0.fullPath) == nil }
+        guard !targets.isEmpty, !batchOrgRunning else { return }
+        batchOrgRunning = true
+        inboxError = ""
+        defer { batchOrgRunning = false }
+        do {
+            let requests = targets.map { buildCleanRequestDict($0) }
+            let st = try await client.enqueueInboxClean(items: requests)
+            applyOrganizeState(st, preserveEdits: true)
+            for t in targets { selectedCleanPaths.remove(t.fullPath) }
+            offlineMessage = "已将 \(targets.count) 项提交至服务端后台清洗队列"
+        } catch {
+            inboxError = error.localizedDescription
+        }
+    }
+
+    private func runClearFinishedCleanJobs() async {
+        guard let client = model.apiClient else { return }
+        do {
+            let st = try await client.clearFinishedInboxCleanJobs()
+            applyOrganizeState(st, preserveEdits: true)
+        } catch {
+            inboxError = error.localizedDescription
+        }
+    }
+
+    private func loadCleanRules() async {
+        guard let client = model.apiClient else { return }
+        rulesLoading = true
+        rulesError = ""
+        defer { rulesLoading = false }
+        do {
+            cleanRules = try await client.listInboxCleanRules()
+        } catch {
+            rulesError = error.localizedDescription
+        }
+    }
+
+    private func saveNewCleanRule() async {
+        guard let client = model.apiClient else { return }
+        let pattern = ruleFormPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pattern.isEmpty, !rulesSaving else { return }
+        rulesSaving = true
+        rulesError = ""
+        defer { rulesSaving = false }
+        do {
+            let maxMb = Double(ruleFormMaxSizeMb.trimmingCharacters(in: .whitespacesAndNewlines))
+            _ = try await client.saveInboxCleanRule(
+                ruleType: ruleFormType,
+                pattern: pattern,
+                replacement: ruleFormType == "rename_strip" ? ruleFormReplacement : "",
+                isRegex: ruleFormIsRegex,
+                maxSizeMb: (ruleFormType == "junk_delete" && (maxMb ?? 0) > 0) ? maxMb : nil,
+                enabled: true,
+                note: ruleFormNote.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            ruleFormPattern = ""
+            ruleFormReplacement = ""
+            ruleFormMaxSizeMb = ""
+            ruleFormNote = ""
+            ruleFormIsRegex = false
+            await loadCleanRules()
+            await loadInboxOrganizeState(autoScanIfEmpty: false, preserveEdits: false, silent: true)
+        } catch {
+            rulesError = error.localizedDescription
+        }
+    }
+
+    private func toggleCleanRuleEnabled(_ rule: InboxCleanRule) async {
+        guard let client = model.apiClient else { return }
+        rulesError = ""
+        do {
+            _ = try await client.saveInboxCleanRule(
+                id: rule.id,
+                ruleType: rule.ruleType,
+                pattern: rule.pattern,
+                replacement: rule.replacement,
+                isRegex: rule.isRegex,
+                maxSizeMb: rule.maxSizeMb,
+                enabled: !rule.enabled,
+                note: rule.note
+            )
+            await loadCleanRules()
+            await loadInboxOrganizeState(autoScanIfEmpty: false, preserveEdits: false, silent: true)
+        } catch {
+            rulesError = error.localizedDescription
+        }
+    }
+
+    private func removeCleanRule(_ rule: InboxCleanRule) async {
+        guard let client = model.apiClient else { return }
+        rulesError = ""
+        do {
+            _ = try await client.deleteInboxCleanRule(id: rule.id)
+            await loadCleanRules()
+            await loadInboxOrganizeState(autoScanIfEmpty: false, preserveEdits: false, silent: true)
+        } catch {
+            rulesError = error.localizedDescription
+        }
+    }
+
+    private func ruleTypeLabel(_ type: String) -> String {
+        switch type {
+        case "junk_delete": return "自动删广告"
+        case "keep_whitelist": return "保护防误删"
+        case "rename_strip": return "去水印/替换"
+        case "rename_protect": return "保持原名"
+        default: return type
         }
     }
 
@@ -1559,24 +2468,6 @@ struct MagnetSearchView: View {
         case "collection": return "合集"
         default: return cat
         }
-    }
-
-    private func runBatchClean(_ pending: [InboxPlanItem]) async {
-        let targets = pending.filter { selectedCleanPaths.contains($0.fullPath) }
-        guard !targets.isEmpty, !batchOrgRunning else { return }
-        batchOrgRunning = true
-        inboxError = ""
-        defer {
-            batchOrgRunning = false
-            batchOrgProgress = ""
-        }
-        var succeeded = 0
-        for (i, item) in targets.enumerated() {
-            batchOrgProgress = "正在清洗 \(i + 1)/\(targets.count)：\(item.name)"
-            await runCleanItem(item)
-            if inboxError.isEmpty { succeeded += 1 }
-        }
-        offlineMessage = "批量清洗完成：\(succeeded)/\(targets.count) 项"
     }
 
     private func runBatchArchive(_ ready: [InboxPlanItem], fixedCategory: String?) async {
@@ -1796,6 +2687,14 @@ struct MagnetSearchView: View {
 
 private enum CloudFolderPickerField: String {
     case inbox, movie, creator, gallery, comic, collection
+}
+
+private struct InboxCategoryGroup: Identifiable {
+    let category: String
+    let label: String
+    let destination: String
+    let items: [InboxPlanItem]
+    var id: String { category }
 }
 
 private struct CloudFolderPickerTarget: Identifiable {

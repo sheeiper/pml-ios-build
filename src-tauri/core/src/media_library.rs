@@ -1892,8 +1892,11 @@ pub struct AlistTestResult {
     pub message: String,
 }
 
+const ALIST_DIRECT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 static ALIST_ACCEL_CLIENT: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
+        .user_agent(ALIST_DIRECT_USER_AGENT)
         .timeout(Duration::from_secs(8))
         .redirect(Policy::none())
         .build()
@@ -2277,6 +2280,11 @@ pub async fn resolve_direct_playback_url(
                     }
                 }
             }
+        }
+        if raw_url.is_some()
+            && !headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent"))
+        {
+            headers.insert("User-Agent".to_string(), ALIST_DIRECT_USER_AGENT.to_string());
         }
         if let Some(ref url) = raw_url {
             if let Ok(mut guard) = ALIST_ACCEL_URL_CACHE.lock() {

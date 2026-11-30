@@ -1080,6 +1080,7 @@ struct InboxPlanItem: Decodable, Identifiable, Hashable {
     let totalSizeText: String
     let suggestedName: String
     let suggestedCategory: String
+    let presetCategory: String?
     var needsClean: Bool
     let flattenSourceDir: String?
     let flattenWrapperDir: String?
@@ -1087,6 +1088,65 @@ struct InboxPlanItem: Decodable, Identifiable, Hashable {
     let keptFiles: [InboxFileEntry]
     var junkFiles: [InboxFileEntry]
     var fileRenames: [InboxFileRename]?
+    let subDirs: [InboxFileEntry]?
+}
+
+struct InboxScanProgress: Decodable, Hashable {
+    let running: Bool
+    let scannedItems: Int
+    let totalItems: Int
+    let currentName: String
+    let startedAt: Int64?
+    let finishedAt: Int64?
+    let lastError: String?
+}
+
+struct InboxCleanJob: Decodable, Identifiable, Hashable {
+    let id: String
+    let batchId: String
+    let itemPath: String
+    let itemName: String
+    let status: String
+    let stage: String
+    let progressDone: Int
+    let progressTotal: Int
+    let movedTrashCount: Int
+    let renamedFilesCount: Int
+    let newPath: String
+    let message: String
+    let error: String
+    let createdAt: Int64
+    let updatedAt: Int64
+}
+
+struct InboxOrganizeState: Decodable {
+    let inboxPath: String
+    let trashPath: String
+    let config: OfflineDownloadConfig
+    let hasSnapshot: Bool
+    let scannedAt: Int64?
+    let updatedAt: Int64?
+    let items: [InboxPlanItem]
+    let scan: InboxScanProgress
+    let cleanJobs: [InboxCleanJob]
+    let activeCleanCount: Int
+}
+
+struct InboxCleanRule: Decodable, Identifiable, Hashable {
+    let id: String
+    let name: String?
+    let ruleType: String
+    let pattern: String
+    let replacement: String
+    let isRegex: Bool
+    let maxSizeMb: Double?
+    let enabled: Bool
+    let note: String
+    let createdAt: Int64
+}
+
+struct DeleteInboxCleanRuleResponse: Decodable {
+    let ok: Bool
 }
 
 struct InboxScanResponse: Decodable {
