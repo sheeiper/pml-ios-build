@@ -219,18 +219,24 @@ struct ComicLibraryView: View {
         .onDisappear { batchPollTask?.cancel() }
     }
 
+    private var hasUntranslatedShelfItems: Bool {
+        items.contains {
+            ($0.translatedTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
     @ToolbarContentBuilder
     private var toolbarItems: some ToolbarContent {
-        if tab == .shelf {
-            ToolbarItem(placement: .topBarTrailing) {
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            switch tab {
+            case .shelf:
                 Button {
                     showFilterSheet = true
                 } label: {
                     Image(systemName: activeFilterCount > 0 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                 }
                 .accessibilityLabel("筛选与排序")
-            }
-            ToolbarItem(placement: .topBarTrailing) {
+
                 Button {
                     Task { await translateCurrentPage() }
                 } label: {
@@ -241,25 +247,23 @@ struct ComicLibraryView: View {
                     }
                 }
                 .accessibilityLabel("翻译本页")
-                .disabled(translatingTitles || items.filter { $0.translatedTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false }.isEmpty)
-            }
-        } else if tab == .galleries {
-            ToolbarItem(placement: .topBarTrailing) {
+                .disabled(translatingTitles || !hasUntranslatedShelfItems)
+            case .galleries:
                 Button {
                     showGalleryFilterSheet = true
                 } label: {
                     Image(systemName: "line.3.horizontal.decrease.circle")
                 }
                 .accessibilityLabel("图集筛选与排序")
-            }
-        } else if tab == .online {
-            ToolbarItem(placement: .topBarTrailing) {
+            case .online:
                 Button {
                     showOnlineFilterSheet = true
                 } label: {
                     Image(systemName: "line.3.horizontal.decrease.circle")
                 }
                 .accessibilityLabel("在线漫画源与筛选")
+            case .data:
+                EmptyView()
             }
         }
     }
