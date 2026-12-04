@@ -107,6 +107,64 @@ struct ComicLibraryView: View {
     ]
 
     var body: some View {
+        mainTabStack
+            .sheet(item: $selectedWork) { work in
+                comicDetailSheet(work)
+            }
+            .sheet(item: $coverPickerWork) { work in
+                coverPickerSheet(work)
+            }
+            .sheet(isPresented: $showFilterSheet) {
+                filterSheetView
+            }
+            .sheet(item: $locateTarget) { loc in
+                NavigationStack {
+                    DirectoryView(root: loc.root, path: loc.path, domain: "comics", titleOverride: loc.title)
+                        .environmentObject(model)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("关闭") { locateTarget = nil }
+                            }
+                        }
+                }
+            }
+            .alert("移入回收站", isPresented: Binding(
+                get: { trashConfirmWork != nil },
+                set: { if !$0 { trashConfirmWork = nil } }
+            )) {
+                Button("取消", role: .cancel) { trashConfirmWork = nil }
+                Button("移入回收站", role: .destructive) {
+                    if let w = trashConfirmWork {
+                        trashConfirmWork = nil
+                        Task { await moveComicToTrash(w) }
+                    }
+                }
+            } message: {
+                Text("确定将「\(trashConfirmWork?.displayTitle ?? "")」移入网盘回收站吗？")
+            }
+            .fullScreenCover(item: $comicTarget) { target in
+                ComicReaderView(
+                    target: target,
+                    chapters: readerChapters,
+                    onSelectChapter: { nextId in
+                        selectReaderVolume(volumeId: nextId)
+                    }
+                )
+                .environmentObject(model)
+            }
+            .fullScreenCover(item: $folderTarget) { target in
+                ComicFolderReaderView(
+                    target: target,
+                    chapters: readerChapters,
+                    onSelectChapter: { nextId in
+                        selectReaderVolume(volumeId: nextId)
+                    }
+                )
+                .environmentObject(model)
+            }
+    }
+
+    private var mainTabStack: some View {
         VStack(spacing: 0) {
             Picker("分区", selection: $tab) {
                 ForEach(ComicTab.allCases) { Text($0.rawValue).tag($0) }
@@ -142,47 +200,7 @@ struct ComicLibraryView: View {
         .navigationTitle("漫画与图集")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if tab == .shelf {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showFilterSheet = true
-                    } label: {
-                        Image(systemName: activeFilterCount > 0 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                    }
-                    .accessibilityLabel("筛选与排序")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await translateCurrentPage() }
-                    } label: {
-                        if translatingTitles {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "character.book.closed")
-                        }
-                    }
-                    .accessibilityLabel("翻译本页")
-                    .disabled(translatingTitles || items.filter { $0.translatedTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false }.isEmpty)
-                }
-            } else if tab == .galleries {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showGalleryFilterSheet = true
-                    } label: {
-                        Image(systemName: "line.3.horizontal.decrease.circle")
-                    }
-                    .accessibilityLabel("图集筛选与排序")
-                }
-            } else if tab == .online {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showOnlineFilterSheet = true
-                    } label: {
-                        Image(systemName: "line.3.horizontal.decrease.circle")
-                    }
-                    .accessibilityLabel("在线漫画源与筛选")
-                }
-            }
+            toolbarItems
         }
         .task(id: searchQuery) {
             try? await Task.sleep(for: .milliseconds(320))
@@ -199,76 +217,71 @@ struct ComicLibraryView: View {
             await loadShelf(reset: true)
         }
         .onDisappear { batchPollTask?.cancel() }
-        .sheet(item: $selectedWork) { work in
-            comicDetailSheet(work)
-        }
-        .sheet(item: $coverPickerWork) { work in
-            ComicCoverPickerSheet(work: work) { updated in
-                if let idx = items.firstIndex(where: { $0.id == updated.id }) {
-                    items[idx] = updated
+    }
+
+    @ToolbarContentBuilder
+    private var toolbarItems: some ToolbarContent {
+        if tab == .shelf {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showFilterSheet = true
+                } label: {
+                    Image(systemName: activeFilterCount > 0 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                 }
-                if let idx = continueReading.firstIndex(where: { $0.id == updated.id }) {
-                    continueReading[idx] = updated
-                }
-                if let d = workDetail, d.work.id == updated.id {
-                    workDetail = ComicWorkDetail(
-                        work: updated,
-                        volumes: d.volumes,
-                        relatedByAuthor: d.relatedByAuthor,
-                        relatedByParody: d.relatedByParody
-                    )
-                }
+                .accessibilityLabel("筛选与排序")
             }
-            .environmentObject(model)
-        }
-        .sheet(isPresented: $showFilterSheet) {
-            filterSheetView
-        }
-        .sheet(item: $locateTarget) { loc in
-            NavigationStack {
-                DirectoryView(root: loc.root, path: loc.path, domain: "comics", titleOverride: loc.title)
-                    .environmentObject(model)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("关闭") { locateTarget = nil }
-                        }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Task { await translateCurrentPage() }
+                } label: {
+                    if translatingTitles {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "character.book.closed")
                     }
+                }
+                .accessibilityLabel("翻译本页")
+                .disabled(translatingTitles || items.filter { $0.translatedTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false }.isEmpty)
+            }
+        } else if tab == .galleries {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showGalleryFilterSheet = true
+                } label: {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                }
+                .accessibilityLabel("图集筛选与排序")
+            }
+        } else if tab == .online {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showOnlineFilterSheet = true
+                } label: {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                }
+                .accessibilityLabel("在线漫画源与筛选")
             }
         }
-        .alert("移入回收站", isPresented: Binding(
-            get: { trashConfirmWork != nil },
-            set: { if !$0 { trashConfirmWork = nil } }
-        )) {
-            Button("取消", role: .cancel) { trashConfirmWork = nil }
-            Button("移入回收站", role: .destructive) {
-                if let w = trashConfirmWork {
-                    trashConfirmWork = nil
-                    Task { await moveComicToTrash(w) }
-                }
+    }
+
+    private func coverPickerSheet(_ work: ComicWorkItem) -> some View {
+        ComicCoverPickerSheet(work: work) { updated in
+            if let idx = items.firstIndex(where: { $0.id == updated.id }) {
+                items[idx] = updated
             }
-        } message: {
-            Text("确定将「\(trashConfirmWork?.displayTitle ?? "")」移入网盘回收站吗？")
+            if let idx = continueReading.firstIndex(where: { $0.id == updated.id }) {
+                continueReading[idx] = updated
+            }
+            if let d = workDetail, d.work.id == updated.id {
+                workDetail = ComicWorkDetail(
+                    work: updated,
+                    volumes: d.volumes,
+                    relatedByAuthor: d.relatedByAuthor,
+                    relatedByParody: d.relatedByParody
+                )
+            }
         }
-        .fullScreenCover(item: $comicTarget) { target in
-            ComicReaderView(
-                target: target,
-                chapters: readerChapters,
-                onSelectChapter: { nextId in
-                    selectReaderVolume(volumeId: nextId)
-                }
-            )
-            .environmentObject(model)
-        }
-        .fullScreenCover(item: $folderTarget) { target in
-            ComicFolderReaderView(
-                target: target,
-                chapters: readerChapters,
-                onSelectChapter: { nextId in
-                    selectReaderVolume(volumeId: nextId)
-                }
-            )
-            .environmentObject(model)
-        }
+        .environmentObject(model)
     }
 
     private var readerChapters: [ComicReaderChapterItem] {
@@ -1170,7 +1183,7 @@ struct ComicLibraryView: View {
             if let page = try? await client.remoteChildren(rootId: root.id, path: folder) {
                 var urls: [URL] = []
                 for entry in page.items.filter(\.isImage).prefix(8) {
-                    if let url = await model.imageSource(assetId: entry.assetId, remotePath: entry.path, thumb: true)?.url {
+                    if let url = await model.imageSource(assetId: entry.assetId, remotePath: entry.path)?.url {
                         urls.append(url)
                     }
                 }
