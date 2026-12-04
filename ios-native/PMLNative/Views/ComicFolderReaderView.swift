@@ -26,6 +26,8 @@ enum ComicReadingMode: String, CaseIterable, Identifiable {
 /// 图片文件夹漫画：复用统一极简阅读器（缩放、原图直出+渐进增强动画、Metal 画质增强、单/双/条漫/日漫）。
 struct ComicFolderReaderView: View {
     let target: ComicFolderTarget
+    var chapters: [ComicReaderChapterItem] = []
+    var onSelectChapter: ((String) -> Void)? = nil
 
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -67,11 +69,13 @@ struct ComicFolderReaderView: View {
                     kind: .comic,
                     title: title,
                     sources: pageSources,
-                    initialPage: initialIndex
+                    initialPage: initialIndex,
+                    chapters: chapters,
+                    onSelectChapter: onSelectChapter
                 )
             }
         }
-        .task { await load() }
+        .task(id: "\(target.path)#\(target.startPath ?? "")") { await load() }
     }
 
     private var title: String {

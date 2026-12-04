@@ -353,6 +353,13 @@ pub(crate) fn ensure_module_schema(conn: &Connection) -> Result<(), String> {
             updated_at INTEGER NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS gallery_meta_overrides (
+            set_id TEXT PRIMARY KEY,
+            model_name TEXT,
+            album_name TEXT,
+            updated_at INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS entity_favorites (
             entity_type TEXT NOT NULL,
             entity_id TEXT NOT NULL,
@@ -401,6 +408,46 @@ pub(crate) fn ensure_module_schema(conn: &Connection) -> Result<(), String> {
             [],
         )
         .map_err(|e| format!("为 gallery_sets 添加 cover_page_index 列失败：{e}"))?;
+    }
+
+    let sets_migrated = conn
+        .query_row(
+            "SELECT 1 FROM schema_meta WHERE key = 'gallery_sets_no_unique_v1'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(false);
+    if !sets_migrated {
+        conn.execute_batch(
+            r#"
+            PRAGMA foreign_keys = OFF;
+            CREATE TABLE IF NOT EXISTS gallery_sets_v2 (
+                id TEXT PRIMARY KEY,
+                model_name TEXT NOT NULL,
+                album_name TEXT NOT NULL,
+                remote_path TEXT NOT NULL,
+                is_archive INTEGER NOT NULL DEFAULT 0,
+                cover_asset_id TEXT,
+                cover_page_index INTEGER NOT NULL DEFAULT 0,
+                item_count INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO gallery_sets_v2
+                (id, model_name, album_name, remote_path, is_archive, cover_asset_id, cover_page_index, item_count, total_bytes, updated_at)
+            SELECT id, model_name, album_name, remote_path, is_archive, cover_asset_id, COALESCE(cover_page_index, 0), item_count, total_bytes, updated_at
+            FROM gallery_sets;
+            DROP TABLE gallery_sets;
+            ALTER TABLE gallery_sets_v2 RENAME TO gallery_sets;
+            CREATE INDEX IF NOT EXISTS idx_gallery_sets_model
+                ON gallery_sets(model_name, item_count DESC);
+            INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('gallery_sets_no_unique_v1', '1');
+            PRAGMA foreign_keys = ON;
+            "#,
+        )
+        .map_err(|e| format!("迁移 gallery_sets 约束失败：{e}"))?;
     }
 
     seed_default_modules(conn)?;
@@ -775,7 +822,7 @@ pub(crate) fn rebuild_module_index_with_conn(
     let (entity_count, item_count) = match kind.as_str() {
         "creators" => rebuild_creators_index(&tx, module_id, &prefix)?,
         "collections" => rebuild_collections_index(&tx, module_id, &root, &prefix)?,
-        "galleries" => rebuild_galleries_index(&tx, module_id, &root, &prefix)?,
+        "galleries" => rebuild_galleries_index(&tx, module_id, &all_paths)?,
         _ => {
             let cnt: i64 = tx
                 .query_row(
@@ -1086,13 +1133,209 @@ fn rebuild_collections_index(
     Ok((album_count, item_count))
 }
 
+fn is_generic_gallery_bucket(name: &str) -> bool {
+    let clean = clean_bracket_name(name).to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "" | "未分类"
+            | "未分组"
+            | "默认"
+            | "待整理"
+            | "图集"
+            | "写真"
+            | "下载"
+            | "在线下载"
+            | "在线漫画"
+            | "download"
+            | "downloads"
+            | "downloaded"
+            | "inbox"
+            | "gallery"
+            | "galleries"
+            | "misc"
+            | "unsorted"
+            | "new"
+            | "temp"
+            | "新建文件夹"
+    )
+}
+
+fn strip_gallery_noise_suffix(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    loop {
+        let trimmed = s.trim();
+        let mut stripped: Option<&str> = None;
+        for (open, close) in [('[' , ']'), ('【', '】'), ('(', ')'), ('（', '）')] {
+            if trimmed.ends_with(close) {
+                if let Some(idx) = trimmed.rfind(open) {
+                    let inner = trimmed[idx + open.len_utf8()..trimmed.len() - close.len_utf8()]
+                        .trim();
+                    let lower = inner.to_ascii_lowercase();
+                    let is_noise = inner.chars().any(|c| c.is_ascii_digit())
+                        && (lower.contains('p')
+                            || lower.contains("mb")
+                            || lower.contains("gb")
+                            || lower.contains("kb")
+                            || lower.contains("pic")
+                            || lower.contains("img"))
+                        || matches!(
+                            lower.as_str(),
+                            "chinese"
+                                | "chinese translated"
+                                | "translated"
+                                | "中国翻訳"
+                                | "中文"
+                                | "汉化"
+                                | "无圣光"
+                                | "无修正"
+                                | "去码"
+                                | "dl版"
+                                | "digital"
+                                | "uncensored"
+                                | "decensored"
+                                | "raw"
+                        );
+                    if is_noise {
+                        stripped = Some(trimmed[..idx].trim());
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(next) = stripped {
+            if !next.is_empty() && next != s {
+                s = next.to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    s.trim().to_string()
+}
+
+/// Extract `(author, cleaned_album_title)` from an archive stem or folder name.
+pub(crate) fn extract_gallery_author_and_title(raw_name: &str) -> (Option<String>, String) {
+    let mut rest = raw_name.trim().to_string();
+    let mut author: Option<String> = None;
+
+    // 1. Skip leading event/convention/date wrapper like `(C104)` or `[2025.01]` if a bracket follows.
+    if let Some(first_close) = rest.starts_with('(').then(|| rest.find(')')).flatten() {
+        let after = rest[first_close + 1..].trim();
+        if after.starts_with('[') || after.starts_with('【') {
+            rest = after.to_string();
+        }
+    }
+
+    // 2. Leading `[Author]` or `【Author】` or `「Author」`
+    for (open, close) in [('[', ']'), ('【', '】'), ('「', '」'), ('『', '』')] {
+        if rest.starts_with(open) {
+            if let Some(close_idx) = rest.find(close) {
+                let inner = rest[open.len_utf8()..close_idx].trim();
+                let tail = rest[close_idx + close.len_utf8()..].trim();
+                if !inner.is_empty() && !tail.is_empty() {
+                    // Handle `[Circle (Artist)]` -> prefer inner `Artist` if present.
+                    let resolved = if let (Some(p_start), Some(p_end)) =
+                        (inner.find('(').or_else(|| inner.find('（')), inner.rfind(')').or_else(|| inner.rfind('）')))
+                    {
+                        let p_len = if inner[p_start..].starts_with('（') { '（'.len_utf8() } else { '('.len_utf8() };
+                        let artist = inner[p_start + p_len..p_end].trim();
+                        if !artist.is_empty() { artist } else { inner }
+                    } else {
+                        inner
+                    };
+                    let clean_author = clean_bracket_name(resolved);
+                    if !clean_author.is_empty() {
+                        author = Some(clean_author);
+                        rest = tail.to_string();
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    // 3. Fallback `Author - Title` / `Author — Title` / `Author – Title`
+    if author.is_none() {
+        for sep in [" - ", " — ", " – ", "｜", " | "] {
+            if let Some((left, right)) = rest.split_once(sep) {
+                let l = clean_bracket_name(left);
+                let r = right.trim();
+                let l_lower = l.to_ascii_lowercase();
+                let looks_like_vol = l_lower.starts_with("vol")
+                    || l_lower.starts_with("no.")
+                    || l_lower.starts_with("ep")
+                    || l_lower.chars().all(|c| c.is_ascii_digit() || c == '.');
+                if !l.is_empty() && l.chars().count() <= 32 && !r.is_empty() && !looks_like_vol {
+                    author = Some(l);
+                    rest = r.to_string();
+                    break;
+                }
+            }
+        }
+    }
+
+    let cleaned_title = strip_gallery_noise_suffix(&rest);
+    let final_title = if cleaned_title.is_empty() {
+        raw_name.trim().to_string()
+    } else {
+        cleaned_title
+    };
+    (author, final_title)
+}
+
 fn rebuild_galleries_index(
     tx: &rusqlite::Transaction,
     module_id: &str,
-    root: &str,
-    prefix: &str,
+    all_paths: &[String],
 ) -> Result<(i64, i64), String> {
     let ts = now();
+
+    let mut roots: Vec<String> = all_paths
+        .iter()
+        .map(|p| p.trim().trim_end_matches('/').to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    roots.sort_by(|a, b| b.len().cmp(&a.len()));
+    roots.dedup();
+
+    // Load persisted user overrides before clearing gallery_sets so manual edits & cover choices survive rebuilds.
+    let mut cover_overrides: HashMap<String, (String, i64)> = HashMap::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT set_id, cover_asset_id, cover_page_index FROM gallery_cover_overrides")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            cover_overrides.insert(row.0, (row.1, row.2));
+        }
+    }
+
+    let mut meta_overrides: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT set_id, model_name, album_name FROM gallery_meta_overrides")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            meta_overrides.insert(row.0, (row.1, row.2));
+        }
+    }
 
     let assets: Vec<(String, String, String, i64)> = {
         let mut stmt = tx
@@ -1118,60 +1361,116 @@ fn rebuild_galleries_index(
 
     struct SetAgg {
         id: String,
+        legacy_id: Option<String>,
         model_name: String,
         album_name: String,
         remote_path: String,
         is_archive: i64,
         cover_asset_id: Option<String>,
+        cover_page_index: i64,
         item_count: i64,
         total_bytes: i64,
     }
 
-    let mut sets: HashMap<(String, String), SetAgg> = HashMap::new();
+    let mut sets: HashMap<String, SetAgg> = HashMap::new();
     let mut items: Vec<(String, String, i64)> = Vec::with_capacity(assets.len());
 
     for (asset_id, remote_path, media_type, size_bytes) in assets {
-        let Some(rel) = remote_path.strip_prefix(prefix) else {
+        let Some(matched_root) = roots.iter().find(|r| {
+            remote_path == **r || remote_path.starts_with(&format!("{r}/"))
+        }) else {
+            continue;
+        };
+        let prefix = format!("{matched_root}/");
+        let Some(rel) = remote_path.strip_prefix(&prefix) else {
             continue;
         };
         let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-        if parts.len() < 2 {
-            continue;
-        }
-        let raw_model = parts[0];
-        let model_name = clean_bracket_name(raw_model);
-        if model_name.is_empty() {
+        if parts.is_empty() {
             continue;
         }
 
-        let (album_name, is_archive, set_path) = if parts.len() == 2 {
-            let file_name = parts[1];
-            let archive = is_archive_name(file_name) || media_type == "comicArchive";
-            let name = if archive {
-                strip_extension(file_name)
+        let file_name = parts[parts.len() - 1];
+        let is_archive = is_archive_name(file_name) || media_type == "comicArchive";
+        if !is_archive && media_type != "image" && media_type != "comicPage" {
+            continue;
+        }
+
+        let (model_name, album_name, is_archive_flag, set_path, legacy_id) = if is_archive {
+            let stem = strip_extension(file_name);
+            let (parsed_author, clean_title) = extract_gallery_author_and_title(&stem);
+            let parent_dirs = &parts[..parts.len() - 1];
+            let legacy = (parts.len() == 2).then(|| {
+                let leg_model = clean_bracket_name(parts[0]);
+                stable_id("gal", &format!("{leg_model}\0{stem}"))
+            });
+            let resolved_model = if let Some(a) = parsed_author {
+                a
+            } else if let Some(parent) = parent_dirs.iter().rev().find(|d| !is_generic_gallery_bucket(d)) {
+                let c = clean_bracket_name(parent);
+                if c.is_empty() { "未分组".to_string() } else { c }
             } else {
-                "直属图集".to_string()
+                "未分组".to_string()
             };
-            let path = if archive {
-                remote_path.clone()
+            let title = if parts.len() == 2 && !is_generic_gallery_bucket(parts[0]) && stem == clean_title {
+                stem
             } else {
-                format!("{root}/{raw_model}")
+                clean_title
             };
-            (name, if archive { 1i64 } else { 0i64 }, path)
+            (resolved_model, title, 1i64, remote_path.clone(), legacy)
         } else {
-            let sub = parts[1].to_string();
-            (sub.clone(), 0i64, format!("{root}/{raw_model}/{sub}"))
+            let parent_dirs = &parts[..parts.len() - 1];
+            if parent_dirs.is_empty() {
+                (
+                    "未分组".to_string(),
+                    "根目录散图".to_string(),
+                    0i64,
+                    matched_root.clone(),
+                    None,
+                )
+            } else {
+                let leaf_dir = parent_dirs[parent_dirs.len() - 1];
+                let (parsed_author, clean_title) = extract_gallery_author_and_title(leaf_dir);
+                let legacy = (parent_dirs.len() >= 2).then(|| {
+                    let leg_model = clean_bracket_name(parent_dirs[0]);
+                    let leg_album = parent_dirs[1];
+                    stable_id("gal", &format!("{leg_model}\0{leg_album}"))
+                });
+                let resolved_model = if let Some(a) = parsed_author {
+                    a
+                } else if parent_dirs.len() >= 2 {
+                    let outer_idx = parent_dirs.len() - 2;
+                    let candidate = parent_dirs[outer_idx];
+                    if !is_generic_gallery_bucket(candidate) {
+                        let c = clean_bracket_name(candidate);
+                        if c.is_empty() { "未分组".to_string() } else { c }
+                    } else {
+                        "未分组".to_string()
+                    }
+                } else {
+                    "未分组".to_string()
+                };
+                let folder_rel = parent_dirs.join("/");
+                (
+                    resolved_model,
+                    if clean_title.is_empty() { clean_bracket_name(leaf_dir) } else { clean_title },
+                    0i64,
+                    format!("{matched_root}/{folder_rel}"),
+                    legacy,
+                )
+            }
         };
 
-        let key = (model_name.clone(), album_name.clone());
-        let set_id = stable_id("gal", &format!("{model_name}\0{album_name}"));
-        let agg = sets.entry(key).or_insert_with(|| SetAgg {
+        let set_id = stable_id("gal", &set_path);
+        let agg = sets.entry(set_path.clone()).or_insert_with(|| SetAgg {
             id: set_id.clone(),
-            model_name: model_name.clone(),
-            album_name: album_name.clone(),
+            legacy_id,
+            model_name,
+            album_name,
             remote_path: set_path,
-            is_archive,
+            is_archive: is_archive_flag,
             cover_asset_id: None,
+            cover_page_index: 0,
             item_count: 0,
             total_bytes: 0,
         });
@@ -1191,11 +1490,32 @@ fn rebuild_galleries_index(
         .map_err(|e| e.to_string())?;
 
     let set_count = sets.len() as i64;
-    for agg in sets.into_values() {
+    for mut agg in sets.into_values() {
+        // Apply cover overrides (prefer current set_id, fallback to legacy_id).
+        if let Some((cov_asset, cov_page)) = cover_overrides
+            .get(&agg.id)
+            .or_else(|| agg.legacy_id.as_ref().and_then(|lid| cover_overrides.get(lid)))
+        {
+            agg.cover_asset_id = Some(cov_asset.clone());
+            agg.cover_page_index = *cov_page;
+        }
+        // Apply manual author/title overrides (prefer current set_id, fallback to legacy_id).
+        if let Some((ov_model, ov_album)) = meta_overrides
+            .get(&agg.id)
+            .or_else(|| agg.legacy_id.as_ref().and_then(|lid| meta_overrides.get(lid)))
+        {
+            if let Some(m) = ov_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                agg.model_name = m.to_string();
+            }
+            if let Some(a) = ov_album.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                agg.album_name = a.to_string();
+            }
+        }
+
         tx.execute(
             "INSERT INTO gallery_sets
-             (id, model_name, album_name, remote_path, is_archive, cover_asset_id, item_count, total_bytes, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (id, model_name, album_name, remote_path, is_archive, cover_asset_id, cover_page_index, item_count, total_bytes, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 agg.id,
                 agg.model_name,
@@ -1203,6 +1523,7 @@ fn rebuild_galleries_index(
                 agg.remote_path,
                 agg.is_archive,
                 agg.cover_asset_id,
+                agg.cover_page_index,
                 agg.item_count,
                 agg.total_bytes,
                 ts
@@ -1220,14 +1541,6 @@ fn rebuild_galleries_index(
         )
         .map_err(|e| e.to_string())?;
     }
-
-    let _ = tx.execute(
-        "UPDATE gallery_sets
-         SET cover_asset_id = (SELECT o.cover_asset_id FROM gallery_cover_overrides o WHERE o.set_id = gallery_sets.id),
-             cover_page_index = COALESCE((SELECT o.cover_page_index FROM gallery_cover_overrides o WHERE o.set_id = gallery_sets.id), 0)
-         WHERE EXISTS (SELECT 1 FROM gallery_cover_overrides o WHERE o.set_id = gallery_sets.id)",
-        [],
-    );
 
     Ok((set_count, item_count))
 }
@@ -2915,6 +3228,9 @@ pub struct GalleryModelStat {
     pub set_count: i64,
     pub item_count: i64,
     pub total_bytes: i64,
+    pub cover_asset_id: Option<String>,
+    pub cover_is_archive: bool,
+    pub cover_page_index: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2944,14 +3260,31 @@ pub fn list_gallery_models(app: &AppHandle) -> Result<Vec<GalleryModelStat>, Str
     let conn = four_domains::open_v2(app)?;
     let mut stmt = conn
         .prepare(
-            "SELECT model_name,
-                    COUNT(*) AS set_count,
-                    COALESCE(SUM(item_count), 0) AS item_count,
-                    COALESCE(SUM(total_bytes), 0) AS total_bytes
-             FROM gallery_sets
-             WHERE item_count > 0
-             GROUP BY model_name
-             ORDER BY set_count DESC, total_bytes DESC, model_name ASC",
+            "SELECT m.model_name,
+                    m.set_count,
+                    m.item_count,
+                    m.total_bytes,
+                    g_rep.cover_asset_id,
+                    COALESCE(g_rep.is_archive, 0),
+                    COALESCE(g_rep.cover_page_index, 0)
+             FROM (
+                 SELECT model_name,
+                        COUNT(*) AS set_count,
+                        COALESCE(SUM(item_count), 0) AS item_count,
+                        COALESCE(SUM(total_bytes), 0) AS total_bytes
+                 FROM gallery_sets
+                 WHERE item_count > 0
+                 GROUP BY model_name
+             ) m
+             LEFT JOIN gallery_sets g_rep ON g_rep.id = (
+                 SELECT g2.id FROM gallery_sets g2
+                 WHERE g2.model_name = m.model_name
+                   AND g2.item_count > 0
+                   AND g2.cover_asset_id IS NOT NULL
+                 ORDER BY g2.updated_at DESC, g2.total_bytes DESC, g2.id ASC
+                 LIMIT 1
+             )
+             ORDER BY m.set_count DESC, m.total_bytes DESC, m.model_name ASC",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -2961,6 +3294,9 @@ pub fn list_gallery_models(app: &AppHandle) -> Result<Vec<GalleryModelStat>, Str
                 set_count: r.get(1)?,
                 item_count: r.get(2)?,
                 total_bytes: r.get(3)?,
+                cover_asset_id: r.get(4)?,
+                cover_is_archive: r.get::<_, i64>(5)? != 0,
+                cover_page_index: r.get(6)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -3067,6 +3403,34 @@ pub fn list_gallery_sets(
     Ok(GallerySetsPage { sets, total })
 }
 
+fn load_gallery_set_by_id(conn: &Connection, set_id: &str) -> Result<GallerySetV2, String> {
+    conn.query_row(
+        "SELECT g.id, g.model_name, g.album_name, g.remote_path, g.is_archive, g.cover_asset_id,
+                COALESCE(g.cover_page_index, 0),
+                CASE WHEN g.is_archive = 1 AND COALESCE(ca.page_count, 0) > g.item_count THEN ca.page_count ELSE g.item_count END AS effective_count,
+                g.total_bytes, g.updated_at
+         FROM gallery_sets g
+         LEFT JOIN comic_archives ca ON ca.asset_id = g.cover_asset_id
+         WHERE g.id = ?1",
+        params![set_id],
+        |r| {
+            Ok(GallerySetV2 {
+                id: r.get(0)?,
+                model_name: r.get(1)?,
+                album_name: r.get(2)?,
+                remote_path: r.get(3)?,
+                is_archive: r.get::<_, i64>(4)? != 0,
+                cover_asset_id: r.get(5)?,
+                cover_page_index: r.get(6)?,
+                item_count: r.get(7)?,
+                total_bytes: r.get(8)?,
+                updated_at: r.get(9)?,
+            })
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
 pub fn set_gallery_set_cover(
     app: &AppHandle,
     set_id: &str,
@@ -3112,31 +3476,71 @@ pub fn set_gallery_set_cover(
     )
     .map_err(|e| e.to_string())?;
 
-    conn.query_row(
-        "SELECT g.id, g.model_name, g.album_name, g.remote_path, g.is_archive, g.cover_asset_id,
-                COALESCE(g.cover_page_index, 0),
-                CASE WHEN g.is_archive = 1 AND COALESCE(ca.page_count, 0) > g.item_count THEN ca.page_count ELSE g.item_count END AS effective_count,
-                g.total_bytes, g.updated_at
-         FROM gallery_sets g
-         LEFT JOIN comic_archives ca ON ca.asset_id = g.cover_asset_id
-         WHERE g.id = ?1",
-        params![set_id],
-        |r| {
-            Ok(GallerySetV2 {
-                id: r.get(0)?,
-                model_name: r.get(1)?,
-                album_name: r.get(2)?,
-                remote_path: r.get(3)?,
-                is_archive: r.get::<_, i64>(4)? != 0,
-                cover_asset_id: r.get(5)?,
-                cover_page_index: r.get(6)?,
-                item_count: r.get(7)?,
-                total_bytes: r.get(8)?,
-                updated_at: r.get(9)?,
-            })
-        },
+    load_gallery_set_by_id(&conn, set_id)
+}
+
+/// Persist manual author/model or album title corrections for a gallery set across rebuilds.
+pub fn update_gallery_set_meta(
+    app: &AppHandle,
+    set_id: &str,
+    model_name: Option<&str>,
+    album_name: Option<&str>,
+) -> Result<GallerySetV2, String> {
+    four_domains::ensure_v2(app)?;
+    let conn = four_domains::open_v2(app)?;
+    update_gallery_set_meta_with_conn(&conn, set_id, model_name, album_name)
+}
+
+fn update_gallery_set_meta_with_conn(
+    conn: &Connection,
+    set_id: &str,
+    model_name: Option<&str>,
+    album_name: Option<&str>,
+) -> Result<GallerySetV2, String> {
+    let clean_model = model_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_album = album_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if clean_model.is_none() && clean_album.is_none() {
+        return Err("作者与标题不能同时为空".to_string());
+    }
+
+    let ts = now();
+    let exists: Option<(String, String)> = conn
+        .query_row(
+            "SELECT model_name, album_name FROM gallery_sets WHERE id = ?1",
+            params![set_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let (cur_model, cur_album) = exists.ok_or_else(|| "未找到该图集".to_string())?;
+
+    let final_model = clean_model.unwrap_or(cur_model);
+    let final_album = clean_album.unwrap_or(cur_album);
+
+    conn.execute(
+        "INSERT INTO gallery_meta_overrides (set_id, model_name, album_name, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(set_id) DO UPDATE SET
+            model_name = excluded.model_name,
+            album_name = excluded.album_name,
+            updated_at = excluded.updated_at",
+        params![set_id, final_model, final_album, ts],
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+
+    conn.execute(
+        "UPDATE gallery_sets SET model_name = ?1, album_name = ?2, updated_at = ?3 WHERE id = ?4",
+        params![final_model, final_album, ts, set_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    load_gallery_set_by_id(conn, set_id)
 }
 
 pub fn get_gallery_set_items(
@@ -4442,5 +4846,101 @@ mod tests {
                 .cover_asset_id,
             auto_cover
         );
+    }
+
+    #[test]
+    fn hierarchy_free_gallery_indexing_and_manual_meta_override() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS assets (
+                id TEXT PRIMARY KEY,
+                root_id TEXT NOT NULL,
+                remote_path TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                parent_path TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                duration_seconds REAL,
+                thumbnail_asset_id TEXT,
+                module_id TEXT,
+                missing INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS domain_roots (domain TEXT PRIMARY KEY, remote_path TEXT);
+             CREATE TABLE IF NOT EXISTS authors (
+                id TEXT PRIMARY KEY,
+                name TEXT UNIQUE,
+                aliases_json TEXT,
+                origin TEXT,
+                created_at INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE IF NOT EXISTS comic_archives (asset_id TEXT PRIMARY KEY, page_count INTEGER);",
+        )
+        .unwrap();
+        ensure_module_schema(&conn).unwrap();
+
+        // Test author & title extraction patterns directly
+        assert_eq!(
+            extract_gallery_author_and_title("[森萝财团] VOL.123 夏日海滩 [50P-200MB]"),
+            (Some("森萝财团".to_string()), "VOL.123 夏日海滩".to_string())
+        );
+        assert_eq!(
+            extract_gallery_author_and_title("(C104) [Circle (ArtistX)] Cozy Book [Chinese]"),
+            (Some("ArtistX".to_string()), "Cozy Book".to_string())
+        );
+        assert_eq!(
+            extract_gallery_author_and_title("尤果圈 - NO.045 午后阳光"),
+            (Some("尤果圈".to_string()), "NO.045 午后阳光".to_string())
+        );
+
+        let ins = |conn: &Connection, id: &str, path: &str, name: &str, mt: &str, sz: i64| {
+            conn.execute(
+                "INSERT INTO assets(id, root_id, remote_path, file_name, parent_path, media_type, size_bytes, module_id, missing)
+                 VALUES (?1, 'r1', ?2, ?3, '/图集', ?4, ?5, 'galleries', 0)",
+                params![id, path, name, mt, sz],
+            )
+            .unwrap();
+        };
+
+        // Root-level archive with bracketed author
+        ins(&conn, "a1", "/图集/[桜井] 夏日海滩 [40P].cbz", "[桜井] 夏日海滩 [40P].cbz", "comicArchive", 1024);
+        // Root-level archive without author -> 未分组
+        ins(&conn, "a2", "/图集/随机写真.zip", "随机写真.zip", "comicArchive", 2048);
+        // Legacy /Model/Album/001.jpg structure
+        ins(&conn, "a3", "/图集/模特B/海边漫步/001.jpg", "001.jpg", "image", 512);
+        ins(&conn, "a4", "/图集/模特B/海边漫步/002.jpg", "002.jpg", "image", 512);
+        // Multi-path 1-level folder with bracketed author
+        ins(&conn, "a5", "/图集2/[樱桃社] 冬日雪景/01.jpg", "01.jpg", "image", 600);
+
+        let paths = vec!["/图集".to_string(), "/图集2".to_string()];
+        let rebuild = |c: &mut Connection| {
+            let tx = c.transaction().unwrap();
+            let res = rebuild_galleries_index(&tx, "galleries", &paths).unwrap();
+            tx.commit().unwrap();
+            res
+        };
+        let (set_count, item_count) = rebuild(&mut conn);
+        assert_eq!(set_count, 4);
+        assert_eq!(item_count, 5);
+
+        let a1_set_id = stable_id("gal", "/图集/[桜井] 夏日海滩 [40P].cbz");
+        let a2_set_id = stable_id("gal", "/图集/随机写真.zip");
+        let a3_set_id = stable_id("gal", "/图集/模特B/海边漫步");
+        let a5_set_id = stable_id("gal", "/图集2/[樱桃社] 冬日雪景");
+
+        assert_eq!(load_gallery_set_by_id(&conn, &a1_set_id).unwrap().model_name, "桜井");
+        assert_eq!(load_gallery_set_by_id(&conn, &a2_set_id).unwrap().model_name, "未分组");
+        assert_eq!(load_gallery_set_by_id(&conn, &a3_set_id).unwrap().model_name, "模特B");
+        assert_eq!(load_gallery_set_by_id(&conn, &a5_set_id).unwrap().model_name, "樱桃社");
+
+        // Manual override persists across full index rebuild
+        let edited = update_gallery_set_meta_with_conn(&conn, &a2_set_id, Some("自定义模特"), Some("我的精选集")).unwrap();
+        assert_eq!(edited.model_name, "自定义模特");
+        assert_eq!(edited.album_name, "我的精选集");
+
+        rebuild(&mut conn);
+        let reloaded = load_gallery_set_by_id(&conn, &a2_set_id).unwrap();
+        assert_eq!(reloaded.model_name, "自定义模特");
+        assert_eq!(reloaded.album_name, "我的精选集");
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -309,6 +309,10 @@ fn aes256_ecb_decrypt(key: &[u8; 32], ciphertext: &[u8]) -> Result<Vec<u8>, Stri
 // Data Models & Config Storage
 // ============================================================================
 
+fn default_auto_sync() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OnlineComicConfigView {
@@ -322,6 +326,8 @@ pub struct OnlineComicConfigView {
     pub comic_save_dir: String,
     #[serde(default)]
     pub gallery_save_dir: String,
+    #[serde(default = "default_auto_sync")]
+    pub auto_sync_after_download: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -336,6 +342,8 @@ pub struct SaveOnlineComicConfigRequest {
     pub comic_save_dir: Option<String>,
     #[serde(default)]
     pub gallery_save_dir: Option<String>,
+    #[serde(default)]
+    pub auto_sync_after_download: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -553,6 +561,9 @@ pub fn get_online_comic_config(app: &AppHandle) -> Result<OnlineComicConfigView,
     ensure_config_schema(&conn)?;
     let cfg = load_stored_config(&conn);
     let (comic_save_dir, gallery_save_dir) = resolve_default_save_dirs(app, &conn);
+    let auto_sync_after_download = get_kv(&conn, "auto_sync_after_download")
+        .map(|v| v != "0" && v != "false")
+        .unwrap_or(true);
     Ok(OnlineComicConfigView {
         jm_domains: cfg.jm_domains,
         jm_image_domains: cfg.jm_image_domains,
@@ -562,6 +573,7 @@ pub fn get_online_comic_config(app: &AppHandle) -> Result<OnlineComicConfigView,
         pica_channel: cfg.pica_channel,
         comic_save_dir,
         gallery_save_dir,
+        auto_sync_after_download,
     })
 }
 
@@ -605,6 +617,9 @@ pub fn save_online_comic_config(app: &AppHandle, req: SaveOnlineComicConfigReque
     if let Some(gallery_dir) = req.gallery_save_dir {
         let clean = normalize_save_dir(&gallery_dir, "/115open/图集");
         set_kv(&conn, "gallery_save_dir", &clean)?;
+    }
+    if let Some(auto_sync) = req.auto_sync_after_download {
+        set_kv(&conn, "auto_sync_after_download", if auto_sync { "1" } else { "0" })?;
     }
 
     let mut need_pica_login = false;
@@ -2247,8 +2262,12 @@ pub fn start_online_comic_cbz(
     let src_owned = source.to_string();
     let cid_owned = comic_id.to_string();
     let chid_owned = chapter_id.to_string();
+    let save_kind_for_sync = initial.save_kind.clone();
 
     crate::rt::spawn(async move {
+        if take_cancelled_task(&tid) {
+            return;
+        }
         let _permit = match cbz_download_semaphore().acquire().await {
             Ok(p) => p,
             Err(_) => {
@@ -2260,6 +2279,9 @@ pub fn start_online_comic_cbz(
                 return;
             }
         };
+        if take_cancelled_task(&tid) {
+            return;
+        }
 
         update_cbz_task(&app_clone, &tid, true, |t| {
             t.status = "running".into();
@@ -2440,6 +2462,9 @@ pub fn start_online_comic_cbz(
             t.cloud_path = cloud_path
                 .or_else(|| effective.map(|d| format!("{}/{}", d.trim_end_matches('/'), file_name)));
         });
+        if upload_to_cloud {
+            trigger_auto_sync_after_download(&app_clone, &save_kind_for_sync);
+        }
     });
 
     Ok(initial)
@@ -2610,6 +2635,124 @@ pub fn retry_online_comic_download(app: &AppHandle, task_id: &str) -> Result<Cbz
     Ok(new_task)
 }
 
+fn cancelled_tasks_set() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn take_cancelled_task(task_id: &str) -> bool {
+    cancelled_tasks_set()
+        .lock()
+        .map(|mut s| s.remove(task_id))
+        .unwrap_or(false)
+}
+
+fn auto_sync_gen_map() -> &'static Mutex<HashMap<String, u64>> {
+    static MAP: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Debounced incremental library scan after online downloads upload to cloud storage.
+fn trigger_auto_sync_after_download(app: &AppHandle, save_kind: &str) {
+    let enabled = four_domains::open_v2(app)
+        .map(|c| {
+            get_kv(&c, "auto_sync_after_download")
+                .map(|v| v != "0" && v != "false")
+                .unwrap_or(true)
+        })
+        .unwrap_or(true);
+    if !enabled {
+        return;
+    }
+    let module_id = if save_kind == "gallery" {
+        "galleries"
+    } else {
+        "comics"
+    };
+    let gen_id = {
+        let mut guard = match auto_sync_gen_map().lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let entry = guard.entry(module_id.to_string()).or_insert(0);
+        *entry += 1;
+        *entry
+    };
+    let app_clone = app.clone();
+    let mod_owned = module_id.to_string();
+    let sk_owned = save_kind.to_string();
+    crate::rt::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let still_latest = auto_sync_gen_map()
+            .lock()
+            .map(|g| g.get(&mod_owned).copied() == Some(gen_id))
+            .unwrap_or(false);
+        if !still_latest {
+            return;
+        }
+        let has_more_active = cbz_tasks_store()
+            .lock()
+            .map(|m| {
+                m.values()
+                    .any(|t| t.save_kind == sk_owned && matches!(t.status.as_str(), "queued" | "running"))
+            })
+            .unwrap_or(false);
+        if has_more_active {
+            return;
+        }
+        let _ = crate::library_modules::scan_module(
+            app_clone.clone(),
+            app_clone.state::<crate::media_library::MediaLibraryState>(),
+            &mod_owned,
+            false,
+        )
+        .await;
+    });
+}
+
+/// Cancel a queued online comic download task before it begins fetching pages.
+pub fn cancel_online_comic_download(
+    app: &AppHandle,
+    task_id: &str,
+) -> Result<serde_json::Value, String> {
+    four_domains::ensure_v2(app)?;
+    let conn = four_domains::open_v2(app)?;
+    ensure_config_schema(&conn)?;
+
+    let live_status = cbz_tasks_store()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(task_id).map(|t| t.status.clone()));
+    if matches!(live_status.as_deref(), Some("running")) {
+        return Err("正在下载的任务暂不支持中途取消".to_string());
+    }
+    if matches!(live_status.as_deref(), Some("queued")) {
+        if let Ok(mut set) = cancelled_tasks_set().lock() {
+            set.insert(task_id.to_string());
+        }
+        update_cbz_task(app, task_id, true, |t| {
+            t.status = "error".into();
+            t.stage = "cancelled".into();
+            t.error = Some("已取消排队".into());
+        });
+        return Ok(serde_json::json!({ "ok": true, "taskId": task_id }));
+    }
+
+    // Fallback for orphaned DB row marked queued
+    let changed = conn
+        .execute(
+            "UPDATE online_comic_downloads
+             SET status = 'error', stage = 'cancelled', error = '已取消排队', updated_at = ?2
+             WHERE task_id = ?1 AND status = 'queued'",
+            params![task_id, now_secs()],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err("仅支持取消排队中的任务".to_string());
+    }
+    Ok(serde_json::json!({ "ok": true, "taskId": task_id }))
+}
+
 pub fn delete_online_comic_download(
     app: &AppHandle,
     task_id: &str,
@@ -2719,16 +2862,19 @@ mod tests {
                 pica_channel: None,
                 comic_save_dir: Some("/115open/我的漫画/".to_string()),
                 gallery_save_dir: Some("115open/我的图集/".to_string()),
+                auto_sync_after_download: Some(false),
             },
         )
         .unwrap();
 
         assert_eq!(updated.comic_save_dir, "/115open/我的漫画");
         assert_eq!(updated.gallery_save_dir, "/115open/我的图集");
+        assert!(!updated.auto_sync_after_download);
 
         let reloaded = get_online_comic_config(&app).unwrap();
         assert_eq!(reloaded.comic_save_dir, "/115open/我的漫画");
         assert_eq!(reloaded.gallery_save_dir, "/115open/我的图集");
+        assert!(!reloaded.auto_sync_after_download);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -42,6 +42,7 @@ struct ComicLibraryView: View {
     @State private var onlyDl = false
     @State private var onlyFavorites = false
     @State private var showFilterSheet = false
+    @State private var showGalleryFilterSheet = false
     @State private var showOnlineFilterSheet = false
     @State private var sortMode: String? = nil
 
@@ -69,6 +70,14 @@ struct ComicLibraryView: View {
     @State private var volumeOrderDesc = false
     @State private var comicTarget: ComicArchiveTarget?
     @State private var folderTarget: ComicFolderTarget?
+    @State private var readerWork: ComicWorkItem?
+    @State private var readerVolumes: [ComicVolumeItem] = []
+    @State private var readerActiveVolumeId: String = ""
+    @State private var detailPreviewURLs: [URL] = []
+    @State private var detailPreviewVol: ComicVolumeItem?
+    @State private var locateTarget: ComicLocateTarget?
+    @State private var trashConfirmWork: ComicWorkItem?
+    @State private var shelfNotice = ""
 
     @State private var busySync = false
     @State private var busyRebuild = false
@@ -123,14 +132,14 @@ struct ComicLibraryView: View {
                 shelfView
                     .searchable(text: $searchQuery, prompt: "搜索书名、作者、社团、原作 IP")
             case .galleries:
-                GalleriesView()
+                GalleriesView(embedded: true, externalFilterPresented: $showGalleryFilterSheet)
             case .online:
                 OnlineComicsPaneView(showFilterSheet: $showOnlineFilterSheet)
             case .data:
                 dataView
             }
         }
-        .navigationTitle("漫画库 (\(stats?.totalWorks ?? total))")
+        .navigationTitle("漫画与图集")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if tab == .shelf {
@@ -154,6 +163,15 @@ struct ComicLibraryView: View {
                     }
                     .accessibilityLabel("翻译本页")
                     .disabled(translatingTitles || items.filter { $0.translatedTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false }.isEmpty)
+                }
+            } else if tab == .galleries {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showGalleryFilterSheet = true
+                    } label: {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                    }
+                    .accessibilityLabel("图集筛选与排序")
                 }
             } else if tab == .online {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -206,11 +224,56 @@ struct ComicLibraryView: View {
         .sheet(isPresented: $showFilterSheet) {
             filterSheetView
         }
+        .sheet(item: $locateTarget) { loc in
+            NavigationStack {
+                DirectoryView(root: loc.root, path: loc.path, domain: "comics", titleOverride: loc.title)
+                    .environmentObject(model)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("关闭") { locateTarget = nil }
+                        }
+                    }
+            }
+        }
+        .alert("移入回收站", isPresented: Binding(
+            get: { trashConfirmWork != nil },
+            set: { if !$0 { trashConfirmWork = nil } }
+        )) {
+            Button("取消", role: .cancel) { trashConfirmWork = nil }
+            Button("移入回收站", role: .destructive) {
+                if let w = trashConfirmWork {
+                    trashConfirmWork = nil
+                    Task { await moveComicToTrash(w) }
+                }
+            }
+        } message: {
+            Text("确定将「\(trashConfirmWork?.displayTitle ?? "")」移入网盘回收站吗？")
+        }
         .fullScreenCover(item: $comicTarget) { target in
-            ComicReaderView(target: target).environmentObject(model)
+            ComicReaderView(
+                target: target,
+                chapters: readerChapters,
+                onSelectChapter: { nextId in
+                    selectReaderVolume(volumeId: nextId)
+                }
+            )
+            .environmentObject(model)
         }
         .fullScreenCover(item: $folderTarget) { target in
-            ComicFolderReaderView(target: target).environmentObject(model)
+            ComicFolderReaderView(
+                target: target,
+                chapters: readerChapters,
+                onSelectChapter: { nextId in
+                    selectReaderVolume(volumeId: nextId)
+                }
+            )
+            .environmentObject(model)
+        }
+    }
+
+    private var readerChapters: [ComicReaderChapterItem] {
+        readerVolumes.map { v in
+            ComicReaderChapterItem(id: v.id, title: v.volumeLabel, active: v.id == readerActiveVolumeId)
         }
     }
 
@@ -439,6 +502,7 @@ struct ComicLibraryView: View {
                                         .foregroundStyle(.primary)
                                         .lineLimit(2)
                                         .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, minHeight: 32, alignment: .topLeading)
 
                                     Text((work.authors.first ?? work.circle ?? "未知作者") + (work.publishedAt.map { " · \($0.prefix(4))" } ?? ""))
                                         .font(.caption2)
@@ -459,12 +523,22 @@ struct ComicLibraryView: View {
                                     Label("查看详情", systemImage: "info.circle")
                                 }
                                 Button {
+                                    Task { await locateComicFolder(work) }
+                                } label: {
+                                    Label("定位原文件夹", systemImage: "folder")
+                                }
+                                Button {
                                     Task { await favs.toggle(.comic, id: work.id, client: model.apiClient) }
                                 } label: {
                                     Label(
                                         favs.isComicFav(work.id) ? "取消收藏" : "加入收藏",
                                         systemImage: favs.isComicFav(work.id) ? "heart.slash" : "heart"
                                     )
+                                }
+                                Button(role: .destructive) {
+                                    trashConfirmWork = work
+                                } label: {
+                                    Label("移入回收站", systemImage: "trash")
                                 }
                             }
                             .onAppear {
@@ -600,20 +674,13 @@ struct ComicLibraryView: View {
         return NavigationStack {
             List {
                 Section {
-                    HStack(alignment: .top, spacing: 14) {
-                        CachedImageView(
-                            url: coverURL(
-                                assetId: workDetail?.work.coverAssetId ?? work.coverAssetId,
-                                isArchive: workDetail?.work.coverIsArchive ?? work.coverIsArchive,
-                                pageIndex: workDetail?.work.coverPageIndex ?? work.coverPageIndex ?? 0
-                            ),
-                            contentMode: .fill,
-                            minHeight: 150,
-                            maxPixel: 420
+                    ComicHeroBackdropHeader(
+                        coverURL: coverURL(
+                            assetId: workDetail?.work.coverAssetId ?? work.coverAssetId,
+                            isArchive: workDetail?.work.coverIsArchive ?? work.coverIsArchive,
+                            pageIndex: workDetail?.work.coverPageIndex ?? work.coverPageIndex ?? 0
                         )
-                        .frame(width: 105, height: 155)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-
+                    ) {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(displayWork.displayTitle).font(.headline)
                             if displayWork.displayTitle != displayWork.title {
@@ -659,7 +726,7 @@ struct ComicLibraryView: View {
                             }
                         }
                     }
-                    .padding(.vertical, 4)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
 
                     HStack(spacing: 6) {
                         let curRating = displayWork.userRating
@@ -802,10 +869,65 @@ struct ComicLibraryView: View {
                         }
                     }
                 }
+
+                // 内页预览条（#8）
+                if !detailPreviewURLs.isEmpty {
+                    Section("内页预览（点击阅读）") {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(Array(detailPreviewURLs.enumerated()), id: \.offset) { _, previewURL in
+                                    Button {
+                                        if let targetVol = detailPreviewVol ?? resumeVol {
+                                            openVolume(targetVol, workId: work.id, volumes: vols, work: displayWork)
+                                        }
+                                    } label: {
+                                        CachedImageView(url: previewURL, contentMode: .fill, minHeight: 120, maxPixel: 320)
+                                            .frame(width: 84, height: 120)
+                                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+
+                // 相关作品推荐（#8：同作者 & 同原作）
+                if let relAuthor = workDetail?.relatedByAuthor, !relAuthor.isEmpty {
+                    Section("同作者其他作品") {
+                        relatedComicStrip(relAuthor)
+                    }
+                }
+                if let relParody = workDetail?.relatedByParody, !relParody.isEmpty {
+                    Section("同原作相关作品") {
+                        relatedComicStrip(relParody)
+                    }
+                }
             }
             .navigationTitle("漫画详情")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        Button {
+                            let targetWork = displayWork
+                            selectedWork = nil
+                            Task { await locateComicFolder(targetWork, detailVolumes: vols) }
+                        } label: {
+                            Label("定位原文件夹", systemImage: "folder")
+                        }
+                        Button(role: .destructive) {
+                            let targetWork = displayWork
+                            selectedWork = nil
+                            trashConfirmWork = targetWork
+                        } label: {
+                            Label("移入回收站", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("关闭") { selectedWork = nil }
                 }
@@ -1014,10 +1136,126 @@ struct ComicLibraryView: View {
     private func openDetail(_ work: ComicWorkItem) {
         selectedWork = work
         workDetail = nil
+        detailPreviewURLs = []
+        detailPreviewVol = nil
         volumeOrderDesc = false
         Task {
             guard let client = model.apiClient else { return }
-            workDetail = try? await client.getComicWorkDetail(workId: work.id)
+            if let fetched = try? await client.getComicWorkDetail(workId: work.id) {
+                workDetail = fetched
+                await loadDetailPreview(detail: fetched, client: client)
+            }
+        }
+    }
+
+    private func loadDetailPreview(detail: ComicWorkDetail, client: PMLAPIClient) async {
+        let targetVol: ComicVolumeItem? = {
+            if let lastId = detail.work.lastReadVolumeId,
+               let hit = detail.volumes.first(where: { $0.id == lastId }) {
+                return hit
+            }
+            return detail.volumes.first
+        }()
+        guard let vol = targetVol else { return }
+        detailPreviewVol = vol
+        if vol.isArchive {
+            let count = Int(max(1, min(vol.pageCount > 0 ? vol.pageCount : 8, 8)))
+            detailPreviewURLs = (0..<count).compactMap { idx in
+                client.comicPageURL(assetId: vol.assetId, pageIndex: idx, thumb: true)
+            }
+        } else if let folder = vol.folderPath {
+            let roots = (try? await client.libraryRoots()) ?? []
+            let root = roots.first(where: { $0.kind == "comics" })
+                ?? LibraryRoot(id: "comics", kind: "comics", remotePath: folder, createdAt: 0)
+            if let page = try? await client.remoteChildren(rootId: root.id, path: folder) {
+                var urls: [URL] = []
+                for entry in page.items.filter(\.isImage).prefix(8) {
+                    if let url = await model.imageSource(assetId: entry.assetId, remotePath: entry.path, thumb: true)?.url {
+                        urls.append(url)
+                    }
+                }
+                detailPreviewURLs = urls
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func relatedComicStrip(_ list: [ComicWorkItem]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(list) { rel in
+                    Button {
+                        openDetail(rel)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            CachedImageView(
+                                url: coverURL(assetId: rel.coverAssetId, isArchive: rel.coverIsArchive, pageIndex: rel.coverPageIndex ?? 0),
+                                contentMode: .fill,
+                                minHeight: 120,
+                                maxPixel: 320
+                            )
+                            .frame(width: 86, height: 124)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            Text(rel.displayTitle)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                                .frame(width: 86, alignment: .leading)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func locateComicFolder(_ work: ComicWorkItem, detailVolumes: [ComicVolumeItem]? = nil) async {
+        guard let client = model.apiClient else { return }
+        let vols: [ComicVolumeItem]
+        if let provided = detailVolumes, !provided.isEmpty {
+            vols = provided
+        } else {
+            vols = (try? await client.getComicWorkDetail(workId: work.id))?.volumes ?? []
+        }
+        guard let firstVol = vols.first else { return }
+        let targetPath: String = {
+            if let fp = firstVol.folderPath, !fp.isEmpty { return fp }
+            let comps = firstVol.remotePath.split(separator: "/")
+            if comps.count <= 1 { return "/" }
+            return "/" + comps.dropLast().joined(separator: "/")
+        }()
+        let roots = (try? await client.libraryRoots()) ?? []
+        let bestRoot = roots
+            .filter { targetPath == $0.remotePath || targetPath.hasPrefix($0.remotePath.hasSuffix("/") ? $0.remotePath : $0.remotePath + "/") }
+            .sorted { $0.remotePath.count > $1.remotePath.count }
+            .first
+            ?? roots.first(where: { $0.kind == "comics" })
+            ?? roots.first
+            ?? LibraryRoot(id: "comics", kind: "comics", remotePath: "/", createdAt: 0)
+        locateTarget = ComicLocateTarget(root: bestRoot, path: targetPath, title: work.displayTitle)
+    }
+
+    private func moveComicToTrash(_ work: ComicWorkItem) async {
+        guard let client = model.apiClient else { return }
+        let vols = (try? await client.getComicWorkDetail(workId: work.id))?.volumes ?? []
+        let rawPaths = vols.map { v in
+            if let fp = v.folderPath, !fp.isEmpty { return fp }
+            return v.remotePath
+        }
+        var uniquePaths: [String] = []
+        for p in rawPaths where !p.isEmpty && !uniquePaths.contains(p) {
+            uniquePaths.append(p)
+        }
+        guard !uniquePaths.isEmpty else { return }
+        do {
+            _ = try await client.fsDelete(paths: uniquePaths, permanent: false)
+            _ = try? await client.rebuildComicLibrary()
+            await loadStats()
+            await loadContinueReading()
+            await loadShelf(reset: true)
+        } catch {
+            dataFeedback = "移入回收站失败：\(error.localizedDescription)"
         }
     }
 
@@ -1041,7 +1279,17 @@ struct ComicLibraryView: View {
         }
     }
 
-    private func openVolume(_ vol: ComicVolumeItem, workId: String) {
+    private func openVolume(
+        _ vol: ComicVolumeItem,
+        workId: String,
+        volumes: [ComicVolumeItem]? = nil,
+        work: ComicWorkItem? = nil
+    ) {
+        let allVols = volumes ?? workDetail?.volumes ?? [vol]
+        let chosenWork = work ?? workDetail?.work ?? selectedWork
+        readerWork = chosenWork
+        readerVolumes = allVols
+        readerActiveVolumeId = vol.id
         selectedWork = nil
         Task {
             if let client = model.apiClient {
@@ -1055,18 +1303,44 @@ struct ComicLibraryView: View {
                 await loadContinueReading()
             }
             try? await Task.sleep(nanoseconds: 320_000_000)
-            if vol.isArchive {
-                let readerTitle = items.first(where: { $0.id == workId })?.displayTitle
-                    ?? continueReading.first(where: { $0.id == workId })?.displayTitle
-                    ?? workDetail?.work.displayTitle
-                    ?? vol.fileName
-                comicTarget = ComicArchiveTarget(id: vol.assetId, title: readerTitle)
-            } else if let folder = vol.folderPath {
-                let roots = (try? await model.apiClient?.libraryRoots()) ?? []
-                let root = roots.first(where: { $0.kind == "comics" })
-                    ?? LibraryRoot(id: "comics", kind: "comics", remotePath: folder, createdAt: 0)
-                folderTarget = ComicFolderTarget(root: root, path: folder, startPath: nil)
+            await presentReader(for: vol, workId: workId)
+        }
+    }
+
+    private func presentReader(for vol: ComicVolumeItem, workId: String) async {
+        if vol.isArchive {
+            let baseTitle = readerWork?.displayTitle
+                ?? items.first(where: { $0.id == workId })?.displayTitle
+                ?? continueReading.first(where: { $0.id == workId })?.displayTitle
+                ?? vol.fileName
+            let readerTitle = readerVolumes.count > 1 ? "\(baseTitle) · \(vol.volumeLabel)" : baseTitle
+            folderTarget = nil
+            comicTarget = ComicArchiveTarget(id: vol.assetId, title: readerTitle)
+        } else if let folder = vol.folderPath {
+            let roots = (try? await model.apiClient?.libraryRoots()) ?? []
+            let root = roots.first(where: { $0.kind == "comics" })
+                ?? LibraryRoot(id: "comics", kind: "comics", remotePath: folder, createdAt: 0)
+            comicTarget = nil
+            folderTarget = ComicFolderTarget(root: root, path: folder, startPath: nil)
+        }
+    }
+
+    private func selectReaderVolume(volumeId: String) {
+        guard let nextVol = readerVolumes.first(where: { $0.id == volumeId }) else { return }
+        readerActiveVolumeId = nextVol.id
+        let wid = nextVol.workId
+        Task {
+            if let client = model.apiClient {
+                try? await client.saveComicReadingProgress(
+                    workId: wid,
+                    volumeId: nextVol.id,
+                    assetId: nextVol.assetId,
+                    currentPage: max(nextVol.readPage ?? 0, 1),
+                    totalPages: nextVol.pageCount
+                )
+                await loadContinueReading()
             }
+            await presentReader(for: nextVol, workId: wid)
         }
     }
 
@@ -1390,14 +1664,16 @@ private struct ComicDataManagementView: View {
 
     @State private var clearingQueue = false
     @State private var retryingTaskId: String?
+    @State private var cancellingTaskId: String?
+    @State private var savingAutoSync = false
+    @State private var showSettingsDisclosure = false
 
     var body: some View {
         List {
+            backgroundDownloadQueueSection
             localComicsSection
             localGalleriesSection
-            saveDirectoriesSection
-            onlineSourceAccountSection
-            backgroundDownloadQueueSection
+            collapsedSettingsSection
         }
         .listStyle(.insetGrouped)
         .refreshable {
@@ -1542,35 +1818,93 @@ private struct ComicDataManagementView: View {
         }
     }
 
-    private var saveDirectoriesSection: some View {
-        Section {
-            saveDirRow(
-                title: "漫画存放位置",
-                icon: "book.closed.fill",
-                tint: .purple,
-                path: downloadStore.config?.effectiveComicSaveDir ?? "/115open/漫画"
-            ) {
-                pickingSaveDir = .comic
-            }
+    private var collapsedSettingsSection: some View {
+        Section("目录与在线源账号") {
+            DisclosureGroup(isExpanded: $showSettingsDisclosure) {
+                VStack(alignment: .leading, spacing: 12) {
+                    saveDirRow(
+                        title: "漫画存放位置",
+                        icon: "book.closed.fill",
+                        tint: .purple,
+                        path: downloadStore.config?.effectiveComicSaveDir ?? "/115open/漫画"
+                    ) {
+                        pickingSaveDir = .comic
+                    }
+                    saveDirRow(
+                        title: "图集存放位置",
+                        icon: "photo.stack.fill",
+                        tint: .teal,
+                        path: downloadStore.config?.effectiveGallerySaveDir ?? "/115open/图集"
+                    ) {
+                        pickingSaveDir = .gallery
+                    }
+                    if !dirFeedback.isEmpty {
+                        Text(dirFeedback).font(.caption).foregroundStyle(.green)
+                    }
 
-            saveDirRow(
-                title: "图集存放位置",
-                icon: "photo.stack.fill",
-                tint: .teal,
-                path: downloadStore.config?.effectiveGallerySaveDir ?? "/115open/图集"
-            ) {
-                pickingSaveDir = .gallery
-            }
+                    Divider()
 
-            if !dirFeedback.isEmpty {
-                Text(dirFeedback)
-                    .font(.caption)
-                    .foregroundStyle(.green)
+                    HStack {
+                        Label("哔咔漫画 (PicACG)", systemImage: "star.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.pink)
+                        Spacer()
+                        let logged = downloadStore.config?.picaLoggedIn == true
+                        Text(logged ? "已登录" : "未登录")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background((logged ? Color.green : Color.orange).opacity(0.16), in: Capsule())
+                            .foregroundStyle(logged ? .green : .orange)
+                    }
+
+                    TextField("哔咔邮箱 / 账号", text: $cfgPicaEmail)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField(downloadStore.config?.picaHasPassword == true ? "哔咔密码（已保存，留空不变）" : "哔咔密码", text: $cfgPicaPassword)
+                    Picker("哔咔分流线路", selection: $cfgPicaChannel) {
+                        Text("分流 1").tag("1")
+                        Text("分流 2").tag("2")
+                        Text("分流 3").tag("3")
+                    }
+                    TextField("禁漫 API 域名（逗号分隔）", text: $cfgJmDomains)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.caption.monospaced())
+                    TextField("禁漫图片 CDN 域名（逗号分隔）", text: $cfgJmImgDomains)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.caption.monospaced())
+
+                    Button {
+                        Task { await saveOnlineConfig() }
+                    } label: {
+                        HStack {
+                            if savingOnlineCfg {
+                                ProgressView().controlSize(.small)
+                                Text("保存并测试登录中…")
+                            } else {
+                                Label("保存源配置并测试登录", systemImage: "checkmark.shield")
+                            }
+                        }
+                    }
+                    .disabled(savingOnlineCfg)
+
+                    if !onlineCfgFeedback.isEmpty {
+                        Text(onlineCfgFeedback).font(.caption).foregroundStyle(.purple)
+                    }
+                }
+                .padding(.vertical, 4)
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("预设下载目录与在线源账号")
+                        .font(.subheadline.weight(.semibold))
+                    Text("漫画：\(downloadStore.config?.effectiveComicSaveDir ?? "/115open/漫画") · 哔咔：\(downloadStore.config?.picaLoggedIn == true ? "已登录" : "未登录")")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
-        } header: {
-            Text("在线下载默认存放位置")
-        } footer: {
-            Text("看在线漫画点「下载」时，直接选择存到漫画或图集即可，无需每次选路径。")
         }
     }
 
@@ -1605,76 +1939,21 @@ private struct ComicDataManagementView: View {
         .padding(.vertical, 2)
     }
 
-    private var onlineSourceAccountSection: some View {
-        Section("在线漫画源与账号") {
-            HStack {
-                Label("哔咔漫画 (PicACG)", systemImage: "star.circle.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.pink)
-                Spacer()
-                let logged = downloadStore.config?.picaLoggedIn == true
-                Text(logged ? "已登录" : "未登录")
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background((logged ? Color.green : Color.orange).opacity(0.16), in: Capsule())
-                    .foregroundStyle(logged ? .green : .orange)
-            }
-
-            TextField("哔咔邮箱 / 账号", text: $cfgPicaEmail)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            SecureField(downloadStore.config?.picaHasPassword == true ? "哔咔密码（已保存，留空不变）" : "哔咔密码", text: $cfgPicaPassword)
-            Picker("哔咔分流线路", selection: $cfgPicaChannel) {
-                Text("分流 1").tag("1")
-                Text("分流 2").tag("2")
-                Text("分流 3").tag("3")
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("禁漫天堂 (JM) API 域名（逗号分隔）")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("API 域名", text: $cfgJmDomains)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.caption.monospaced())
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("禁漫图片 CDN 域名（逗号分隔）")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("图片 CDN 域名", text: $cfgJmImgDomains)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.caption.monospaced())
-            }
-
-            Button {
-                Task { await saveOnlineConfig() }
-            } label: {
-                HStack {
-                    if savingOnlineCfg {
-                        ProgressView().controlSize(.small)
-                        Text("保存并测试登录中…")
-                    } else {
-                        Label("保存源配置并测试登录", systemImage: "checkmark.shield")
-                    }
-                }
-            }
-            .disabled(savingOnlineCfg)
-
-            if !onlineCfgFeedback.isEmpty {
-                Text(onlineCfgFeedback)
-                    .font(.caption)
-                    .foregroundStyle(.purple)
-            }
-        }
-    }
-
     private var backgroundDownloadQueueSection: some View {
         Section {
+            Toggle(
+                "下载完成后自动增量入库",
+                isOn: Binding(
+                    get: { downloadStore.config?.effectiveAutoSyncAfterDownload ?? true },
+                    set: { newValue in
+                        Task { await toggleAutoSync(newValue) }
+                    }
+                )
+            )
+            .font(.subheadline)
+            .tint(.purple)
+            .disabled(savingAutoSync)
+
             if downloadStore.tasks.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("暂无后台下载任务")
@@ -1765,9 +2044,26 @@ private struct ComicDataManagementView: View {
             }
 
             if task.status == "queued" {
-                Text("排队等待中… 目标：\(task.targetDir ?? kindTitle)")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
+                HStack(spacing: 8) {
+                    Text("排队等待中… 目标：\(task.targetDir ?? kindTitle)")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button {
+                        Task { await cancelTask(task.taskId) }
+                    } label: {
+                        if cancellingTaskId == task.taskId {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Text("取消排队")
+                                .font(.caption2.bold())
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .tint(.orange)
+                    .disabled(cancellingTaskId != nil)
+                }
             } else if task.status == "running" {
                 ProgressView(value: Double(task.completed), total: Double(max(task.total, 1)))
                     .tint(kindColor)
@@ -1946,6 +2242,20 @@ private struct ComicDataManagementView: View {
         try? await downloadStore.delete(client: client, taskId: taskId)
     }
 
+    private func cancelTask(_ taskId: String) async {
+        guard let client = model.apiClient else { return }
+        cancellingTaskId = taskId
+        defer { cancellingTaskId = nil }
+        try? await downloadStore.cancel(client: client, taskId: taskId)
+    }
+
+    private func toggleAutoSync(_ enabled: Bool) async {
+        guard let client = model.apiClient, !savingAutoSync else { return }
+        savingAutoSync = true
+        defer { savingAutoSync = false }
+        _ = try? await downloadStore.saveConfig(client: client, autoSyncAfterDownload: enabled)
+    }
+
     private func clearFinishedTasks() async {
         guard let client = model.apiClient, !clearingQueue else { return }
         clearingQueue = true
@@ -1992,6 +2302,7 @@ private struct OnlineComicsPaneView: View {
 
     // Background CBZ download selection
     @State private var showDownloadTargetDialog = false
+    @State private var showChapterPickerSheet = false
     @State private var pendingDownloadChapters: [OnlineComicChapter] = []
     @State private var downloadNotice = ""
     @State private var queuingDownload = false
@@ -2168,6 +2479,7 @@ private struct OnlineComicsPaneView: View {
                                         .foregroundStyle(.primary)
                                         .lineLimit(2)
                                         .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, minHeight: 32, alignment: .topLeading)
                                     Text(item.author.isEmpty ? (item.source == "jm" ? "JM\(item.comicId)" : "哔咔") : item.author)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
@@ -2338,15 +2650,9 @@ private struct OnlineComicsPaneView: View {
                 let orderedChs = chapterDesc ? Array(chs.reversed()) : chs
                 List {
                     Section {
-                        HStack(alignment: .top, spacing: 12) {
-                            CachedImageView(
-                                url: model.apiClient?.onlineComicImageURL(relativePath: item.coverUrl),
-                                contentMode: .fill,
-                                minHeight: 148,
-                                maxPixel: 420
-                            )
-                            .frame(width: 100, height: 150)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        ComicHeroBackdropHeader(
+                            coverURL: model.apiClient?.onlineComicImageURL(relativePath: item.coverUrl)
+                        ) {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(detail?.title ?? item.title).font(.headline)
                                 if let auths = detail?.authors, !auths.isEmpty {
@@ -2357,6 +2663,7 @@ private struct OnlineComicsPaneView: View {
                                 }
                             }
                         }
+                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
 
                         if let tags = detail?.tags, !tags.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
@@ -2418,9 +2725,13 @@ private struct OnlineComicsPaneView: View {
 
                             HStack(spacing: 8) {
                                 Button {
-                                    let missing = chs.filter { !downloadedIds.contains($0.id) }
-                                    pendingDownloadChapters = missing.isEmpty ? chs : missing
-                                    showDownloadTargetDialog = true
+                                    if chs.count > 5 {
+                                        showChapterPickerSheet = true
+                                    } else {
+                                        let missing = chs.filter { !downloadedIds.contains($0.id) }
+                                        pendingDownloadChapters = missing.isEmpty ? chs : missing
+                                        showDownloadTargetDialog = true
+                                    }
                                 } label: {
                                     VStack(spacing: 4) {
                                         if isComicDownloading || queuingDownload {
@@ -2597,6 +2908,21 @@ private struct OnlineComicsPaneView: View {
                     Button("取消", role: .cancel) {}
                 } message: {
                     Text("将加入后台下载清单（共 \(pendingDownloadChapters.count) 话），可在「数据」页查看进度。")
+                }
+                .sheet(isPresented: $showChapterPickerSheet) {
+                    OnlineComicChapterPickerSheet(
+                        chapters: chs,
+                        downloadedIds: Set(detail?.downloadedChapterIds ?? []).union(
+                            chs.filter { downloadStore.isChapterDownloaded(source: item.source, comicId: detail?.id ?? item.comicId, chapterId: $0.id) }.map(\.id)
+                        ),
+                        activeIds: Set(detail?.activeDownloadChapterIds ?? []).union(
+                            chs.filter { downloadStore.isChapterActive(source: item.source, comicId: detail?.id ?? item.comicId, chapterId: $0.id) }.map(\.id)
+                        ),
+                        comicDir: downloadStore.config?.effectiveComicSaveDir ?? "/115open/漫画",
+                        galleryDir: downloadStore.config?.effectiveGallerySaveDir ?? "/115open/图集"
+                    ) { chosen, saveKind in
+                        Task { await enqueueDownload(chapters: chosen, saveKind: saveKind) }
+                    }
                 }
                 .sheet(isPresented: $showMagnetSheet) {
                     NavigationStack {
@@ -3077,6 +3403,203 @@ private struct ComicCoverPickerSheet: View {
             dismiss()
         } catch {
             errorText = "设置封面失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+private struct ComicLocateTarget: Identifiable {
+    let id = UUID()
+    let root: LibraryRoot
+    let path: String
+    let title: String
+}
+
+/// 沉浸式毛玻璃封面 Hero Header（用于本地与在线漫画详情页）。
+private struct ComicHeroBackdropHeader<Metadata: View>: View {
+    let coverURL: URL?
+    @ViewBuilder let metadata: () -> Metadata
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            if let coverURL {
+                CachedImageView(url: coverURL, contentMode: .fill, minHeight: 190, maxPixel: 480)
+                    .frame(maxWidth: .infinity, minHeight: 190, maxHeight: 220)
+                    .blur(radius: 20)
+                    .scaleEffect(1.12)
+                    .clipped()
+                    .overlay(
+                        LinearGradient(
+                            colors: [
+                                Color(.systemBackground).opacity(0.35),
+                                Color(.systemBackground).opacity(0.88),
+                                Color(.systemBackground),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+            } else {
+                Color(.secondarySystemGroupedBackground)
+                    .frame(maxWidth: .infinity, minHeight: 170)
+            }
+
+            HStack(alignment: .top, spacing: 14) {
+                CachedImageView(
+                    url: coverURL,
+                    contentMode: .fill,
+                    minHeight: 150,
+                    maxPixel: 420
+                )
+                .frame(width: 105, height: 155)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .shadow(color: .black.opacity(0.28), radius: 8, y: 4)
+
+                metadata()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(14)
+        }
+        .clipped()
+    }
+}
+
+/// 多章节在线漫画勾选下载页（当章节数 > 5 时弹出，支持全选未下载 / 最近 10 话）。
+private struct OnlineComicChapterPickerSheet: View {
+    let chapters: [OnlineComicChapter]
+    let downloadedIds: Set<String>
+    let activeIds: Set<String>
+    let comicDir: String
+    let galleryDir: String
+    let onDownload: ([OnlineComicChapter], String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedIds: Set<String>
+
+    init(
+        chapters: [OnlineComicChapter],
+        downloadedIds: Set<String>,
+        activeIds: Set<String>,
+        comicDir: String,
+        galleryDir: String,
+        onDownload: @escaping ([OnlineComicChapter], String) -> Void
+    ) {
+        self.chapters = chapters
+        self.downloadedIds = downloadedIds
+        self.activeIds = activeIds
+        self.comicDir = comicDir
+        self.galleryDir = galleryDir
+        self.onDownload = onDownload
+        let missing = chapters.filter { !downloadedIds.contains($0.id) && !activeIds.contains($0.id) }.map(\.id)
+        _selectedIds = State(initialValue: Set(missing.isEmpty ? chapters.map(\.id) : missing))
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Button("全选未下载") {
+                            let missing = chapters.filter { !downloadedIds.contains($0.id) && !activeIds.contains($0.id) }.map(\.id)
+                            selectedIds = Set(missing)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("最近 10 话") {
+                            selectedIds = Set(chapters.suffix(10).map(\.id))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("全选") {
+                            selectedIds = Set(chapters.map(\.id))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("清空") {
+                            selectedIds.removeAll()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                }
+
+                List {
+                    ForEach(chapters) { ch in
+                        let checked = selectedIds.contains(ch.id)
+                        let isDone = downloadedIds.contains(ch.id)
+                        let isActive = activeIds.contains(ch.id)
+                        Button {
+                            if checked {
+                                selectedIds.remove(ch.id)
+                            } else {
+                                selectedIds.insert(ch.id)
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(checked ? .purple : .secondary)
+                                    .font(.title3)
+                                Text(ch.title)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                if isActive {
+                                    Text("下载中")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(.blue)
+                                } else if isDone {
+                                    Text("已下载")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .listStyle(.plain)
+
+                HStack(spacing: 10) {
+                    Button {
+                        let picked = chapters.filter { selectedIds.contains($0.id) }
+                        dismiss()
+                        onDownload(picked, "comic")
+                    } label: {
+                        Label("下载到漫画（\(selectedIds.count)）", systemImage: "book.closed.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.purple)
+                    .disabled(selectedIds.isEmpty)
+
+                    Button {
+                        let picked = chapters.filter { selectedIds.contains($0.id) }
+                        dismiss()
+                        onDownload(picked, "gallery")
+                    } label: {
+                        Label("存为图集", systemImage: "photo.stack.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.teal)
+                    .disabled(selectedIds.isEmpty)
+                }
+                .padding(14)
+                .background(.bar)
+            }
+            .navigationTitle("选择下载章节（已选 \(selectedIds.count)/\(chapters.count)）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+            }
         }
     }
 }

@@ -1231,7 +1231,42 @@ struct ComicGalleryReaderView: View {
                     }
                 }
             case .chapters:
-                Text("章节目录 (\(chapters.count))").font(.caption.bold()).foregroundStyle(.white.opacity(0.7))
+                let activeIdx = chapters.firstIndex(where: \.active)
+                HStack(spacing: 8) {
+                    Text("章节目录 (\(chapters.count))")
+                        .font(.caption.bold())
+                        .foregroundStyle(.white.opacity(0.75))
+                    Spacer()
+                    if let idx = activeIdx, idx > 0 {
+                        Button {
+                            activePopover = nil
+                            onSelectChapter?(chapters[idx - 1].id)
+                        } label: {
+                            Label("上一话", systemImage: "chevron.left")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.white.opacity(0.14), in: Capsule())
+                        }
+                        .foregroundStyle(.white)
+                    }
+                    if let idx = activeIdx, idx + 1 < chapters.count {
+                        Button {
+                            activePopover = nil
+                            onSelectChapter?(chapters[idx + 1].id)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("下一话")
+                                Image(systemName: "chevron.right")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.cyan.opacity(0.28), in: Capsule())
+                        }
+                        .foregroundStyle(.white)
+                    }
+                }
                 ScrollView {
                     VStack(spacing: 6) {
                         ForEach(chapters) { ch in
@@ -1702,6 +1737,8 @@ private struct ZoomableReaderPageView: View {
 struct ComicReaderView: View {
     let target: ComicArchiveTarget
     var kind: ReaderKind = .comic
+    var chapters: [ComicReaderChapterItem] = []
+    var onSelectChapter: ((String) -> Void)? = nil
 
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -1727,10 +1764,16 @@ struct ComicReaderView: View {
                         }
                 }
             } else {
-                ComicGalleryReaderView(kind: kind, title: target.title, sources: pageSources)
+                ComicGalleryReaderView(
+                    kind: kind,
+                    title: target.title,
+                    sources: pageSources,
+                    chapters: chapters,
+                    onSelectChapter: onSelectChapter
+                )
             }
         }
-        .task { await load() }
+        .task(id: target.id) { await load() }
     }
 
     private func load() async {
@@ -1739,6 +1782,9 @@ struct ComicReaderView: View {
             loading = false
             return
         }
+        loading = true
+        errorText = ""
+        pageSources = []
         if let manifest = try? await client.comicArchiveManifest(assetId: target.id), !manifest.pages.isEmpty {
             ComicDirectStore.shared.remember(assetId: target.id, manifest)
             pageSources = manifest.pages.compactMap { page in

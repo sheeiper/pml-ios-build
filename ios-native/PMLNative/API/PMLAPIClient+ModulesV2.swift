@@ -175,7 +175,8 @@ extension PMLAPIClient {
         picaPassword: String? = nil,
         picaChannel: String? = nil,
         comicSaveDir: String? = nil,
-        gallerySaveDir: String? = nil
+        gallerySaveDir: String? = nil,
+        autoSyncAfterDownload: Bool? = nil
     ) async throws -> OnlineComicConfigView {
         var args: [String: Any] = [:]
         if let jmDomains { args["jmDomains"] = jmDomains }
@@ -189,6 +190,7 @@ extension PMLAPIClient {
         if let gallerySaveDir, !gallerySaveDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             args["gallerySaveDir"] = gallerySaveDir
         }
+        if let autoSyncAfterDownload { args["autoSyncAfterDownload"] = autoSyncAfterDownload }
         return try await command("save_online_comic_config", arguments: args)
     }
 
@@ -269,6 +271,10 @@ extension PMLAPIClient {
 
     func deleteOnlineComicDownload(taskId: String) async throws {
         try await perform("delete_online_comic_download", arguments: ["taskId": taskId])
+    }
+
+    func cancelOnlineComicDownload(taskId: String) async throws {
+        try await perform("cancel_online_comic_download", arguments: ["taskId": taskId])
     }
 
     func clearFinishedOnlineComicDownloads(includeErrors: Bool = true) async throws {
@@ -772,6 +778,13 @@ extension PMLAPIClient {
         var args: [String: Any] = ["setId": setId, "pageIndex": pageIndex]
         if let assetId, !assetId.isEmpty { args["assetId"] = assetId }
         return try await command("set_gallery_set_cover", arguments: args)
+    }
+
+    func updateGallerySetMeta(setId: String, modelName: String? = nil, albumName: String? = nil) async throws -> GallerySetV2 {
+        var args: [String: Any] = ["setId": setId]
+        if let modelName { args["modelName"] = modelName }
+        if let albumName { args["albumName"] = albumName }
+        return try await command("update_gallery_set_meta", arguments: args)
     }
 
     func getGallerySetItems(setId: String) async throws -> [CreatorAssetV2] {

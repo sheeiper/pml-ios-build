@@ -1123,6 +1123,14 @@ async fn dispatch_command(
             })
             .await
         }
+        "cancel_online_comic_download" => {
+            let task_id = payload.get("taskId").and_then(Value::as_str).unwrap_or("").to_owned();
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::online_comics::cancel_online_comic_download(&app, &task_id)
+            })
+            .await
+        }
         "clear_finished_online_comic_downloads" => {
             let include_errors = payload.get("includeErrors").and_then(Value::as_bool).unwrap_or(true);
             let app = app.clone();
@@ -1446,6 +1454,31 @@ async fn dispatch_command(
                     &set_id,
                     asset_id.as_deref(),
                     page_index,
+                )
+            })
+            .await
+        }
+        "update_gallery_set_meta" => {
+            let set_id = payload
+                .get("setId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let model_name = payload
+                .get("modelName")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let album_name = payload
+                .get("albumName")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::library_modules::update_gallery_set_meta(
+                    &app,
+                    &set_id,
+                    model_name.as_deref(),
+                    album_name.as_deref(),
                 )
             })
             .await

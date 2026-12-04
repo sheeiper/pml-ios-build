@@ -63,7 +63,8 @@ final class OnlineComicDownloadStore: ObservableObject {
         picaPassword: String? = nil,
         picaChannel: String? = nil,
         comicSaveDir: String? = nil,
-        gallerySaveDir: String? = nil
+        gallerySaveDir: String? = nil,
+        autoSyncAfterDownload: Bool? = nil
     ) async throws -> OnlineComicConfigView {
         let updated = try await client.saveOnlineComicConfig(
             jmDomains: jmDomains,
@@ -72,7 +73,8 @@ final class OnlineComicDownloadStore: ObservableObject {
             picaPassword: picaPassword,
             picaChannel: picaChannel,
             comicSaveDir: comicSaveDir,
-            gallerySaveDir: gallerySaveDir
+            gallerySaveDir: gallerySaveDir,
+            autoSyncAfterDownload: autoSyncAfterDownload
         )
         config = updated
         return updated
@@ -179,6 +181,11 @@ final class OnlineComicDownloadStore: ObservableObject {
         try await client.deleteOnlineComicDownload(taskId: taskId)
         tasks.removeAll { $0.taskId == taskId }
         recomputeActiveAndDoneFromTasks()
+    }
+
+    func cancel(client: PMLAPIClient, taskId: String) async throws {
+        try await client.cancelOnlineComicDownload(taskId: taskId)
+        await refreshQueue(client: client)
     }
 
     func clearFinished(client: PMLAPIClient, includeErrors: Bool = true) async throws {

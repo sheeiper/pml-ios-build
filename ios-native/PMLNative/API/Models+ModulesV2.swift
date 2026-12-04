@@ -527,6 +527,9 @@ struct GalleryModelStat: Decodable, Identifiable, Hashable {
     let setCount: Int64
     let itemCount: Int64
     let totalBytes: Int64
+    let coverAssetId: String?
+    let coverIsArchive: Bool?
+    let coverPageIndex: Int?
 
     var id: String { modelName }
 }
@@ -801,6 +804,7 @@ struct OnlineComicConfigView: Decodable {
     let picaChannel: String
     let comicSaveDir: String?
     let gallerySaveDir: String?
+    let autoSyncAfterDownload: Bool?
 
     var effectiveComicSaveDir: String {
         let trimmed = comicSaveDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -810,6 +814,10 @@ struct OnlineComicConfigView: Decodable {
     var effectiveGallerySaveDir: String {
         let trimmed = gallerySaveDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? "/115open/图集" : trimmed
+    }
+
+    var effectiveAutoSyncAfterDownload: Bool {
+        autoSyncAfterDownload ?? true
     }
 }
 

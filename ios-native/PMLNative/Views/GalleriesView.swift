@@ -40,10 +40,51 @@ private struct GalleryReaderTarget: Identifiable {
     let sources: [ReaderPageSource]
 }
 
+private struct GalleryLocateTarget: Identifiable {
+    let id = UUID()
+    let root: LibraryRoot
+    let path: String
+    let title: String
+}
+
+private struct GalleryChromeModifier: ViewModifier {
+    let embedded: Bool
+    let hasActiveFilters: Bool
+    @Binding var showFilterSheet: Bool
+
+    func body(content: Content) -> some View {
+        if embedded {
+            content
+        } else {
+            content
+                .navigationTitle("图集")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            showFilterSheet = true
+                        } label: {
+                            Image(systemName: hasActiveFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        }
+                        .accessibilityLabel("图集筛选与排序")
+                    }
+                }
+        }
+    }
+}
+
 // MARK: - 写真图集大厅 V2
 
-/// 写真图集 V2：筛选/类型/排序/随机统一收纳右上角 + 3:4 竖版卡片 + 长按更换封面 + 文件夹/ZIP统一新阅读器。
+/// 写真图集 V2：顶部作者快选头像条 + 无层级自动归属 + 快捷改名/定位/删档 + 统一 3 列卡片。
 struct GalleriesView: View {
+    let embedded: Bool
+    @Binding var externalFilterPresented: Bool
+
+    init(embedded: Bool = false, externalFilterPresented: Binding<Bool> = .constant(false)) {
+        self.embedded = embedded
+        self._externalFilterPresented = externalFilterPresented
+    }
+
     @EnvironmentObject private var model: AppModel
 
     @State private var models: [GalleryModelStat] = []
@@ -63,6 +104,9 @@ struct GalleriesView: View {
     @State private var galleryReaderTarget: GalleryReaderTarget?
     @State private var comicTarget: ComicArchiveTarget?
     @State private var coverPickerSet: GallerySetV2?
+    @State private var editMetaSet: GallerySetV2?
+    @State private var locateTarget: GalleryLocateTarget?
+    @State private var trashConfirmSet: GallerySetV2?
 
     private let pageSize = 60
     private let columns = [
@@ -95,6 +139,14 @@ struct GalleriesView: View {
                     Text(errorText)
                         .font(.footnote)
                         .foregroundStyle(.red)
+                }
+
+                if !models.isEmpty {
+                    GalleryModelStripView(
+                        models: models,
+                        selectedModel: $selectedModel,
+                        client: model.apiClient
+                    )
                 }
 
                 if loading && sets.isEmpty {
@@ -148,14 +200,29 @@ struct GalleriesView: View {
                             .disabled(openingSetId != nil)
                             .contextMenu {
                                 Button {
+                                    Task { await openGallerySet(item) }
+                                } label: {
+                                    Label("打开图集", systemImage: "eye")
+                                }
+                                Button {
                                     coverPickerSet = item
                                 } label: {
                                     Label("更换封面", systemImage: "photo.on.rectangle")
                                 }
                                 Button {
-                                    Task { await openGallerySet(item) }
+                                    editMetaSet = item
                                 } label: {
-                                    Label("打开图集", systemImage: "eye")
+                                    Label("修改作者/标题", systemImage: "pencil")
+                                }
+                                Button {
+                                    Task { await locateFolder(for: item) }
+                                } label: {
+                                    Label("定位原文件夹", systemImage: "folder")
+                                }
+                                Button(role: .destructive) {
+                                    trashConfirmSet = item
+                                } label: {
+                                    Label("移入回收站", systemImage: "trash")
                                 }
                             }
                         }
@@ -182,18 +249,17 @@ struct GalleriesView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
         }
-        .navigationTitle("漫画与图集")
-        .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索图集或模特名称")
         .refreshable { await loadAll() }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showFilterSheet = true
-                } label: {
-                    Image(systemName: hasActiveFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                }
-                .accessibilityLabel("图集筛选与排序")
+        .modifier(GalleryChromeModifier(
+            embedded: embedded,
+            hasActiveFilters: hasActiveFilters,
+            showFilterSheet: $showFilterSheet
+        ))
+        .onChange(of: externalFilterPresented) { _, presented in
+            if presented {
+                showFilterSheet = true
+                externalFilterPresented = false
             }
         }
         .sheet(isPresented: $showFilterSheet) {
@@ -281,6 +347,41 @@ struct GalleriesView: View {
                 noticeText = "已更新「\(updated.albumName)」封面"
             }
             .environmentObject(model)
+        }
+        .sheet(item: $editMetaSet) { setItem in
+            GalleryMetaEditSheet(set: setItem) { updated in
+                if let idx = sets.firstIndex(where: { $0.id == updated.id }) {
+                    sets[idx] = updated
+                }
+                noticeText = "已保存「\(updated.albumName)」分组信息"
+                Task { await loadAll() }
+            }
+            .environmentObject(model)
+        }
+        .sheet(item: $locateTarget) { loc in
+            NavigationStack {
+                DirectoryView(root: loc.root, path: loc.path, domain: "galleries", titleOverride: loc.title)
+                    .environmentObject(model)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("关闭") { locateTarget = nil }
+                        }
+                    }
+            }
+        }
+        .alert("移入回收站", isPresented: Binding(
+            get: { trashConfirmSet != nil },
+            set: { if !$0 { trashConfirmSet = nil } }
+        )) {
+            Button("取消", role: .cancel) { trashConfirmSet = nil }
+            Button("移入回收站", role: .destructive) {
+                if let item = trashConfirmSet {
+                    trashConfirmSet = nil
+                    Task { await moveGalleryToTrash(item) }
+                }
+            }
+        } message: {
+            Text("确定将「\(trashConfirmSet?.albumName ?? "")」移入网盘回收站吗？")
         }
         .fullScreenCover(item: $galleryReaderTarget) { target in
             ComicGalleryReaderView(kind: .gallery, title: target.title, sources: target.sources)
@@ -388,6 +489,40 @@ struct GalleriesView: View {
         }
     }
 
+    private func locateFolder(for item: GallerySetV2) async {
+        guard let client = model.apiClient else { return }
+        let targetPath: String = {
+            if item.isArchive {
+                let comps = item.remotePath.split(separator: "/")
+                if comps.count <= 1 { return "/" }
+                return "/" + comps.dropLast().joined(separator: "/")
+            }
+            return item.remotePath
+        }()
+        let roots = (try? await client.libraryRoots()) ?? []
+        let bestRoot = roots
+            .filter { targetPath == $0.remotePath || targetPath.hasPrefix($0.remotePath.hasSuffix("/") ? $0.remotePath : $0.remotePath + "/") }
+            .sorted { $0.remotePath.count > $1.remotePath.count }
+            .first
+            ?? roots.first
+            ?? LibraryRoot(id: "domain-galleries", kind: "media", remotePath: "/", createdAt: 0)
+        locateTarget = GalleryLocateTarget(root: bestRoot, path: targetPath, title: item.albumName)
+    }
+
+    private func moveGalleryToTrash(_ item: GallerySetV2) async {
+        guard let client = model.apiClient else { return }
+        noticeText = ""
+        errorText = ""
+        do {
+            _ = try await client.fsDelete(paths: [item.remotePath], permanent: false)
+            _ = try? await client.rebuildModuleIndexes(moduleId: "galleries")
+            noticeText = "已将「\(item.albumName)」移入回收站"
+            await loadAll()
+        } catch {
+            errorText = "移入回收站失败：\(error.localizedDescription)"
+        }
+    }
+
     private func openGallerySet(_ item: GallerySetV2) async {
         guard let client = model.apiClient else { return }
         if item.isArchive, let coverId = item.coverAssetId, !coverId.isEmpty {
@@ -484,22 +619,25 @@ private struct GallerySetCardView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
 
-                HStack {
-                    if item.isArchive {
-                        Text("ZIP")
-                            .font(.system(size: 9, weight: .bold))
+                VStack {
+                    HStack {
+                        if item.isArchive {
+                            Text("ZIP")
+                                .font(.system(size: 9, weight: .bold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.purple.opacity(0.86), in: RoundedRectangle(cornerRadius: 4))
+                                .foregroundStyle(.white)
+                        }
+                        Spacer()
+                        Text(item.itemCount > 1 ? "\(item.itemCount)P" : (item.isArchive ? "压缩包" : "\(item.itemCount)P"))
+                            .font(.system(size: 9, weight: .bold).monospacedDigit())
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
-                            .background(Color.purple.opacity(0.86), in: RoundedRectangle(cornerRadius: 4))
+                            .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 4))
                             .foregroundStyle(.white)
                     }
                     Spacer()
-                    Text(item.itemCount > 1 ? "\(item.itemCount)P" : (item.isArchive ? "压缩包" : "\(item.itemCount)P"))
-                        .font(.system(size: 9, weight: .bold).monospacedDigit())
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 4))
-                        .foregroundStyle(.white)
                 }
                 .padding(5)
             }
@@ -508,11 +646,175 @@ private struct GallerySetCardView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, minHeight: 32, alignment: .topLeading)
 
             Text("\(item.modelName) · \(PMLFormatters.bytes(item.totalBytes))")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+        }
+    }
+}
+
+private struct GalleryModelStripView: View {
+    let models: [GalleryModelStat]
+    @Binding var selectedModel: String?
+    let client: PMLAPIClient?
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 12) {
+                stripPill(
+                    title: "全部",
+                    subtitle: "\(models.reduce(0) { $0 + $1.setCount }) 套",
+                    active: selectedModel == nil,
+                    coverURL: nil,
+                    systemIcon: "square.grid.2x2.fill"
+                ) {
+                    selectedModel = nil
+                }
+                ForEach(models) { item in
+                    let isSelected = selectedModel == item.modelName
+                    let cover = client?.v2CoverURL(
+                        assetId: item.coverAssetId,
+                        isArchive: item.coverIsArchive ?? false,
+                        pageIndex: item.coverPageIndex ?? 0
+                    )
+                    stripPill(
+                        title: item.modelName,
+                        subtitle: "\(item.setCount) 套",
+                        active: isSelected,
+                        coverURL: cover,
+                        systemIcon: "person.fill"
+                    ) {
+                        selectedModel = isSelected ? nil : item.modelName
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    @ViewBuilder
+    private func stripPill(
+        title: String,
+        subtitle: String,
+        active: Bool,
+        coverURL: URL?,
+        systemIcon: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                ZStack {
+                    if let coverURL {
+                        CachedImageView(url: coverURL, contentMode: .fill, minHeight: 54, maxPixel: 180)
+                    } else {
+                        Color.secondary.opacity(0.18)
+                        Image(systemName: systemIcon)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(active ? .purple : .secondary)
+                    }
+                }
+                .frame(width: 54, height: 54)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(active ? Color.purple : Color.secondary.opacity(0.25), lineWidth: active ? 2.5 : 0.8)
+                )
+
+                Text(title)
+                    .font(.caption2.weight(active ? .bold : .medium))
+                    .foregroundStyle(active ? .purple : .primary)
+                    .lineLimit(1)
+                    .frame(width: 60)
+
+                Text(subtitle)
+                    .font(.system(size: 9).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct GalleryMetaEditSheet: View {
+    let set: GallerySetV2
+    let onSaved: (GallerySetV2) -> Void
+
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var modelName: String
+    @State private var albumName: String
+    @State private var saving = false
+    @State private var errorText = ""
+
+    init(set: GallerySetV2, onSaved: @escaping (GallerySetV2) -> Void) {
+        self.set = set
+        self.onSaved = onSaved
+        _modelName = State(initialValue: set.modelName)
+        _albumName = State(initialValue: set.albumName)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("作者 / 模特分类") {
+                    TextField("作者或模特名称（例如：森萝财团）", text: $modelName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                Section("图集标题") {
+                    TextField("图集名称", text: $albumName)
+                }
+                if !errorText.isEmpty {
+                    Section {
+                        Text(errorText).font(.caption).foregroundStyle(.red)
+                    }
+                }
+                Section {
+                    Button {
+                        Task { await save() }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if saving { ProgressView().controlSize(.small) }
+                            Text(saving ? "保存中…" : "保存修改（重扫后仍保留）")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                        }
+                    }
+                    .disabled(saving)
+                }
+            }
+            .navigationTitle("修改图集分组")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func save() async {
+        guard let client = model.apiClient, !saving else { return }
+        saving = true
+        errorText = ""
+        defer { saving = false }
+        do {
+            let updated = try await client.updateGallerySetMeta(
+                setId: set.id,
+                modelName: modelName.trimmingCharacters(in: .whitespacesAndNewlines),
+                albumName: albumName.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            onSaved(updated)
+            dismiss()
+        } catch {
+            errorText = "保存失败：\(error.localizedDescription)"
         }
     }
 }
