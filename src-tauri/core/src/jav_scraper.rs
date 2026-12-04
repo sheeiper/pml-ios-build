@@ -3981,7 +3981,7 @@ pub fn snapshot_whitelisted_videos(conn: &Connection) -> Result<std::collections
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
     for row in rows.flatten() {
         let (id, fname, rpath) = row;
-        if whitelist.is_empty() || whitelist.iter().any(|w| rpath.starts_with(w)) {
+        if whitelist.is_empty() || whitelist.iter().any(|w| path_under(&rpath, w)) {
             map.insert(id, (fname, rpath));
         }
     }
@@ -4996,5 +4996,24 @@ mod tests {
 
         let by_site = query_movie_library(&conn, "", "", "", "rating_desc", 10, 0).unwrap();
         assert_eq!(by_site.items.iter().map(|m| m.number.as_str()).collect::<Vec<_>>(), vec!["ABP-002", "ABP-001", "ABP-003"]);
+    }
+
+    #[test]
+    fn snapshot_whitelisted_videos_honors_path_boundary() {
+        let mut conn = database();
+        set_scrape_whitelist(&mut conn, vec!["/media".into()]).unwrap();
+        for (id, name, path) in [
+            ("inside", "SSIS-001.mp4", "/media/sub/SSIS-001.mp4"),
+            ("sibling", "SSIS-002.mp4", "/media2/SSIS-002.mp4"),
+        ] {
+            conn.execute(
+                "INSERT INTO assets(id, file_name, remote_path, missing, media_type, size_bytes) VALUES (?1,?2,?3,0,'video',1000)",
+                params![id, name, path],
+            )
+            .unwrap();
+        }
+        let snap = snapshot_whitelisted_videos(&conn).unwrap();
+        assert!(snap.contains_key("inside"));
+        assert!(!snap.contains_key("sibling"));
     }
 }

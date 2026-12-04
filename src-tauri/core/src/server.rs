@@ -992,8 +992,12 @@ async fn dispatch_command(
         "get_online_comic_cbz_default_dir" => {
             let app = app.clone();
             blocking_result_response(move || {
-                crate::offline_download::get_online_comic_cbz_default_dir(&app)
-                    .map(|default_dir| json!({ "defaultDir": default_dir }))
+                let cfg = crate::online_comics::get_online_comic_config(&app)?;
+                Ok(json!({
+                    "defaultDir": cfg.comic_save_dir,
+                    "comicSaveDir": cfg.comic_save_dir,
+                    "gallerySaveDir": cfg.gallery_save_dir
+                }))
             })
             .await
         }
@@ -1057,16 +1061,73 @@ async fn dispatch_command(
             let chapter_id = payload.get("chapterId").and_then(Value::as_str).unwrap_or("").to_owned();
             let title = payload.get("title").and_then(Value::as_str).unwrap_or("comic").to_owned();
             let author = payload.get("author").and_then(Value::as_str).map(str::to_owned);
+            let chapter_name = payload.get("chapterName").and_then(Value::as_str).map(str::to_owned);
+            let target_dir = payload.get("targetDir").and_then(Value::as_str).map(str::to_owned);
+            let upload_to_cloud = payload.get("uploadToCloud").and_then(Value::as_bool).unwrap_or(true);
+            let save_kind = payload.get("saveKind").and_then(Value::as_str).map(str::to_owned);
+            let cover_url = payload.get("coverUrl").and_then(Value::as_str).map(str::to_owned);
             let app = app.clone();
             blocking_result_response(move || {
-                crate::online_comics::start_online_comic_cbz(&app, &source, &comic_id, &chapter_id, &title, author.as_deref(), payload.get("chapterName").and_then(Value::as_str), payload.get("targetDir").and_then(Value::as_str), payload.get("uploadToCloud").and_then(Value::as_bool).unwrap_or(true))
+                crate::online_comics::start_online_comic_cbz(
+                    &app,
+                    &source,
+                    &comic_id,
+                    &chapter_id,
+                    &title,
+                    author.as_deref(),
+                    chapter_name.as_deref(),
+                    target_dir.as_deref(),
+                    upload_to_cloud,
+                    save_kind.as_deref(),
+                    cover_url.as_deref(),
+                )
             })
             .await
         }
         "get_online_comic_cbz_status" => {
             let task_id = payload.get("taskId").and_then(Value::as_str).unwrap_or("").to_owned();
+            let app = app.clone();
             blocking_result_response(move || {
-                crate::online_comics::get_online_comic_cbz_status(&task_id)
+                crate::online_comics::get_online_comic_cbz_status(&app, &task_id)
+            })
+            .await
+        }
+        "list_online_comic_downloads" => {
+            let limit = payload.get("limit").and_then(Value::as_u64).map(|v| v as usize);
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::online_comics::list_online_comic_downloads(&app, limit)
+            })
+            .await
+        }
+        "list_downloaded_online_comics" => {
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::online_comics::list_downloaded_online_comics(&app)
+            })
+            .await
+        }
+        "retry_online_comic_download" => {
+            let task_id = payload.get("taskId").and_then(Value::as_str).unwrap_or("").to_owned();
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::online_comics::retry_online_comic_download(&app, &task_id)
+            })
+            .await
+        }
+        "delete_online_comic_download" => {
+            let task_id = payload.get("taskId").and_then(Value::as_str).unwrap_or("").to_owned();
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::online_comics::delete_online_comic_download(&app, &task_id)
+            })
+            .await
+        }
+        "clear_finished_online_comic_downloads" => {
+            let include_errors = payload.get("includeErrors").and_then(Value::as_bool).unwrap_or(true);
+            let app = app.clone();
+            blocking_result_response(move || {
+                crate::online_comics::clear_finished_online_comic_downloads(&app, include_errors)
             })
             .await
         }
@@ -2614,7 +2675,7 @@ async fn dispatch_command(
                 four_domains::set_movie_db_sync_phase("reconciling");
                 let app_post = app_bg.clone();
                 let post_res = tokio::task::spawn_blocking(move || -> Result<crate::jav_scraper::MovieSyncDiffSummary, String> {
-                    let conn = four_domains::open_v2(&app_post)?;
+                    let mut conn = four_domains::open_v2(&app_post)?;
                     let after_snap = crate::jav_scraper::snapshot_whitelisted_videos(&conn).map_err(|e| e.to_string())?;
                     let diff = crate::jav_scraper::record_movie_sync_diff(&conn, &mode_label, scanned_dirs, &before_snap, &after_snap)
                         .map_err(|e| format!("记录同步变动失败：{e}"))?;
@@ -2622,6 +2683,11 @@ async fn dispatch_command(
                     if mode_label == "full" || diff.removed_count > 0 {
                         let _ = crate::jav_scraper::prune_orphan_movie_metadata(&conn);
                     }
+                    let _ = crate::library_modules::rebuild_module_index_with_conn(&mut conn, "movies");
+                    let _ = conn.execute(
+                        "UPDATE library_modules SET last_scanned_at = ?1 WHERE id = 'movies'",
+                        rusqlite::params![chrono::Utc::now().timestamp()],
+                    );
                     Ok(diff)
                 }).await;
                 match post_res {
@@ -2698,7 +2764,7 @@ async fn dispatch_command(
             };
             let app_rec = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app_rec)?;
+                let mut conn = four_domains::open_v2(&app_rec)?;
                 let report = crate::jav_scraper::reconcile_movie_library_changes(
                     &conn,
                     scanned_dirs,
@@ -2706,6 +2772,11 @@ async fn dispatch_command(
                     updated,
                     removed,
                 ).map_err(|e| format!("对账清理失败：{e}"))?;
+                let _ = crate::library_modules::rebuild_module_index_with_conn(&mut conn, "movies");
+                let _ = conn.execute(
+                    "UPDATE library_modules SET last_scanned_at = ?1 WHERE id = 'movies'",
+                    rusqlite::params![chrono::Utc::now().timestamp()],
+                );
                 if auto_scrape && report.pending_new_count > 0 {
                     if let Ok(db_path) = four_domains::v2_path(&app_rec) {
                         let path_str = db_path.to_string_lossy().to_string();
@@ -2756,7 +2827,9 @@ async fn dispatch_command(
             blocking_result_response(move || {
                 let mut conn = four_domains::open_v2(&app)?;
                 crate::jav_scraper::set_scrape_whitelist(&mut conn, paths)
-                    .map_err(|e| format!("设置白名单失败：{e}"))
+                    .map_err(|e| format!("设置白名单失败：{e}"))?;
+                let _ = crate::library_modules::rebuild_module_index_with_conn(&mut conn, "movies");
+                Ok(())
             }).await
         }
         "get_album_details" => {

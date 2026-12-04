@@ -663,7 +663,7 @@ pub fn upsert_module(
     let sort_order = req.sort_order.unwrap_or(100);
     let ts = now();
 
-    let conn = four_domains::open_v2(app)?;
+    let mut conn = four_domains::open_v2(app)?;
     conn.execute(
         "INSERT INTO library_modules
          (id, kind, name, remote_path, extra_paths_json, domain, enabled, sort_order, created_at, updated_at)
@@ -690,6 +690,7 @@ pub fn upsert_module(
                 params![p, ts],
             );
         }
+        let _ = rebuild_module_index_with_conn(&mut conn, &id);
     } else if kind == "comics" {
         let _ = conn.execute(
             "UPDATE domain_roots SET remote_path = ?1, updated_at = ?2 WHERE domain = 'comics'",

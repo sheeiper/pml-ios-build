@@ -926,6 +926,54 @@ async fn scan_path_v2(
 
 // Fetch everything before opening a write transaction. A failed or malformed listing
 // must never make a partial tree authoritative.
+fn load_prunable_leaf_subdirs(
+    connection: &Connection,
+    domain: &str,
+    root_id: &str,
+) -> Result<HashMap<String, (Option<String>, Option<String>)>, String> {
+    // 115 / CloudDrive2 仅在直接父目录增删项时更新该目录自身的 modified_at / etag，
+    // 不会向上冒泡更新祖先目录。因此增量扫描只允许剪枝上次快照中不含子目录的“叶子目录”。
+    let mut stmt = connection
+        .prepare(
+            "SELECT e.remote_path, e.modified_at, e.etag
+             FROM provider_directory_entries e
+             JOIN provider_directory_snapshots s
+               ON s.domain = e.domain AND s.root_id = e.root_id AND s.parent_path = e.remote_path
+             WHERE e.domain = ?1 AND e.root_id = ?2 AND e.is_directory = 1
+               AND NOT EXISTS (
+                   SELECT 1 FROM provider_directory_entries child
+                   WHERE child.domain = e.domain
+                     AND child.root_id = e.root_id
+                     AND child.parent_path = e.remote_path
+                     AND child.is_directory = 1
+               )",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![domain, root_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?),
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+fn should_prune_incremental_subdir(
+    entry: &media_library::ProviderEntry,
+    cached_leaf_subdirs: &HashMap<String, (Option<String>, Option<String>)>,
+) -> bool {
+    if !entry.is_directory {
+        return false;
+    }
+    let Some((cached_mod, cached_etag)) = cached_leaf_subdirs.get(&entry.path) else {
+        return false;
+    };
+    let has_validator = entry.modified_at.is_some() || entry.etag.is_some();
+    has_validator && entry.modified_at == *cached_mod && entry.etag == *cached_etag
+}
+
 pub(crate) async fn scan_provider_tree(
     app: AppHandle,
     state: State<'_, media_library::MediaLibraryState>,
@@ -963,23 +1011,10 @@ pub(crate) async fn scan_provider_tree(
             .map_err(|error| error.to_string())?;
     }
 
-    // 增量扫描剪枝缓存：预加载已完成快照的子目录及其修改时间和 etag
+    // 增量扫描剪枝缓存：仅预加载已完成快照且无子目录的叶子目录（非叶子目录始终向下遍历，防止深层变动漏扫）
     let cached_subdirs: HashMap<String, (Option<String>, Option<String>)> = if incremental && recursive {
         let connection = open_v2(&app)?;
-        let mut stmt = connection.prepare(
-            "SELECT e.remote_path, e.modified_at, e.etag
-             FROM provider_directory_entries e
-             JOIN provider_directory_snapshots s
-               ON s.domain = e.domain AND s.root_id = e.root_id AND s.parent_path = e.remote_path
-             WHERE e.domain = ?1 AND e.root_id = ?2 AND e.is_directory = 1"
-        ).map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(params![domain, &root_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                (row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?),
-            ))
-        }).map_err(|e| e.to_string())?;
-        rows.filter_map(Result::ok).collect()
+        load_prunable_leaf_subdirs(&connection, domain, &root_id)?
     } else {
         HashMap::new()
     };
@@ -1021,16 +1056,10 @@ pub(crate) async fn scan_provider_tree(
             for entry in entries {
                 if entry.is_directory {
                     if recursive {
-                        if incremental {
-                            if let Some((cached_mod, cached_etag)) = cached_subdirs.get(&entry.path) {
-                                let mod_match = entry.modified_at.is_some() && entry.modified_at == *cached_mod;
-                                let etag_match = entry.etag.is_some() && entry.etag == *cached_etag;
-                                if mod_match || etag_match {
-                                    // 目录修改时间或 etag 一致，且历史快照完整，跳过此子树递归
-                                    dir_skipped += 1;
-                                    continue;
-                                }
-                            }
+                        if incremental && should_prune_incremental_subdir(&entry, &cached_subdirs) {
+                            // 叶子目录的修改时间与 etag 均未变化，且历史快照完整，安全跳过
+                            dir_skipped += 1;
+                            continue;
                         }
                         dir_queued += 1;
                         queue.push_back(entry.path);
@@ -2471,5 +2500,92 @@ mod directory_snapshot_tests {
         assert_eq!(connection.query_row("SELECT count(*) FROM assets", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
         assert!(!has_directory_snapshot(&connection, "recent", "root", "/root").unwrap());
         assert!(validate_provider_listing("/root", &[entry("/root/a.jpg", false), entry("/root/a.jpg", false)]).is_err());
+    }
+
+    fn dir_entry_with_meta(path: &str, mtime: Option<&str>, etag: Option<&str>) -> media_library::ProviderEntry {
+        media_library::ProviderEntry {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            is_directory: true,
+            size_bytes: 0,
+            modified_at: mtime.map(str::to_owned),
+            etag: etag.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn incremental_pruning_skips_unchanged_leaf_dirs_only() {
+        let connection = database();
+        {
+            let tx = connection.unchecked_transaction().unwrap();
+            reconcile_directory_snapshot(
+                &tx,
+                "vault",
+                "root",
+                "/root/media",
+                &[dir_entry_with_meta("/root/media/AV", Some("t-av"), Some("e-av"))],
+            )
+            .unwrap();
+            reconcile_directory_snapshot(
+                &tx,
+                "vault",
+                "root",
+                "/root/media/AV",
+                &[dir_entry_with_meta("/root/media/AV/other", Some("t-other"), Some("e-other"))],
+            )
+            .unwrap();
+            reconcile_directory_snapshot(
+                &tx,
+                "vault",
+                "root",
+                "/root/media/AV/other",
+                &[
+                    dir_entry_with_meta("/root/media/AV/other/MOVIE-001", Some("t-m1"), Some("e-m1")),
+                    dir_entry_with_meta("/root/media/AV/other/EMPTY-002", Some("t-e2"), Some("e-e2")),
+                ],
+            )
+            .unwrap();
+            reconcile_directory_snapshot(
+                &tx,
+                "vault",
+                "root",
+                "/root/media/AV/other/MOVIE-001",
+                &[entry("/root/media/AV/other/MOVIE-001/MOVIE-001.mp4", false)],
+            )
+            .unwrap();
+            reconcile_directory_snapshot(&tx, "vault", "root", "/root/media/AV/other/EMPTY-002", &[]).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let prunable = load_prunable_leaf_subdirs(&connection, "vault", "root").unwrap();
+        assert!(prunable.contains_key("/root/media/AV/other/MOVIE-001"));
+        assert!(prunable.contains_key("/root/media/AV/other/EMPTY-002"));
+        assert!(!prunable.contains_key("/root/media/AV"));
+        assert!(!prunable.contains_key("/root/media/AV/other"));
+
+        // 非叶子目录即便修改时间和 etag 都没变也绝不能跳过
+        assert!(!should_prune_incremental_subdir(
+            &dir_entry_with_meta("/root/media/AV", Some("t-av"), Some("e-av")),
+            &prunable
+        ));
+        // 叶子目录且 modified_at 与 etag 均未变 -> 安全跳过
+        assert!(should_prune_incremental_subdir(
+            &dir_entry_with_meta("/root/media/AV/other/MOVIE-001", Some("t-m1"), Some("e-m1")),
+            &prunable
+        ));
+        // 仅 etag 变化或仅 modified_at 变化 -> 必须重扫
+        assert!(!should_prune_incremental_subdir(
+            &dir_entry_with_meta("/root/media/AV/other/MOVIE-001", Some("t-m1"), Some("e-m1-new")),
+            &prunable
+        ));
+        assert!(!should_prune_incremental_subdir(
+            &dir_entry_with_meta("/root/media/AV/other/MOVIE-001", Some("t-m1-new"), Some("e-m1")),
+            &prunable
+        ));
+        // 无校验器（modified_at 和 etag 均为 None）-> 不能跳过
+        assert!(!should_prune_incremental_subdir(
+            &dir_entry_with_meta("/root/media/AV/other/MOVIE-001", None, None),
+            &prunable
+        ));
     }
 }

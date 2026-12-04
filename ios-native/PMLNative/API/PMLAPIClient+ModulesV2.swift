@@ -173,7 +173,9 @@ extension PMLAPIClient {
         jmImageDomains: [String]? = nil,
         picaEmail: String? = nil,
         picaPassword: String? = nil,
-        picaChannel: String? = nil
+        picaChannel: String? = nil,
+        comicSaveDir: String? = nil,
+        gallerySaveDir: String? = nil
     ) async throws -> OnlineComicConfigView {
         var args: [String: Any] = [:]
         if let jmDomains { args["jmDomains"] = jmDomains }
@@ -181,6 +183,12 @@ extension PMLAPIClient {
         if let picaEmail { args["picaEmail"] = picaEmail }
         if let picaPassword, !picaPassword.isEmpty { args["picaPassword"] = picaPassword }
         if let picaChannel { args["picaChannel"] = picaChannel }
+        if let comicSaveDir, !comicSaveDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args["comicSaveDir"] = comicSaveDir
+        }
+        if let gallerySaveDir, !gallerySaveDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args["gallerySaveDir"] = gallerySaveDir
+        }
         return try await command("save_online_comic_config", arguments: args)
     }
 
@@ -224,7 +232,9 @@ extension PMLAPIClient {
         author: String? = nil,
         chapterName: String? = nil,
         targetDir: String? = nil,
-        uploadToCloud: Bool = true
+        uploadToCloud: Bool = true,
+        saveKind: String? = nil,
+        coverUrl: String? = nil
     ) async throws -> CbzPackageTask {
         var args: [String: Any] = [
             "source": source,
@@ -236,11 +246,33 @@ extension PMLAPIClient {
         if let author, !author.isEmpty { args["author"] = author }
         if let chapterName, !chapterName.isEmpty { args["chapterName"] = chapterName }
         if let targetDir, !targetDir.isEmpty { args["targetDir"] = targetDir }
+        if let saveKind, !saveKind.isEmpty { args["saveKind"] = saveKind }
+        if let coverUrl, !coverUrl.isEmpty { args["coverUrl"] = coverUrl }
         return try await command("start_online_comic_cbz", arguments: args)
     }
 
     func getOnlineComicCbzStatus(taskId: String) async throws -> CbzPackageTask {
         try await command("get_online_comic_cbz_status", arguments: ["taskId": taskId])
+    }
+
+    func listOnlineComicDownloads(limit: Int = 100) async throws -> [CbzPackageTask] {
+        try await command("list_online_comic_downloads", arguments: ["limit": limit])
+    }
+
+    func listDownloadedOnlineComics() async throws -> DownloadedOnlineComicsSummary {
+        try await command("list_downloaded_online_comics")
+    }
+
+    func retryOnlineComicDownload(taskId: String) async throws -> CbzPackageTask {
+        try await command("retry_online_comic_download", arguments: ["taskId": taskId])
+    }
+
+    func deleteOnlineComicDownload(taskId: String) async throws {
+        try await perform("delete_online_comic_download", arguments: ["taskId": taskId])
+    }
+
+    func clearFinishedOnlineComicDownloads(includeErrors: Bool = true) async throws {
+        try await perform("clear_finished_online_comic_downloads", arguments: ["includeErrors": includeErrors])
     }
 
     func listInboxCleanRules() async throws -> [InboxCleanRule] {

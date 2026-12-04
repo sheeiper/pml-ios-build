@@ -799,6 +799,18 @@ struct OnlineComicConfigView: Decodable {
     let picaHasPassword: Bool
     let picaLoggedIn: Bool
     let picaChannel: String
+    let comicSaveDir: String?
+    let gallerySaveDir: String?
+
+    var effectiveComicSaveDir: String {
+        let trimmed = comicSaveDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "/115open/漫画" : trimmed
+    }
+
+    var effectiveGallerySaveDir: String {
+        let trimmed = gallerySaveDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "/115open/图集" : trimmed
+    }
 }
 
 struct OnlineComicItem: Decodable, Identifiable, Hashable {
@@ -842,6 +854,10 @@ struct OnlineComicDetail: Decodable {
     let tags: [String]
     let isFavourite: Bool?
     let chapters: [OnlineComicChapter]
+    let isDownloaded: Bool?
+    let downloadedChapterIds: [String]?
+    let activeDownloadChapterIds: [String]?
+    let downloadedSaveKinds: [String]?
 }
 
 struct OnlineChapterPagesResult: Decodable {
@@ -863,7 +879,8 @@ struct ComicMagnetItem: Decodable, Identifiable, Hashable {
     let source: String
 }
 
-struct CbzPackageTask: Decodable {
+struct CbzPackageTask: Decodable, Identifiable {
+    var id: String { taskId }
     let taskId: String
     let status: String
     let stage: String?
@@ -876,10 +893,28 @@ struct CbzPackageTask: Decodable {
     let cloudPath: String?
     let sizeBytes: UInt64?
     let error: String?
+    let source: String?
+    let comicId: String?
+    let chapterId: String?
+    let chapterName: String?
+    let author: String?
+    let coverUrl: String?
+    let saveKind: String?
+    let createdAt: Int64?
+    let updatedAt: Int64?
+}
+
+struct DownloadedOnlineComicsSummary: Decodable {
+    let comicKeys: [String]
+    let chapterKeys: [String]
+    let activeComicKeys: [String]
+    let activeChapterKeys: [String]
 }
 
 struct CbzDefaultDirResponse: Decodable {
     let defaultDir: String
+    let comicSaveDir: String?
+    let gallerySaveDir: String?
 }
 
 struct InboxCleanRule: Decodable, Identifiable, Hashable {

@@ -4,6 +4,7 @@ import SwiftUI
 struct ComicLibraryView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var favs = EntityFavoritesStore.shared
+    @ObservedObject private var downloadStore = OnlineComicDownloadStore.shared
 
     private enum ComicTab: String, CaseIterable, Identifiable {
         case shelf = "书架", galleries = "图集", online = "在线", data = "数据"
@@ -110,6 +111,9 @@ struct ComicLibraryView: View {
                         await loadShelf(reset: true)
                     } else if newTab == .data {
                         await loadStats()
+                        await downloadStore.refreshAll(client: model.apiClient)
+                    } else if newTab == .online {
+                        await downloadStore.refreshAll(client: model.apiClient)
                     }
                 }
             }
@@ -172,8 +176,9 @@ struct ComicLibraryView: View {
             await loadStats()
             await loadFilterOptions()
             await loadContinueReading()
-            await loadShelf(reset: true)
             await pollComicBatchOnce()
+            await downloadStore.refreshAll(client: model.apiClient)
+            await loadShelf(reset: true)
         }
         .onDisappear { batchPollTask?.cancel() }
         .sheet(item: $selectedWork) { work in
@@ -566,80 +571,19 @@ struct ComicLibraryView: View {
     }
 
     private var dataView: some View {
-        List {
-            Section("漫画库总览") {
-                HStack(spacing: 0) {
-                    statCell("\(stats?.totalWorks ?? 0)", "作品", .primary)
-                    statCell("\(stats?.totalSeries ?? 0)", "系列", .purple)
-                    statCell("\(stats?.enrichedCount ?? 0)", "已补全", .green)
-                    statCell("\(stats?.totalVolumes ?? 0)", "卷/话", .blue)
-                    statCell("\(stats?.totalAuthors ?? 0)", "作者", .orange)
-                }
-                .padding(.vertical, 4)
-
-                Button {
-                    Task { await syncAndRebuild() }
-                } label: {
-                    HStack {
-                        Spacer()
-                        if busySync {
-                            ProgressView().controlSize(.small).padding(.trailing, 4)
-                            Text("增量同步并建库中…")
-                        } else {
-                            Label("增量同步并建库", systemImage: "bolt.fill")
-                        }
-                        Spacer()
-                    }
-                    .font(.subheadline.weight(.semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.purple)
-                .disabled(busySync || busyRebuild)
-
-                Button {
-                    Task { await localRebuild() }
-                } label: {
-                    Label(busyRebuild ? "重新聚类中…" : "本地快速重新聚类", systemImage: "arrow.triangle.2.circlepath")
-                }
-                .disabled(busySync || busyRebuild)
-
-                if let bp = batchProgress, bp.running {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("正在补全：\(bp.currentTitle ?? "准备中…") (\(bp.completed)/\(bp.total))")
-                            .font(.caption2)
-                        ProgressView(value: Double(bp.completed), total: Double(max(bp.total, 1)))
-                        Text("成功 \(bp.succeeded) · 未命中 \(bp.failed)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Button("停止外网补全", role: .destructive) {
-                        Task {
-                            batchProgress = try? await model.apiClient?.stopComicBatchScrape()
-                        }
-                    }
-                } else {
-                    let pendingEnrich = max(0, (stats?.totalWorks ?? 0) - (stats?.enrichedCount ?? 0))
-                    Button {
-                        Task { await startBatchScrape() }
-                    } label: {
-                        Label("外网补全标签与简介（\(pendingEnrich)）", systemImage: "sparkles")
-                    }
-                    .tint(.purple)
-                    .disabled(pendingEnrich == 0)
-                }
-
-                NavigationLink {
-                    LibraryModulesSettingsView()
-                } label: {
-                    Label("管理漫画目录（支持多路径）", systemImage: "folder.badge.gearshape")
-                }
-
-                if !dataFeedback.isEmpty {
-                    Text(dataFeedback).font(.caption).foregroundStyle(.purple)
-                }
+        ComicDataManagementView(
+            stats: $stats,
+            busySync: $busySync,
+            busyRebuild: $busyRebuild,
+            dataFeedback: $dataFeedback,
+            batchProgress: $batchProgress,
+            onSyncAndRebuild: { await syncAndRebuild() },
+            onLocalRebuild: { await localRebuild() },
+            onStartBatchScrape: { await startBatchScrape() },
+            onStopBatchScrape: {
+                batchProgress = try? await model.apiClient?.stopComicBatchScrape()
             }
-        }
-        .listStyle(.insetGrouped)
+        )
     }
 
     private func comicDetailSheet(_ work: ComicWorkItem) -> some View {
@@ -752,63 +696,61 @@ struct ComicLibraryView: View {
                     }
                     .padding(.vertical, 2)
 
-                    // 独立整行操作栏（彻底避免在封面右侧窄列里挤压换行）
-                    HStack(spacing: 8) {
-                        if let targetVol = resumeVol {
-                            Button {
-                                openVolume(targetVol, workId: work.id)
-                            } label: {
-                                Label(workDetail?.work.lastReadVolumeLabel != nil ? "继续阅读" : "开始阅读", systemImage: "book.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 4)
+                    // 规范两层操作栏：主 CTA 独占全宽 + 4 个等宽图标操作卡
+                    VStack(spacing: 10) {
+                        HStack(spacing: 10) {
+                            if let targetVol = resumeVol {
+                                Button {
+                                    openVolume(targetVol, workId: work.id)
+                                } label: {
+                                    Label(workDetail?.work.lastReadVolumeLabel != nil ? "继续阅读" : "开始阅读", systemImage: "book.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .frame(maxWidth: .infinity, minHeight: 42)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.purple)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.purple)
+                            Button {
+                                Task { await favs.toggle(.comic, id: work.id, client: model.apiClient) }
+                            } label: {
+                                Image(systemName: favs.isComicFav(work.id) ? "heart.fill" : "heart")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(.pink)
+                                    .frame(width: 44, height: 42)
+                                    .background(Color.pink.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(favs.isComicFav(work.id) ? "取消收藏" : "加入收藏")
                         }
-                        Button {
-                            sourceQuery = work.title
-                            sourceCandidates = []
-                            showSourceSheet = true
-                            Task { await runManualSourceSearch(workId: work.id, useCoverHash: true) }
-                        } label: {
-                            Label("搜源", systemImage: "globe")
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                                .padding(.vertical, 4)
-                                .padding(.horizontal, 6)
+
+                        HStack(spacing: 8) {
+                            detailActionTile(icon: "globe", title: "搜源", tint: .blue) {
+                                sourceQuery = work.title
+                                sourceCandidates = []
+                                showSourceSheet = true
+                                Task { await runManualSourceSearch(workId: work.id, useCoverHash: true) }
+                            }
+                            detailActionTile(
+                                icon: "character.book.closed",
+                                title: translatingTitles ? "翻译中" : "AI 翻译",
+                                tint: .purple,
+                                isLoading: translatingTitles
+                            ) {
+                                Task { await translateTitle(for: displayWork) }
+                            }
+                            .disabled(translatingTitles)
+
+                            detailActionTile(icon: "square.and.pencil", title: "改译名", tint: .indigo) {
+                                editTitleWork = displayWork
+                                editTranslatedTitle = displayWork.translatedTitle ?? ""
+                                showEditTitleAlert = true
+                            }
+                            detailActionTile(icon: "photo.on.rectangle", title: "换封面", tint: .orange) {
+                                coverPickerWork = displayWork
+                            }
                         }
-                        .buttonStyle(.bordered)
-                        Button {
-                            Task { await favs.toggle(.comic, id: work.id, client: model.apiClient) }
-                        } label: {
-                            Image(systemName: favs.isComicFav(work.id) ? "heart.fill" : "heart")
-                                .foregroundStyle(.pink)
-                                .padding(.vertical, 4)
-                                .padding(.horizontal, 4)
-                        }
-                        .buttonStyle(.bordered)
-                        Button {
-                            Task { await translateTitle(for: displayWork) }
-                        } label: {
-                            Label("AI 翻译标题", systemImage: "character.book.closed")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        Button {
-                            editTitleWork = displayWork
-                            editTranslatedTitle = displayWork.translatedTitle ?? ""
-                            showEditTitleAlert = true
-                        } label: {
-                            Label("编辑译名", systemImage: "pencil")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 4)
                     if let summary = workDetail?.work.summary ?? work.summary, !summary.isEmpty {
                         Text(summary)
                             .font(.caption)
@@ -947,6 +889,37 @@ struct ComicLibraryView: View {
                 }
             }
         }
+    }
+
+    private func detailActionTile(
+        icon: String,
+        title: String,
+        tint: Color,
+        isLoading: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(height: 18)
+                } else {
+                    Image(systemName: icon)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(tint)
+                        .frame(height: 18)
+                }
+                Text(title)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 52)
+            .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 
     private func filterPill(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -1375,10 +1348,617 @@ struct ComicLibraryView: View {
     }
 }
 
+// MARK: - 漫画统一数据管理中心（本地漫画 + 本地图集 + 在线源/账号 + 下载目录 + 后台下载清单）
+
+private enum SaveDirTarget: String, Identifiable {
+    case comic
+    case gallery
+    var id: String { rawValue }
+}
+
+private struct ComicDataManagementView: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject private var downloadStore = OnlineComicDownloadStore.shared
+
+    @Binding var stats: ComicLibraryStats?
+    @Binding var busySync: Bool
+    @Binding var busyRebuild: Bool
+    @Binding var dataFeedback: String
+    @Binding var batchProgress: ComicBatchProgress?
+
+    let onSyncAndRebuild: () async -> Void
+    let onLocalRebuild: () async -> Void
+    let onStartBatchScrape: () async -> Void
+    let onStopBatchScrape: () async -> Void
+
+    @State private var galleryModule: LibraryModuleInfo?
+    @State private var galleryModelCount = 0
+    @State private var busyGallerySync = false
+    @State private var busyGalleryRebuild = false
+    @State private var galleryFeedback = ""
+
+    @State private var pickingSaveDir: SaveDirTarget?
+    @State private var dirFeedback = ""
+
+    @State private var cfgJmDomains = ""
+    @State private var cfgJmImgDomains = ""
+    @State private var cfgPicaEmail = ""
+    @State private var cfgPicaPassword = ""
+    @State private var cfgPicaChannel = "1"
+    @State private var savingOnlineCfg = false
+    @State private var onlineCfgFeedback = ""
+
+    @State private var clearingQueue = false
+    @State private var retryingTaskId: String?
+
+    var body: some View {
+        List {
+            localComicsSection
+            localGalleriesSection
+            saveDirectoriesSection
+            onlineSourceAccountSection
+            backgroundDownloadQueueSection
+        }
+        .listStyle(.insetGrouped)
+        .refreshable {
+            await loadAllData()
+        }
+        .task {
+            await loadAllData()
+        }
+        .sheet(item: $pickingSaveDir) { target in
+            let current = target == .comic
+                ? (downloadStore.config?.effectiveComicSaveDir ?? "/115open/漫画")
+                : (downloadStore.config?.effectiveGallerySaveDir ?? "/115open/图集")
+            CloudFolderPickerSheet(
+                title: target == .comic ? "选择在线漫画存放位置" : "选择在线图集存放位置",
+                initialPath: current
+            ) { picked in
+                Task { await saveTargetDir(target: target, path: picked) }
+            }
+            .environmentObject(model)
+        }
+    }
+
+    private var localComicsSection: some View {
+        Section("本地漫画") {
+            HStack(spacing: 0) {
+                statCell("\(stats?.totalWorks ?? 0)", "作品", .primary)
+                statCell("\(stats?.totalSeries ?? 0)", "系列", .purple)
+                statCell("\(stats?.enrichedCount ?? 0)", "已补全", .green)
+                statCell("\(stats?.totalVolumes ?? 0)", "卷/话", .blue)
+                statCell("\(stats?.totalAuthors ?? 0)", "作者", .orange)
+            }
+            .padding(.vertical, 4)
+
+            Button {
+                Task { await onSyncAndRebuild() }
+            } label: {
+                HStack {
+                    Spacer()
+                    if busySync {
+                        ProgressView().controlSize(.small).padding(.trailing, 4)
+                        Text("增量同步并建库中…")
+                    } else {
+                        Label("增量同步并建库", systemImage: "bolt.fill")
+                    }
+                    Spacer()
+                }
+                .font(.subheadline.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.purple)
+            .disabled(busySync || busyRebuild)
+
+            Button {
+                Task { await onLocalRebuild() }
+            } label: {
+                Label(busyRebuild ? "重新聚类中…" : "本地快速重新聚类", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .disabled(busySync || busyRebuild)
+
+            if let bp = batchProgress, bp.running {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("正在补全：\(bp.currentTitle ?? "准备中…") (\(bp.completed)/\(bp.total))")
+                        .font(.caption2)
+                    ProgressView(value: Double(bp.completed), total: Double(max(bp.total, 1)))
+                    Text("成功 \(bp.succeeded) · 未命中 \(bp.failed)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Button("停止外网补全", role: .destructive) {
+                    Task { await onStopBatchScrape() }
+                }
+            } else {
+                let pendingEnrich = max(0, (stats?.totalWorks ?? 0) - (stats?.enrichedCount ?? 0))
+                Button {
+                    Task { await onStartBatchScrape() }
+                } label: {
+                    Label("外网补全标签与简介（\(pendingEnrich)）", systemImage: "sparkles")
+                }
+                .tint(.purple)
+                .disabled(pendingEnrich == 0)
+            }
+
+            NavigationLink {
+                LibraryModulesSettingsView()
+            } label: {
+                Label("管理漫画目录（支持多路径）", systemImage: "folder.badge.gearshape")
+            }
+
+            if !dataFeedback.isEmpty {
+                Text(dataFeedback).font(.caption).foregroundStyle(.purple)
+            }
+        }
+    }
+
+    private var localGalleriesSection: some View {
+        Section("本地图集") {
+            HStack(spacing: 0) {
+                statCell("\(galleryModule?.entityCount ?? 0)", "套图", .pink)
+                statCell("\(galleryModelCount)", "模特", .purple)
+                statCell("\(galleryModule?.assetCount ?? 0)", "文件", .blue)
+                statCell(pmlFormatBytes(galleryModule?.totalBytes ?? 0), "体积", .orange)
+            }
+            .padding(.vertical, 4)
+
+            if let paths = galleryModule?.allPaths, !paths.isEmpty {
+                Text("目录：" + paths.joined(separator: " · "))
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Button {
+                Task { await syncGalleries() }
+            } label: {
+                HStack {
+                    if busyGallerySync {
+                        ProgressView().controlSize(.small)
+                        Text("正在同步图集…")
+                    } else {
+                        Label("增量同步本地图集", systemImage: "photo.on.rectangle.angled")
+                    }
+                }
+            }
+            .disabled(busyGallerySync || busyGalleryRebuild)
+
+            Button {
+                Task { await rebuildGalleries() }
+            } label: {
+                Label(busyGalleryRebuild ? "索引重建中…" : "重建图集索引", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .disabled(busyGallerySync || busyGalleryRebuild)
+
+            NavigationLink {
+                LibraryModulesSettingsView()
+            } label: {
+                Label("管理图集目录（支持多路径）", systemImage: "folder.badge.gearshape")
+            }
+
+            if !galleryFeedback.isEmpty {
+                Text(galleryFeedback).font(.caption).foregroundStyle(.pink)
+            }
+        }
+    }
+
+    private var saveDirectoriesSection: some View {
+        Section {
+            saveDirRow(
+                title: "漫画存放位置",
+                icon: "book.closed.fill",
+                tint: .purple,
+                path: downloadStore.config?.effectiveComicSaveDir ?? "/115open/漫画"
+            ) {
+                pickingSaveDir = .comic
+            }
+
+            saveDirRow(
+                title: "图集存放位置",
+                icon: "photo.stack.fill",
+                tint: .teal,
+                path: downloadStore.config?.effectiveGallerySaveDir ?? "/115open/图集"
+            ) {
+                pickingSaveDir = .gallery
+            }
+
+            if !dirFeedback.isEmpty {
+                Text(dirFeedback)
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
+        } header: {
+            Text("在线下载默认存放位置")
+        } footer: {
+            Text("看在线漫画点「下载」时，直接选择存到漫画或图集即可，无需每次选路径。")
+        }
+    }
+
+    private func saveDirRow(
+        title: String,
+        icon: String,
+        tint: Color,
+        path: String,
+        onPick: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 28, height: 28)
+                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                Text(path)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer()
+            Button("选择", action: onPick)
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var onlineSourceAccountSection: some View {
+        Section("在线漫画源与账号") {
+            HStack {
+                Label("哔咔漫画 (PicACG)", systemImage: "star.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.pink)
+                Spacer()
+                let logged = downloadStore.config?.picaLoggedIn == true
+                Text(logged ? "已登录" : "未登录")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background((logged ? Color.green : Color.orange).opacity(0.16), in: Capsule())
+                    .foregroundStyle(logged ? .green : .orange)
+            }
+
+            TextField("哔咔邮箱 / 账号", text: $cfgPicaEmail)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            SecureField(downloadStore.config?.picaHasPassword == true ? "哔咔密码（已保存，留空不变）" : "哔咔密码", text: $cfgPicaPassword)
+            Picker("哔咔分流线路", selection: $cfgPicaChannel) {
+                Text("分流 1").tag("1")
+                Text("分流 2").tag("2")
+                Text("分流 3").tag("3")
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("禁漫天堂 (JM) API 域名（逗号分隔）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("API 域名", text: $cfgJmDomains)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption.monospaced())
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("禁漫图片 CDN 域名（逗号分隔）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("图片 CDN 域名", text: $cfgJmImgDomains)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption.monospaced())
+            }
+
+            Button {
+                Task { await saveOnlineConfig() }
+            } label: {
+                HStack {
+                    if savingOnlineCfg {
+                        ProgressView().controlSize(.small)
+                        Text("保存并测试登录中…")
+                    } else {
+                        Label("保存源配置并测试登录", systemImage: "checkmark.shield")
+                    }
+                }
+            }
+            .disabled(savingOnlineCfg)
+
+            if !onlineCfgFeedback.isEmpty {
+                Text(onlineCfgFeedback)
+                    .font(.caption)
+                    .foregroundStyle(.purple)
+            }
+        }
+    }
+
+    private var backgroundDownloadQueueSection: some View {
+        Section {
+            if downloadStore.tasks.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("暂无后台下载任务")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text("在「在线」页点击下载并选择存为漫画或图集后，任务将在此后台队列执行。")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.vertical, 6)
+            } else {
+                ForEach(downloadStore.tasks) { task in
+                    downloadTaskRow(task)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            if task.status != "queued" && task.status != "running" {
+                                Button(role: .destructive) {
+                                    Task { await deleteTask(task.taskId) }
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
+                        }
+                }
+            }
+        } header: {
+            HStack {
+                Text("后台下载清单（\(downloadStore.tasks.count)）")
+                if downloadStore.activeCount > 0 {
+                    Text("\(downloadStore.activeCount) 进行中")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.purple.opacity(0.16), in: Capsule())
+                        .foregroundStyle(.purple)
+                }
+                Spacer()
+                Button {
+                    Task { await downloadStore.refreshAll(client: model.apiClient) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption)
+                }
+                if downloadStore.tasks.contains(where: { $0.status == "done" || $0.status == "error" }) {
+                    Button(clearingQueue ? "清理中…" : "清理已完成") {
+                        Task { await clearFinishedTasks() }
+                    }
+                    .font(.caption)
+                    .disabled(clearingQueue)
+                }
+            }
+        }
+    }
+
+    private func downloadTaskRow(_ task: CbzPackageTask) -> some View {
+        let kind = task.saveKind ?? "comic"
+        let kindTitle = kind == "gallery" ? "图集" : (kind == "local" ? "本地" : "漫画")
+        let kindColor: Color = kind == "gallery" ? .teal : (kind == "local" ? .secondary : .purple)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Text(kindTitle)
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(kindColor.opacity(0.16), in: Capsule())
+                    .foregroundStyle(kindColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(task.title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(2)
+                    if let ch = task.chapterName, !ch.isEmpty {
+                        Text(ch)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                if task.status == "done" {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                } else if task.status == "error" {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                } else {
+                    ProgressView().controlSize(.mini)
+                }
+            }
+
+            if task.status == "queued" {
+                Text("排队等待中… 目标：\(task.targetDir ?? kindTitle)")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else if task.status == "running" {
+                ProgressView(value: Double(task.completed), total: Double(max(task.total, 1)))
+                    .tint(kindColor)
+                Text(stageDescription(task))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if task.status == "done" {
+                HStack(spacing: 8) {
+                    if let sz = task.sizeBytes {
+                        Text(pmlFormatBytes(sz))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(task.cloudPath ?? task.targetDir ?? "已完成")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    if let dl = task.downloadUrl, let url = model.apiClient?.onlineComicImageURL(relativePath: dl) {
+                        ShareLink(item: url) {
+                            Label("本地副本", systemImage: "square.and.arrow.up")
+                                .font(.caption2.bold())
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+            } else if task.status == "error" {
+                HStack(spacing: 8) {
+                    Text(task.error ?? "下载失败")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                    Spacer()
+                    Button {
+                        Task { await retryTask(task.taskId) }
+                    } label: {
+                        if retryingTaskId == task.taskId {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Text("重试")
+                                .font(.caption2.bold())
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .tint(.purple)
+                    .disabled(retryingTaskId != nil)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func stageDescription(_ task: CbzPackageTask) -> String {
+        switch task.stage {
+        case "fetching":
+            return "正在获取章节图片列表…"
+        case "uploading":
+            return "正在上传至网盘 \(task.targetDir ?? "")…"
+        case "packing", "packaging":
+            return "正在打包 CBZ（\(task.total) 页）…"
+        default:
+            if task.total > 0 {
+                return "正在拉取图片：\(task.completed) / \(task.total) 页"
+            }
+            return "准备下载…"
+        }
+    }
+
+    private func statCell(_ val: String, _ label: String, _ color: Color) -> some View {
+        VStack(spacing: 2) {
+            Text(val).font(.headline.monospacedDigit()).foregroundStyle(color)
+            Text(label).font(.caption2).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func loadAllData() async {
+        guard let client = model.apiClient else { return }
+        await downloadStore.refreshAll(client: client)
+        if let cfg = downloadStore.config {
+            cfgJmDomains = cfg.jmDomains.joined(separator: ",")
+            cfgJmImgDomains = cfg.jmImageDomains.joined(separator: ",")
+            cfgPicaEmail = cfg.picaEmail
+            cfgPicaChannel = cfg.picaChannel
+        }
+        if let modules = try? await client.listLibraryModules() {
+            galleryModule = modules.first(where: { $0.kind == "galleries" }) ?? modules.first(where: { $0.id == "galleries" })
+        }
+        if let models = try? await client.listGalleryModels() {
+            galleryModelCount = models.count
+        }
+    }
+
+    private func syncGalleries() async {
+        guard let client = model.apiClient, !busyGallerySync else { return }
+        let modId = galleryModule?.id ?? "galleries"
+        busyGallerySync = true
+        galleryFeedback = "正在增量同步图集…"
+        defer { busyGallerySync = false }
+        do {
+            let res = try await client.scanLibraryModule(moduleId: modId, full: false)
+            galleryFeedback = "图集同步完成：新增 +\(res.scan.added) · 更新 \(res.scan.updated) · 缺失 \(res.scan.missing)，共 \(res.rebuild.entityCount) 套"
+            await loadAllData()
+        } catch {
+            galleryFeedback = "图集同步失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func rebuildGalleries() async {
+        guard let client = model.apiClient, !busyGalleryRebuild else { return }
+        let modId = galleryModule?.id ?? "galleries"
+        busyGalleryRebuild = true
+        galleryFeedback = "正在重建图集索引…"
+        defer { busyGalleryRebuild = false }
+        do {
+            let summaries = try await client.rebuildModuleIndexes(moduleId: modId)
+            let count = summaries.first?.entityCount ?? 0
+            galleryFeedback = "图集索引重建完成：共 \(count) 套"
+            await loadAllData()
+        } catch {
+            galleryFeedback = "图集索引重建失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func saveTargetDir(target: SaveDirTarget, path: String) async {
+        guard let client = model.apiClient else { return }
+        dirFeedback = ""
+        do {
+            if target == .comic {
+                let updated = try await downloadStore.saveConfig(client: client, comicSaveDir: path)
+                dirFeedback = "漫画存放位置已更新：\(updated.effectiveComicSaveDir)"
+            } else {
+                let updated = try await downloadStore.saveConfig(client: client, gallerySaveDir: path)
+                dirFeedback = "图集存放位置已更新：\(updated.effectiveGallerySaveDir)"
+            }
+        } catch {
+            dirFeedback = "保存目录失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func saveOnlineConfig() async {
+        guard let client = model.apiClient, !savingOnlineCfg else { return }
+        savingOnlineCfg = true
+        onlineCfgFeedback = ""
+        defer { savingOnlineCfg = false }
+        do {
+            let jm = cfgJmDomains.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let jmImg = cfgJmImgDomains.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let updated = try await downloadStore.saveConfig(
+                client: client,
+                jmDomains: jm,
+                jmImageDomains: jmImg,
+                picaEmail: cfgPicaEmail.trimmingCharacters(in: .whitespaces),
+                picaPassword: cfgPicaPassword.isEmpty ? nil : cfgPicaPassword,
+                picaChannel: cfgPicaChannel
+            )
+            cfgPicaPassword = ""
+            onlineCfgFeedback = updated.picaLoggedIn ? "配置已保存，哔咔登录成功！" : "在线源配置已保存！"
+        } catch {
+            onlineCfgFeedback = "保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func retryTask(_ taskId: String) async {
+        guard let client = model.apiClient else { return }
+        retryingTaskId = taskId
+        defer { retryingTaskId = nil }
+        try? await downloadStore.retry(client: client, taskId: taskId)
+    }
+
+    private func deleteTask(_ taskId: String) async {
+        guard let client = model.apiClient else { return }
+        try? await downloadStore.delete(client: client, taskId: taskId)
+    }
+
+    private func clearFinishedTasks() async {
+        guard let client = model.apiClient, !clearingQueue else { return }
+        clearingQueue = true
+        defer { clearingQueue = false }
+        try? await downloadStore.clearFinished(client: client, includeErrors: true)
+    }
+}
+
 // MARK: - 在线漫画源（禁漫天堂 JM + 哔咔漫画 PicACG）
 
 private struct OnlineComicsPaneView: View {
     @EnvironmentObject private var model: AppModel
+    @ObservedObject private var downloadStore = OnlineComicDownloadStore.shared
     @Binding var showFilterSheet: Bool
 
     @State private var source = "jm"
@@ -1410,7 +1990,13 @@ private struct OnlineComicsPaneView: View {
     @State private var readerImages: [String] = []
     @State private var readerLoading = false
 
-    // Magnet search & CBZ packaging
+    // Background CBZ download selection
+    @State private var showDownloadTargetDialog = false
+    @State private var pendingDownloadChapters: [OnlineComicChapter] = []
+    @State private var downloadNotice = ""
+    @State private var queuingDownload = false
+
+    // Magnet search
     @State private var showMagnetSheet = false
     @State private var magnetQuery = ""
     @State private var magnetLoading = false
@@ -1419,10 +2005,7 @@ private struct OnlineComicsPaneView: View {
     @State private var magnetFeedback = ""
     @ObservedObject private var offlineStore = OfflineHistoryStore.shared
     @State private var filesTarget: MagnetFilesSheetTarget?
-    @State private var cbzTask: CbzPackageTask?
-    @State private var cbzPollTask: Task<Void, Never>?
-    @State private var cbzTargetDir: String = ""
-    @State private var showCbzFolderPicker = false
+    @State private var pendingMagnetOffline: UniversalMagnetItem?
 
     private let columns = [
         GridItem(.flexible(), spacing: 10),
@@ -1549,6 +2132,36 @@ private struct OnlineComicsPaneView: View {
                                                 .foregroundStyle(.white)
                                                 .padding(5)
                                         }
+
+                                        if downloadStore.isComicActive(source: item.source, comicId: item.comicId) {
+                                            VStack {
+                                                HStack {
+                                                    Spacer()
+                                                    Text("下载中")
+                                                        .font(.system(size: 9, weight: .bold))
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 2)
+                                                        .background(Color.blue.opacity(0.88), in: RoundedRectangle(cornerRadius: 4))
+                                                        .foregroundStyle(.white)
+                                                        .padding(5)
+                                                }
+                                                Spacer()
+                                            }
+                                        } else if downloadStore.isComicDownloaded(source: item.source, comicId: item.comicId) {
+                                            VStack {
+                                                HStack {
+                                                    Spacer()
+                                                    Text("已下载")
+                                                        .font(.system(size: 9, weight: .bold))
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 2)
+                                                        .background(Color.green.opacity(0.9), in: RoundedRectangle(cornerRadius: 4))
+                                                        .foregroundStyle(.white)
+                                                        .padding(5)
+                                                }
+                                                Spacer()
+                                            }
+                                        }
                                     }
                                     Text(item.title)
                                         .font(.caption.weight(.semibold))
@@ -1582,11 +2195,11 @@ private struct OnlineComicsPaneView: View {
             .padding(.vertical, 8)
         }
         .refreshable {
+            await downloadStore.refreshAll(client: model.apiClient)
             await loadList(reset: true)
         }
-        .onDisappear { cbzPollTask?.cancel() }
         .task {
-            await loadCbzDefaultDir()
+            await downloadStore.refreshAll(client: model.apiClient)
             await loadConfig()
             await loadCategories()
             await loadList(reset: true)
@@ -1760,154 +2373,192 @@ private struct OnlineComicsPaneView: View {
                             }
                         }
 
-                        // 核心操作区：开始阅读 / 搜磁力 / 打包 CBZ / 哔咔收藏
-                        HStack(spacing: 8) {
-                            if let firstCh = chs.first {
-                                Button {
-                                    openChapter(comicId: detail?.id ?? item.comicId, chapter: firstCh)
-                                } label: {
-                                    Label("开始阅读", systemImage: "book.fill")
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .tint(.purple)
-                            }
-                            Button {
-                                magnetQuery = detail?.title ?? item.title
-                                magnetItems = []
-                                magnetFeedback = ""
-                                showMagnetSheet = true
-                                Task {
-                                    await offlineStore.ensureLoaded(client: model.apiClient)
-                                    await runMagnetSearch()
-                                }
-                            } label: {
-                                Label("搜磁力", systemImage: "link")
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                        // 规范两层操作栏：全宽阅读主按钮 + 2 个等宽图标操作卡
+                        let currentComicId = detail?.id ?? item.comicId
+                        let downloadedIds = Set(detail?.downloadedChapterIds ?? []).union(
+                            chs.filter { downloadStore.isChapterDownloaded(source: item.source, comicId: currentComicId, chapterId: $0.id) }.map(\.id)
+                        )
+                        let activeIds = Set(detail?.activeDownloadChapterIds ?? []).union(
+                            chs.filter { downloadStore.isChapterActive(source: item.source, comicId: currentComicId, chapterId: $0.id) }.map(\.id)
+                        )
+                        let isComicDownloading = !activeIds.isEmpty || downloadStore.isComicActive(source: item.source, comicId: currentComicId)
+                        let downloadedCount = chs.filter { downloadedIds.contains($0.id) }.count
+                        let isAllDownloaded = !chs.isEmpty
+                            ? downloadedCount == chs.count
+                            : ((detail?.isDownloaded ?? false) || downloadStore.isComicDownloaded(source: item.source, comicId: currentComicId))
+                        let hasAnyDownloaded = isAllDownloaded || downloadedCount > 0
 
-                            if let firstCh = chs.first {
+                        VStack(spacing: 10) {
+                            HStack(spacing: 10) {
+                                if let firstCh = chs.first {
+                                    Button {
+                                        openChapter(comicId: currentComicId, chapter: firstCh)
+                                    } label: {
+                                        Label("开始阅读", systemImage: "book.fill")
+                                            .font(.subheadline.weight(.semibold))
+                                            .frame(maxWidth: .infinity, minHeight: 42)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.purple)
+                                }
+                                if item.source == "pica" {
+                                    Button {
+                                        Task { await togglePicaFav(comicId: currentComicId) }
+                                    } label: {
+                                        Image(systemName: detail?.isFavourite == true ? "heart.fill" : "heart")
+                                            .font(.system(size: 18, weight: .semibold))
+                                            .foregroundStyle(.pink)
+                                            .frame(width: 44, height: 42)
+                                            .background(Color.pink.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(detail?.isFavourite == true ? "取消收藏" : "收藏到哔咔")
+                                }
+                            }
+
+                            HStack(spacing: 8) {
                                 Button {
-                                    Task {
-                                        await startCbzPackage(
-                                            comicId: detail?.id ?? item.comicId,
-                                            chapter: firstCh,
-                                            title: detail?.title ?? item.title,
-                                            author: detail?.authors.first,
-                                            chapterName: chs.count > 1 ? firstCh.title : nil,
-                                            uploadToCloud: true
+                                    let missing = chs.filter { !downloadedIds.contains($0.id) }
+                                    pendingDownloadChapters = missing.isEmpty ? chs : missing
+                                    showDownloadTargetDialog = true
+                                } label: {
+                                    VStack(spacing: 4) {
+                                        if isComicDownloading || queuingDownload {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                                .frame(height: 18)
+                                        } else if hasAnyDownloaded {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.system(size: 16, weight: .semibold))
+                                                .foregroundStyle(.green)
+                                                .frame(height: 18)
+                                        } else {
+                                            Image(systemName: "arrow.down.circle.fill")
+                                                .font(.system(size: 16, weight: .semibold))
+                                                .foregroundStyle(.purple)
+                                                .frame(height: 18)
+                                        }
+                                        Text(
+                                            isComicDownloading ? "下载中" :
+                                            isAllDownloaded ? "已下载" :
+                                            downloadedCount > 0 ? "已下载 \(downloadedCount)/\(chs.count)" : "下载"
                                         )
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(hasAnyDownloaded && !isComicDownloading ? .green : .primary)
+                                        .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 52)
+                                    .background(
+                                        (hasAnyDownloaded && !isComicDownloading ? Color.green.opacity(0.12) : Color.secondary.opacity(0.10)),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(queuingDownload || chs.isEmpty)
+
+                                Button {
+                                    magnetQuery = detail?.title ?? item.title
+                                    magnetItems = []
+                                    magnetFeedback = ""
+                                    showMagnetSheet = true
+                                    Task {
+                                        await offlineStore.ensureLoaded(client: model.apiClient)
+                                        await runMagnetSearch()
                                     }
                                 } label: {
-                                    Label("存网盘", systemImage: "icloud.and.arrow.up")
+                                    VStack(spacing: 4) {
+                                        Image(systemName: "link.circle.fill")
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .foregroundStyle(.orange)
+                                            .frame(height: 18)
+                                        Text("搜磁力")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 52)
+                                    .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(cbzTask?.status == "running")
-                            }
-
-                            if item.source == "pica" {
-                                Button {
-                                    Task { await togglePicaFav(comicId: detail?.id ?? item.comicId) }
-                                } label: {
-                                    Image(systemName: detail?.isFavourite == true ? "heart.fill" : "heart")
-                                        .foregroundStyle(.pink)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                                .buttonStyle(.plain)
                             }
                         }
+                        .padding(.vertical, 4)
 
-                        if !chs.isEmpty {
-                            HStack(spacing: 8) {
-                                Image(systemName: "folder.fill")
+                        if !downloadNotice.isEmpty {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .foregroundStyle(.purple)
+                                Text(downloadNotice)
                                     .font(.caption)
-                                    .foregroundStyle(.orange)
-                                Text(cbzTargetDir.isEmpty ? "默认漫画目录" : cbzTargetDir)
-                                    .font(.caption2.monospaced())
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer()
-                                Button("换目录") {
-                                    showCbzFolderPicker = true
-                                }
-                                .font(.caption2.weight(.semibold))
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                                .disabled(cbzTask?.status == "running")
                             }
                             .padding(.vertical, 2)
-                        }
-
-                        if let task = cbzTask {
-                            VStack(alignment: .leading, spacing: 6) {
-                                if task.status == "running" {
-                                    ProgressView(value: Double(task.completed), total: Double(max(task.total, 1)))
-                                        .tint(.purple)
-                                    Text(cbzStageDescription(task))
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                } else if task.status == "done" {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack {
-                                            Label(task.cloudPath != nil ? "已上传至网盘" : "CBZ 已生成", systemImage: "checkmark.circle.fill")
-                                                .font(.caption.bold())
-                                                .foregroundStyle(.green)
-                                            Spacer()
-                                            if let dl = task.downloadUrl, let url = model.apiClient?.onlineComicImageURL(relativePath: dl) {
-                                                ShareLink(item: url) {
-                                                    Label("本地副本", systemImage: "square.and.arrow.up")
-                                                        .font(.caption2.bold())
-                                                }
-                                                .buttonStyle(.bordered)
-                                                .controlSize(.mini)
-                                            }
-                                        }
-                                        if let cp = task.cloudPath, !cp.isEmpty {
-                                            Text(cp)
-                                                .font(.caption2.monospaced())
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(2)
-                                        }
-                                    }
-                                } else if let err = task.error {
-                                    Text("任务失败：\(err)").font(.caption2).foregroundStyle(.red)
-                                }
-                            }
-                            .padding(.vertical, 4)
                         }
                     }
 
                     if detailLoading {
                         Section { ProgressView("加载章节中…") }
                     } else if !orderedChs.isEmpty {
+                        let currentComicId = detail?.id ?? item.comicId
+                        let downloadedIds = Set(detail?.downloadedChapterIds ?? []).union(
+                            chs.filter { downloadStore.isChapterDownloaded(source: item.source, comicId: currentComicId, chapterId: $0.id) }.map(\.id)
+                        )
+                        let activeIds = Set(detail?.activeDownloadChapterIds ?? []).union(
+                            chs.filter { downloadStore.isChapterActive(source: item.source, comicId: currentComicId, chapterId: $0.id) }.map(\.id)
+                        )
                         Section {
                             ForEach(orderedChs) { ch in
-                                Button {
-                                    openChapter(comicId: detail?.id ?? item.comicId, chapter: ch)
-                                } label: {
-                                    HStack {
-                                        Text(ch.title).foregroundStyle(.primary)
-                                        Spacer()
-                                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                                let chDone = downloadedIds.contains(ch.id)
+                                let chActive = activeIds.contains(ch.id)
+                                HStack(spacing: 10) {
+                                    Button {
+                                        openChapter(comicId: currentComicId, chapter: ch)
+                                    } label: {
+                                        HStack {
+                                            Text(ch.title)
+                                                .foregroundStyle(.primary)
+                                                .multilineTextAlignment(.leading)
+                                            Spacer()
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    if chActive {
+                                        ProgressView().controlSize(.mini)
+                                    } else if chDone {
+                                        Button {
+                                            pendingDownloadChapters = [ch]
+                                            showDownloadTargetDialog = true
+                                        } label: {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(.green)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("已下载，点击可重新下载或存到其他位置")
+                                    } else {
+                                        Button {
+                                            pendingDownloadChapters = [ch]
+                                            showDownloadTargetDialog = true
+                                        } label: {
+                                            Image(systemName: "arrow.down.circle")
+                                                .foregroundStyle(.purple)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("下载本话")
                                     }
                                 }
                                 .contextMenu {
                                     Button {
-                                        Task {
-                                            await startCbzPackage(
-                                                comicId: detail?.id ?? item.comicId,
-                                                chapter: ch,
-                                                title: detail?.title ?? item.title,
-                                                author: detail?.authors.first,
-                                                chapterName: chs.count > 1 ? ch.title : nil,
-                                                uploadToCloud: true
-                                            )
-                                        }
+                                        Task { await enqueueDownload(chapters: [ch], saveKind: "comic") }
                                     } label: {
-                                        Label("打包并上传到网盘 (CBZ)", systemImage: "icloud.and.arrow.up")
+                                        Label("下载到漫画", systemImage: "book.closed")
+                                    }
+                                    Button {
+                                        Task { await enqueueDownload(chapters: [ch], saveKind: "gallery") }
+                                    } label: {
+                                        Label("下载到图集", systemImage: "photo.stack")
                                     }
                                 }
                             }
@@ -1932,14 +2583,20 @@ private struct OnlineComicsPaneView: View {
                         Button("关闭") { selectedItem = nil }
                     }
                 }
-                .sheet(isPresented: $showCbzFolderPicker) {
-                    CloudFolderPickerSheet(
-                        title: "选择漫画 CBZ 保存目录",
-                        initialPath: cbzTargetDir.isEmpty ? "/115open" : cbzTargetDir
-                    ) { picked in
-                        cbzTargetDir = picked
+                .confirmationDialog("选择保存位置", isPresented: $showDownloadTargetDialog, titleVisibility: .visible) {
+                    let comicDir = downloadStore.config?.effectiveComicSaveDir ?? "/115open/漫画"
+                    let galleryDir = downloadStore.config?.effectiveGallerySaveDir ?? "/115open/图集"
+                    Button("下载到漫画（\(comicDir)）") {
+                        let targets = pendingDownloadChapters
+                        Task { await enqueueDownload(chapters: targets, saveKind: "comic") }
                     }
-                    .environmentObject(model)
+                    Button("下载到图集（\(galleryDir)）") {
+                        let targets = pendingDownloadChapters
+                        Task { await enqueueDownload(chapters: targets, saveKind: "gallery") }
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("将加入后台下载清单（共 \(pendingDownloadChapters.count) 话），可在「数据」页查看进度。")
                 }
                 .sheet(isPresented: $showMagnetSheet) {
                     NavigationStack {
@@ -1985,15 +2642,7 @@ private struct OnlineComicsPaneView: View {
                                                 Text("做种 \(m.seeders)").font(.caption2).foregroundStyle(.green)
                                                 Spacer()
                                                 Button {
-                                                    Task {
-                                                        guard let client = model.apiClient else { return }
-                                                        do {
-                                                            let task = try await offlineStore.submit(client: client, magnet: m.magnet, title: m.title)
-                                                            magnetFeedback = "已加入 115 离线下载：\(task.targetDir)"
-                                                        } catch {
-                                                            magnetFeedback = "离线失败：\(error.localizedDescription)"
-                                                        }
-                                                    }
+                                                    pendingMagnetOffline = m
                                                 } label: {
                                                     if offlineStore.busyKey == OfflineHistoryStore.cleanURL(m.magnet).lowercased() {
                                                         ProgressView().scaleEffect(0.65)
@@ -2045,6 +2694,25 @@ private struct OnlineComicsPaneView: View {
                         .sheet(item: $filesTarget) { t in
                             MagnetFilesSheetView(target: t).environmentObject(model)
                         }
+                        .sheet(item: $pendingMagnetOffline) { m in
+                            OfflineCategoryPickerSheet(title: m.title) { option in
+                                Task {
+                                    guard let client = model.apiClient else { return }
+                                    do {
+                                        let task = try await offlineStore.submit(
+                                            client: client,
+                                            magnet: m.magnet,
+                                            title: m.title,
+                                            category: option.rawValue
+                                        )
+                                        magnetFeedback = "已加入 115 离线下载：\(task.targetDir)"
+                                    } catch {
+                                        magnetFeedback = "离线失败：\(error.localizedDescription)"
+                                    }
+                                }
+                            }
+                            .presentationDetents([.medium, .large])
+                        }
                     }
                 }
             }
@@ -2090,60 +2758,35 @@ private struct OnlineComicsPaneView: View {
         magnetItems = (try? await client.searchAllMagnets(query: q, category: "all", sort: "seeders", limit: 60))?.items ?? []
     }
 
-    private func loadCbzDefaultDir() async {
-        guard let client = model.apiClient else { return }
-        if let res = try? await client.getOnlineComicCbzDefaultDir(), !res.defaultDir.isEmpty {
-            cbzTargetDir = res.defaultDir
-        }
-    }
+    private func enqueueDownload(chapters: [OnlineComicChapter], saveKind: String) async {
+        guard let client = model.apiClient, !chapters.isEmpty else { return }
+        let comicTitle = detail?.title ?? selectedItem?.title ?? "未命名漫画"
+        let comicId = detail?.id ?? selectedItem?.comicId ?? ""
+        let comicSource = detail?.source ?? selectedItem?.source ?? source
+        let cover = detail?.coverUrl ?? selectedItem?.coverUrl
+        let author = detail?.authors.first
+        guard !comicId.isEmpty else { return }
 
-    private func cbzStageDescription(_ task: CbzPackageTask) -> String {
-        switch task.stage {
-        case "uploading":
-            return "正在上传至网盘 \(task.targetDir ?? cbzTargetDir)…"
-        case "packing", "packaging":
-            return "正在打包 CBZ 归档（\(task.total) 页）…"
-        default:
-            return "服务端拉图中：\(task.completed) / \(task.total) 页…"
-        }
-    }
-
-    private func startCbzPackage(
-        comicId: String,
-        chapter: OnlineComicChapter,
-        title: String,
-        author: String?,
-        chapterName: String? = nil,
-        uploadToCloud: Bool = true
-    ) async {
-        guard let client = model.apiClient else { return }
-        cbzPollTask?.cancel()
-        if let started = try? await client.startOnlineComicCbz(
-            source: source,
-            comicId: comicId,
-            chapterId: chapter.id,
-            title: title,
-            author: author,
-            chapterName: chapterName,
-            targetDir: uploadToCloud && !cbzTargetDir.isEmpty ? cbzTargetDir : nil,
-            uploadToCloud: uploadToCloud
-        ) {
-            cbzTask = started
-            let tid = started.taskId
-            cbzPollTask = Task {
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(1.0))
-                    if let st = try? await client.getOnlineComicCbzStatus(taskId: tid) {
-                        cbzTask = st
-                        if let td = st.targetDir, !td.isEmpty, cbzTargetDir.isEmpty {
-                            cbzTargetDir = td
-                        }
-                        if st.status != "running" { break }
-                    } else {
-                        break
-                    }
-                }
+        queuingDownload = true
+        defer { queuingDownload = false }
+        do {
+            let count = try await downloadStore.enqueueChapters(
+                client: client,
+                source: comicSource,
+                comicId: comicId,
+                chapters: chapters,
+                title: comicTitle,
+                author: author,
+                saveKind: saveKind,
+                coverUrl: cover
+            )
+            let targetLabel = saveKind == "gallery" ? "图集" : "漫画"
+            downloadNotice = "已加入后台下载（\(targetLabel) · \(count) 话），可在「数据」页查看进度"
+            if let refreshed = try? await client.getOnlineComicDetail(source: comicSource, comicId: comicId) {
+                detail = refreshed
             }
+        } catch {
+            downloadNotice = "加入下载失败：\(error.localizedDescription)"
         }
     }
 
@@ -2178,7 +2821,11 @@ private struct OnlineComicsPaneView: View {
                 description: d.description,
                 tags: d.tags,
                 isFavourite: isFav,
-                chapters: d.chapters
+                chapters: d.chapters,
+                isDownloaded: d.isDownloaded,
+                downloadedChapterIds: d.downloadedChapterIds,
+                activeDownloadChapterIds: d.activeDownloadChapterIds,
+                downloadedSaveKinds: d.downloadedSaveKinds
             )
             if mode == "favorites" {
                 await loadList(reset: true)
@@ -2188,7 +2835,8 @@ private struct OnlineComicsPaneView: View {
 
     private func loadConfig() async {
         guard let client = model.apiClient else { return }
-        if let c = try? await client.getOnlineComicConfig() {
+        await downloadStore.loadConfig(client: client)
+        if let c = downloadStore.config {
             config = c
             cfgJmDomains = c.jmDomains.joined(separator: ",")
             cfgJmImgDomains = c.jmImageDomains.joined(separator: ",")
@@ -2202,7 +2850,8 @@ private struct OnlineComicsPaneView: View {
         do {
             let jm = cfgJmDomains.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             let jmImg = cfgJmImgDomains.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            let updated = try await client.saveOnlineComicConfig(
+            let updated = try await downloadStore.saveConfig(
+                client: client,
                 jmDomains: jm,
                 jmImageDomains: jmImg,
                 picaEmail: cfgPicaEmail.trimmingCharacters(in: .whitespaces),
@@ -2250,11 +2899,11 @@ private struct OnlineComicsPaneView: View {
         detail = nil
         detailLoading = true
         chapterDesc = false
-        cbzTask = nil
-        cbzPollTask?.cancel()
+        downloadNotice = ""
         Task {
             guard let client = model.apiClient else { return }
             defer { detailLoading = false }
+            await downloadStore.refreshDownloadedSummary(client: client)
             detail = try? await client.getOnlineComicDetail(source: item.source, comicId: item.comicId)
         }
     }

@@ -1906,6 +1906,9 @@ static ALIST_ACCEL_CLIENT: LazyLock<Client> = LazyLock::new(|| {
 static ALIST_ACCEL_TOKEN_CACHE: OnceLock<StdMutex<Option<(String, Instant)>>> = OnceLock::new();
 static ALIST_ACCEL_URL_CACHE: LazyLock<StdMutex<HashMap<String, (String, Instant)>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
+static DIRECT_PLAYBACK_INFO_CACHE: LazyLock<
+    StdMutex<HashMap<String, (DirectPlaybackInfo, Instant)>>,
+> = LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 pub fn invalidate_alist_accel_url_cache(path_part: &str) {
     let clean = path_part
@@ -1915,6 +1918,12 @@ pub fn invalidate_alist_accel_url_cache(path_part: &str) {
         .trim_start_matches('/');
     if let Ok(mut guard) = ALIST_ACCEL_URL_CACHE.lock() {
         guard.retain(|k, _| clean.is_empty() || !k.contains(clean));
+    }
+    if let Ok(mut guard) = DIRECT_PLAYBACK_INFO_CACHE.lock() {
+        guard.retain(|_, (info, _)| {
+            clean.is_empty()
+                || (!info.alist_path.contains(clean) && !info.remote_path.contains(clean))
+        });
     }
 }
 
@@ -2141,6 +2150,18 @@ pub async fn resolve_direct_playback_url(
     asset_id: String,
     force_refresh: bool,
 ) -> Result<DirectPlaybackInfo, String> {
+    if force_refresh {
+        if let Ok(mut guard) = DIRECT_PLAYBACK_INFO_CACHE.lock() {
+            guard.remove(&asset_id);
+        }
+    } else if let Ok(guard) = DIRECT_PLAYBACK_INFO_CACHE.lock() {
+        if let Some((cached, ts)) = guard.get(&asset_id) {
+            if ts.elapsed() < Duration::from_secs(120) && cached.direct_url.is_some() {
+                return Ok(cached.clone());
+            }
+        }
+    }
+
     let app_for_db = app.clone();
     let aid_for_db = asset_id.clone();
     let (remote_path, accel_cfg) = tokio::task::spawn_blocking(move || -> Result<(String, Option<AlistAccelConfig>), String> {
@@ -2291,14 +2312,23 @@ pub async fn resolve_direct_playback_url(
                 guard.insert(alist_path.clone(), (url.clone(), Instant::now()));
             }
         }
-        return Ok(DirectPlaybackInfo {
+        let info = DirectPlaybackInfo {
             remote_path,
             alist_path,
             direct_url: raw_url,
             alist_sign,
             headers,
             error: None,
-        });
+        };
+        if info.direct_url.is_some() {
+            if let Ok(mut guard) = DIRECT_PLAYBACK_INFO_CACHE.lock() {
+                if guard.len() >= 512 {
+                    guard.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(120));
+                }
+                guard.insert(asset_id, (info.clone(), Instant::now()));
+            }
+        }
+        return Ok(info);
     }
 
     Ok(DirectPlaybackInfo {

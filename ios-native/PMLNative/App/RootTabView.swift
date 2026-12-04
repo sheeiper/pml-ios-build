@@ -343,6 +343,13 @@ struct MagnetSourceBucket: Identifiable {
     var items: [UniversalMagnetItem] = []
 }
 
+private struct PendingOfflineMagnetTarget: Identifiable {
+    let id = UUID()
+    let magnet: String
+    let title: String?
+    let key: String
+}
+
 struct MagnetSearchView: View {
     var embeddedOrganizeOnly: Bool = false
     @EnvironmentObject private var model: AppModel
@@ -421,6 +428,9 @@ struct MagnetSearchView: View {
     @State private var folderPickerTarget: CloudFolderPickerTarget?
     @State private var showOfflineSheet = false
     @State private var offlineInboxPath = "/115open/PML_Inbox"
+    @State private var savedConfiguredInboxPath = "/115open/PML_Inbox"
+    @State private var manualOfflineCategory: OfflineCategoryOption = .movie
+    @State private var pendingOfflineTarget: PendingOfflineMagnetTarget?
     @State private var offlineManualMagnet = ""
     @State private var offlineManualTitle = ""
     @State private var offlineTasks: [OfflineDownloadTask] = []
@@ -546,6 +556,19 @@ struct MagnetSearchView: View {
         .sheet(isPresented: $showRulesSheet) {
             cleanRulesSheetView
         }
+        .sheet(item: $pendingOfflineTarget) { target in
+            OfflineCategoryPickerSheet(title: target.title ?? "选择离线分类") { option in
+                Task {
+                    await submitOffline(
+                        magnet: target.magnet,
+                        title: target.title,
+                        key: target.key,
+                        category: option.rawValue
+                    )
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
     }
 
     private var offlineSheetView: some View {
@@ -560,6 +583,17 @@ struct MagnetSearchView: View {
                     Section("手动粘贴多行链接（每行一条，最多 20 条）") {
                         TextField("magnet:?xt=urn:btih:...\n支持多行批量粘贴", text: $offlineManualMagnet, axis: .vertical)
                             .lineLimit(4...8)
+                        Picker("离线分类", selection: $manualOfflineCategory) {
+                            ForEach(OfflineCategoryOption.allCases) { opt in
+                                Label(opt.title, systemImage: opt.symbol).tag(opt)
+                            }
+                        }
+                        let baseInbox = offlineInboxPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                        let resolvedBase = baseInbox.isEmpty ? "/115open/PML_Inbox" : "/\(baseInbox)"
+                        let previewDest = effectiveOfflineSubmitDir() ?? "\(resolvedBase)/_\(manualOfflineCategory.rawValue)"
+                        Text("将离线至 \(previewDest)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
                         Button {
                             Task { await submitManualBatch() }
                         } label: {
@@ -1059,6 +1093,36 @@ struct MagnetSearchView: View {
                     .padding(.horizontal, 14)
                 }
 
+                if !offlineMessage.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text(offlineMessage)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Button {
+                            offlineMessage = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(.horizontal, 14)
+                }
+
+                if !offlineError.isEmpty {
+                    Text(offlineError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 14)
+                }
+
                 if !errorMsg.isEmpty {
                     Text(errorMsg)
                         .font(.caption)
@@ -1178,7 +1242,11 @@ struct MagnetSearchView: View {
                                             || offlineStore.isOfflined(item.infoHash)
                                             || offlineStore.isOfflined(item.magnet)
                                         Button {
-                                            Task { await submitOffline(magnet: item.magnet, title: item.title, key: item.infoHash) }
+                                            pendingOfflineTarget = PendingOfflineMagnetTarget(
+                                                magnet: item.magnet,
+                                                title: item.title,
+                                                key: item.infoHash
+                                            )
                                         } label: {
                                             if offlineBusyKey == item.infoHash {
                                                 ProgressView().controlSize(.mini)
@@ -2521,6 +2589,15 @@ struct MagnetSearchView: View {
         }
     }
 
+    private func effectiveOfflineSubmitDir() -> String? {
+        let configured = savedConfiguredInboxPath.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let current = offlineInboxPath.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !current.isEmpty && current != configured {
+            return offlineInboxPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
+    }
+
     private func submitManualBatch() async {
         guard let client = model.apiClient else { return }
         offlineBusyKey = "manual"
@@ -2528,9 +2605,13 @@ struct MagnetSearchView: View {
         offlineMessage = ""
         defer { offlineBusyKey = "" }
         do {
-            let res = try await client.submitOfflineMagnetsBatch(urlsText: offlineManualMagnet, targetDir: offlineInboxPath)
+            let res = try await client.submitOfflineMagnetsBatch(
+                urlsText: offlineManualMagnet,
+                targetDir: effectiveOfflineSubmitDir(),
+                category: manualOfflineCategory.rawValue
+            )
             batchResult = res
-            offlineMessage = "批量提交完成：成功 \(res.succeeded) 条，失败 \(res.failed) 条"
+            offlineMessage = "批量提交完成（\(manualOfflineCategory.title)）：成功 \(res.succeeded) 条，失败 \(res.failed) 条"
             if res.failed == 0 { offlineManualMagnet = "" }
             await loadCloudStatus(page: 1)
         } catch {
@@ -2542,6 +2623,7 @@ struct MagnetSearchView: View {
         guard let client = model.apiClient else { return }
         if let cfg = try? await client.getOfflineDownloadConfig() {
             offlineInboxPath = cfg.inboxPath
+            savedConfiguredInboxPath = cfg.inboxPath
             offlineMovieDir = cfg.movieDir
             offlineCreatorPendingDir = cfg.creatorPendingDir ?? ""
             offlineComicDir = cfg.comicPendingDir ?? cfg.comicDir
@@ -2570,6 +2652,7 @@ struct MagnetSearchView: View {
                 collectionPendingDir: offlineCollectionPendingDir
             )
             offlineInboxPath = cfg.inboxPath
+            savedConfiguredInboxPath = cfg.inboxPath
             offlineMovieDir = cfg.movieDir
             offlineCreatorPendingDir = cfg.creatorPendingDir ?? ""
             offlineComicDir = cfg.comicPendingDir ?? cfg.comicDir
@@ -2581,7 +2664,7 @@ struct MagnetSearchView: View {
         }
     }
 
-    private func submitOffline(magnet: String, title: String?, key: String) async {
+    private func submitOffline(magnet: String, title: String?, key: String, category: String? = nil) async {
         guard let client = model.apiClient else { return }
         let clean = magnet.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
@@ -2590,7 +2673,12 @@ struct MagnetSearchView: View {
         offlineMessage = ""
         defer { offlineBusyKey = "" }
         do {
-            let task = try await client.submitOfflineMagnet(magnet: clean, title: title, targetDir: offlineInboxPath)
+            let task = try await client.submitOfflineMagnet(
+                magnet: clean,
+                title: title,
+                targetDir: effectiveOfflineSubmitDir(),
+                category: category
+            )
             offlineTasks.insert(task, at: 0)
             if !task.infoHash.isEmpty { offlinedHashes.insert(task.infoHash.lowercased()) }
             offlinedHashes.insert(clean.lowercased())
