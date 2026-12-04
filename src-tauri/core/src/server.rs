@@ -385,6 +385,9 @@ fn build_router(state: ServerState, static_dir: String) -> Router {
         .route("/api/health", get(health))
         .route("/api/covers/{asset_id}/{version}", get(cached_cover))
         .route("/api/comic-pages/{asset_id}/{page_index}", get(cached_comic_page))
+        .route("/api/enhance-models", get(list_enhance_models_handler))
+        .route("/api/enhance-models/{id}/ensure", post(ensure_enhance_model_handler))
+        .route("/api/enhance-models/{id}/file/{*rel_path}", get(serve_enhance_model_file_handler))
         .route("/api/online-comic-image", get(proxy_online_comic_image))
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(auth_login))
@@ -430,7 +433,7 @@ async fn cache_headers(request: Request<Body>, next: Next) -> Response {
         "no-cache, no-store, must-revalidate"
     } else if path.starts_with("/media/") || path.starts_with("/compatible/") || path.starts_with("/thumbnail/") || path.starts_with("/api/telegram-proxy-media") || path.starts_with("/api/telegram-user-stream/") || path.starts_with("/api/scraper/proxy-image") {
         "private, max-age=300"
-    } else if path.starts_with("/api/telegram-user-thumb/") {
+    } else if path.starts_with("/api/telegram-user-thumb/") || path.starts_with("/api/enhance-models/") && path.contains("/file/") {
         "public, max-age=86400"
     } else if path == "/" || path.ends_with(".html") || path == "/manifest.webmanifest" {
         "no-cache, no-store, must-revalidate"
@@ -4629,6 +4632,50 @@ async fn proxy_online_comic_image(
             resp
         }
         Err(err) => (StatusCode::BAD_GATEWAY, err).into_response(),
+    }
+}
+
+async fn list_enhance_models_handler() -> Response {
+    let models = tokio::task::spawn_blocking(crate::enhance_models::list_models)
+        .await
+        .unwrap_or_default();
+    Json(models).into_response()
+}
+
+async fn ensure_enhance_model_handler(Path(id): Path<String>) -> Response {
+    match crate::enhance_models::ensure_model_downloaded(&id).await {
+        Ok(info) => Json(info).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn serve_enhance_model_file_handler(
+    Path((id, rel_path)): Path<(String, String)>,
+) -> Response {
+    let path = match crate::enhance_models::resolve_model_file(&id, &rel_path) {
+        Ok(p) => p,
+        Err(err) => return (StatusCode::NOT_FOUND, err).into_response(),
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let ct = if rel_path.ends_with(".json") {
+                "application/json"
+            } else {
+                "application/octet-stream"
+            };
+            let mut resp = Response::new(Body::from(bytes));
+            resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+            resp.headers_mut().insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+            resp
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("读取模型文件失败：{err}"),
+        )
+            .into_response(),
     }
 }
 

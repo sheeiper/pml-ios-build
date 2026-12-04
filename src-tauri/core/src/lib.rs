@@ -22,6 +22,7 @@ pub mod server;
 pub mod releases;
 
 pub mod compat;
+pub mod enhance_models;
 pub use compat::{AppHandle, State};
 
 #[cfg(feature = "ios-ffi")]

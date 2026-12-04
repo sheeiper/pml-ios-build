@@ -790,4 +790,75 @@ extension PMLAPIClient {
     func getGallerySetItems(setId: String) async throws -> [CreatorAssetV2] {
         try await command("get_gallery_set_items", arguments: ["setId": setId])
     }
+
+    // MARK: - 增强模型托管（A2 按需下载，服务端零推理负载）
+
+    func listEnhanceModels() async throws -> [EnhanceModelManifestItem] {
+        guard var components = URLComponents(url: configuration.baseURL, resolvingAgainstBaseURL: false) else {
+            throw APIError.badURL
+        }
+        components.path = "/api/enhance-models"
+        components.query = nil
+        guard let url = components.url else { throw APIError.badURL }
+        var req = URLRequest(url: url, timeoutInterval: 20)
+        req.httpMethod = "GET"
+        for (k, v) in basicAuthHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw APIError.malformedResponse
+        }
+        return try JSONDecoder().decode([EnhanceModelManifestItem].self, from: data)
+    }
+
+    func ensureServerEnhanceModel(id: String) async throws -> EnhanceModelManifestItem {
+        guard var components = URLComponents(url: configuration.baseURL, resolvingAgainstBaseURL: false) else {
+            throw APIError.badURL
+        }
+        components.path = "/api/enhance-models/\(id)/ensure"
+        components.query = nil
+        guard let url = components.url else { throw APIError.badURL }
+        var req = URLRequest(url: url, timeoutInterval: 180)
+        req.httpMethod = "POST"
+        for (k, v) in basicAuthHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw APIError.malformedResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let msg = obj["error"] as? String, !msg.isEmpty {
+                throw APIError.server(msg)
+            }
+            throw APIError.server(String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)")
+        }
+        return try JSONDecoder().decode(EnhanceModelManifestItem.self, from: data)
+    }
+
+    func enhanceModelFileURL(relativePath: String) -> URL? {
+        let clean = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        let pathOnly = clean.hasPrefix("/") ? clean : "/\(clean)"
+        guard var components = URLComponents(url: configuration.baseURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        components.path = pathOnly
+        components.query = nil
+        return components.url
+    }
+}
+
+struct EnhanceModelFileInfo: Decodable, Hashable {
+    let relPath: String
+    let sizeBytes: UInt64
+    let url: String
+}
+
+struct EnhanceModelManifestItem: Decodable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let description: String
+    let scene: String
+    let scale: Int
+    let tileSize: Int
+    let ready: Bool
+    let totalBytes: UInt64
+    let files: [EnhanceModelFileInfo]
 }
