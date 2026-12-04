@@ -38,7 +38,7 @@ final class EnhanceModelManager: ObservableObject {
     @Published private(set) var states: [String: EnhanceModelInstallState] = [:]
 
     private let compileLock = NSLock()
-    private var compiledModels: [String: MLModel] = [:]
+    private nonisolated(unsafe) var compiledModels: [String: MLModel] = [:]
 
     private init() {
         syncDiskStates()
