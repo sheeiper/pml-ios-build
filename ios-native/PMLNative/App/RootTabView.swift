@@ -392,10 +392,10 @@ struct MagnetSearchView: View {
     @State private var recomputingCategoryPath = ""
     @State private var activeInboxCategory = "all"
     @State private var offlineMovieDir = ""
-    @State private var offlineCreatorPendingDir = ""
+    @State private var offlineCreatorDir = ""
     @State private var offlineComicDir = ""
     @State private var offlineGalleryDir = ""
-    @State private var offlineCollectionPendingDir = ""
+    @State private var offlineCollectionDir = ""
     @State private var cleanPreviewTarget: InboxPlanItem?
     @State private var cleanPreviewNewName = ""
     @State private var uncheckedJunkPaths: Set<String> = []
@@ -456,9 +456,9 @@ struct MagnetSearchView: View {
     private let inboxCategoryMeta: [(id: String, label: String, destination: String)] = [
         ("movie", "影视", "媒体库直达"),
         ("comic", "漫画", "漫画库直达"),
-        ("gallery", "图集", "图集待整理目录"),
-        ("creator", "创作者", "创作者待整理目录"),
-        ("collection", "合集", "合集待整理目录"),
+        ("gallery", "图集", "图集归档目录"),
+        ("creator", "创作者", "创作者归档目录"),
+        ("collection", "合集", "合集归档目录"),
     ]
 
     private var loading: Bool { buckets.contains(where: { $0.loading }) }
@@ -616,10 +616,10 @@ struct MagnetSearchView: View {
                     Section("目录路径配置") {
                         dirPickerRow(label: "收件箱", text: $offlineInboxPath, field: .inbox)
                         dirPickerRow(label: "影视库直达", text: $offlineMovieDir, field: .movie)
-                        dirPickerRow(label: "待整理 · 创作者", text: $offlineCreatorPendingDir, field: .creator)
-                        dirPickerRow(label: "待整理 · 图集", text: $offlineGalleryDir, field: .gallery)
-                        dirPickerRow(label: "待整理 · 漫画", text: $offlineComicDir, field: .comic)
-                        dirPickerRow(label: "待整理 · 合集", text: $offlineCollectionPendingDir, field: .collection)
+                        dirPickerRow(label: "归档 · 创作者", text: $offlineCreatorDir, field: .creator)
+                        dirPickerRow(label: "归档 · 图集", text: $offlineGalleryDir, field: .gallery)
+                        dirPickerRow(label: "归档 · 漫画", text: $offlineComicDir, field: .comic)
+                        dirPickerRow(label: "归档 · 合集", text: $offlineCollectionDir, field: .collection)
                         Button("保存全部目录") { Task { await saveInboxPath() } }
                     }
                 }
@@ -636,10 +636,10 @@ struct MagnetSearchView: View {
                         switch target.field {
                         case .inbox: offlineInboxPath = picked
                         case .movie: offlineMovieDir = picked
-                        case .creator: offlineCreatorPendingDir = picked
+                        case .creator: offlineCreatorDir = picked
                         case .gallery: offlineGalleryDir = picked
                         case .comic: offlineComicDir = picked
-                        case .collection: offlineCollectionPendingDir = picked
+                        case .collection: offlineCollectionDir = picked
                         }
                     }
                     .environmentObject(model)
@@ -2227,10 +2227,10 @@ struct MagnetSearchView: View {
 
         offlineInboxPath = st.config.inboxPath
         offlineMovieDir = st.config.movieDir
-        offlineCreatorPendingDir = st.config.creatorPendingDir ?? ""
-        offlineGalleryDir = st.config.galleryPendingDir ?? st.config.galleryDir
-        offlineComicDir = st.config.comicPendingDir ?? st.config.comicDir
-        offlineCollectionPendingDir = st.config.collectionPendingDir ?? ""
+        offlineCreatorDir = st.config.creatorDir
+        offlineGalleryDir = st.config.galleryDir
+        offlineComicDir = st.config.comicDir
+        offlineCollectionDir = st.config.collectionDir
 
         if let err = st.scan.lastError, !st.scan.running, !err.isEmpty {
             inboxError = err
@@ -2625,10 +2625,10 @@ struct MagnetSearchView: View {
             offlineInboxPath = cfg.inboxPath
             savedConfiguredInboxPath = cfg.inboxPath
             offlineMovieDir = cfg.movieDir
-            offlineCreatorPendingDir = cfg.creatorPendingDir ?? ""
-            offlineComicDir = cfg.comicPendingDir ?? cfg.comicDir
-            offlineGalleryDir = cfg.galleryPendingDir ?? cfg.galleryDir
-            offlineCollectionPendingDir = cfg.collectionPendingDir ?? ""
+            offlineCreatorDir = cfg.creatorDir
+            offlineComicDir = cfg.comicDir
+            offlineGalleryDir = cfg.galleryDir
+            offlineCollectionDir = cfg.collectionDir
         }
         await offlineStore.ensureLoaded(client: client, force: true)
         if let list = try? await client.listOfflineDownloadTasks(limit: 30) {
@@ -2646,18 +2646,16 @@ struct MagnetSearchView: View {
                 movieDir: offlineMovieDir,
                 comicDir: offlineComicDir,
                 galleryDir: offlineGalleryDir,
-                creatorPendingDir: offlineCreatorPendingDir,
-                galleryPendingDir: offlineGalleryDir,
-                comicPendingDir: offlineComicDir,
-                collectionPendingDir: offlineCollectionPendingDir
+                creatorDir: offlineCreatorDir,
+                collectionDir: offlineCollectionDir
             )
             offlineInboxPath = cfg.inboxPath
             savedConfiguredInboxPath = cfg.inboxPath
             offlineMovieDir = cfg.movieDir
-            offlineCreatorPendingDir = cfg.creatorPendingDir ?? ""
-            offlineComicDir = cfg.comicPendingDir ?? cfg.comicDir
-            offlineGalleryDir = cfg.galleryPendingDir ?? cfg.galleryDir
-            offlineCollectionPendingDir = cfg.collectionPendingDir ?? ""
+            offlineCreatorDir = cfg.creatorDir
+            offlineComicDir = cfg.comicDir
+            offlineGalleryDir = cfg.galleryDir
+            offlineCollectionDir = cfg.collectionDir
             offlineMessage = "目录已保存"
         } catch {
             offlineError = error.localizedDescription

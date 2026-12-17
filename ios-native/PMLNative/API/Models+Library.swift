@@ -17,6 +17,8 @@ struct LibraryOverview: Decodable {
     let missingThumbnails: Int64
     let lastScanTime: Int64?
     let duplicateGroups: Int64
+    let gallerySets: Int64
+    let movies: Int64
 }
 
 struct LibraryAuthor: Decodable, Identifiable {
@@ -83,7 +85,16 @@ struct ScanProgress: Decodable {
     let percent: Double
     let message: String
     let filesFound: Int
-    let filesIndexed: Int
+    let rootsTotal: Int
+    let rootsCompleted: Int
+    let currentRoot: String?
+    let currentDirectory: String?
+    let skippedDirectories: Int
+    let failedDirectories: [String]
+    let indexingTotal: Int
+    let indexingCompleted: Int
+    let analysisTotal: Int
+    let analysisCompleted: Int
     let directoriesScanned: Int
     let error: String?
 }
@@ -143,7 +154,6 @@ struct FolderDuplicateFileItem: Decodable, Identifiable {
 struct FolderDuplicateSummary: Decodable {
     let folderPath: String
     let displayName: String
-    let domain: String
     let moduleId: String
     let fileCount: Int
     let totalBytes: Int64
@@ -177,7 +187,6 @@ struct AdSuspectItem: Decodable, Identifiable {
     let parentPath: String
     let mediaType: String
     let sizeBytes: Int64
-    let domain: String
     let moduleId: String
     let reason: String
 }

@@ -1,3 +1,4 @@
+use crate::{library_db, module_scan};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
@@ -25,7 +26,6 @@ use futures_util::StreamExt;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use crate::four_domains;
 use crate::telegram_public;
 use crate::AppHandle;
 use tower_http::services::ServeDir;
@@ -165,37 +165,33 @@ struct SyncFavoritesRequest {
     asset_ids: Vec<String>,
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RootRequest {
-    kind: media_library::LibraryRootKind,
-    remote_path: String,
-}
-
 #[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct RootIdRequest {
+    #[serde(alias = "moduleId")]
     root_id: String,
 }
 
 #[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ScanLibraryRequest {
-    root_id: Option<String>,
+    #[serde(alias = "rootId")]
+    module_id: Option<String>,
     folder_path: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct DuplicateScanRequest {
+    #[serde(alias = "moduleId")]
     root_id: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct RemoteChildrenRequest {
-    root_id: String,
     path: String,
+    cursor: Option<String>,
     refresh: Option<bool>,
     sort: Option<String>,
 }
@@ -203,7 +199,6 @@ struct RemoteChildrenRequest {
 #[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct SearchRemoteRequest {
-    root_id: String,
     parent_path: String,
     keywords: String,
     cursor: Option<String>,
@@ -225,7 +220,7 @@ struct AssetsRequest {
     query: Option<String>,
     author_id: Option<String>,
     collection_id: Option<String>,
-    category_id: Option<String>,
+    module_id: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
     parent_path: Option<String>,
@@ -233,26 +228,11 @@ struct AssetsRequest {
 
 #[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-struct CategoriesRequest {
-    filter: Option<String>,
-    parent_id: Option<String>,
-}
-
-#[derive(Clone, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
 struct AuthorsRequest {
-    category_id: Option<String>,
+    module_id: Option<String>,
     filter: Option<String>,
     #[serde(default)]
     author_id: Option<String>,
-}
-
-#[derive(Clone, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct CollectionsRequest {
-    author_id: Option<String>,
-    parent_id: Option<String>,
-    category_id: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Default)]
@@ -286,14 +266,6 @@ struct HistoryRequest {
 struct ArchivePageRequest {
     asset_id: String,
     page_index: usize,
-}
-
-#[derive(Clone, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct MetadataRequest {
-    asset_id: String,
-    author_name: Option<String>,
-    collection_name: Option<String>,
 }
 
 pub fn start(app: AppHandle) {
@@ -717,10 +689,6 @@ async fn dispatch_command(
 ) -> Response {
     let app = &context.app;
     match command.as_str() {
-        "four_domain_summaries" => {
-            let app = app.clone();
-            blocking_result_response(move || four_domains::summaries(&app)).await
-        }
         "list_library_modules" => {
             let app = app.clone();
             blocking_result_response(move || crate::library_modules::list_modules(&app)).await
@@ -849,10 +817,8 @@ async fn dispatch_command(
             let movie_dir = payload.get("movieDir").and_then(Value::as_str).map(str::to_owned);
             let comic_dir = payload.get("comicDir").and_then(Value::as_str).map(str::to_owned);
             let gallery_dir = payload.get("galleryDir").and_then(Value::as_str).map(str::to_owned);
-            let creator_pending_dir = payload.get("creatorPendingDir").and_then(Value::as_str).map(str::to_owned);
-            let gallery_pending_dir = payload.get("galleryPendingDir").and_then(Value::as_str).map(str::to_owned);
-            let comic_pending_dir = payload.get("comicPendingDir").and_then(Value::as_str).map(str::to_owned);
-            let collection_pending_dir = payload.get("collectionPendingDir").and_then(Value::as_str).map(str::to_owned);
+            let creator_dir = payload.get("creatorDir").and_then(Value::as_str).map(str::to_owned);
+            let collection_dir = payload.get("collectionDir").and_then(Value::as_str).map(str::to_owned);
             let app = app.clone();
             blocking_result_response(move || {
                 crate::offline_download::save_offline_download_config(
@@ -861,10 +827,8 @@ async fn dispatch_command(
                     movie_dir.as_deref(),
                     comic_dir.as_deref(),
                     gallery_dir.as_deref(),
-                    creator_pending_dir.as_deref(),
-                    gallery_pending_dir.as_deref(),
-                    comic_pending_dir.as_deref(),
-                    collection_pending_dir.as_deref(),
+                    creator_dir.as_deref(),
+                    collection_dir.as_deref(),
                 )
             })
             .await
@@ -1577,61 +1541,6 @@ async fn dispatch_command(
             })
             .await
         }
-        "refresh_domain_path" => {
-            let domain = payload.get("domain").and_then(Value::as_str).unwrap_or("").to_owned();
-            let path = payload.get("path").and_then(Value::as_str).unwrap_or("").to_owned();
-            result_response(four_domains::refresh_domain_path(app.clone(), app.state::<MediaLibraryState>(), &domain, &path).await)
-        }
-        "scan_domain" => {
-            let domain = payload.get("domain").and_then(Value::as_str).unwrap_or("").to_owned();
-            let force = payload.get("force").and_then(Value::as_bool).unwrap_or(false);
-            if force {
-                result_response(four_domains::scan_domain_full(app.clone(), app.state::<MediaLibraryState>(), &domain).await)
-            } else {
-                result_response(four_domains::scan_domain(app.clone(), app.state::<MediaLibraryState>(), &domain).await)
-            }
-        }
-        "clean_domain" => {
-            let domain = payload.get("domain").and_then(Value::as_str).unwrap_or("").to_owned();
-            let dry_run = payload.get("dryRun").and_then(Value::as_bool).unwrap_or(true);
-            let app = app.clone();
-            blocking_result_response(move || four_domains::clean(&app, &domain, dry_run)).await
-        }
-        "list_domain_children" => {
-            let domain = payload.get("domain").and_then(Value::as_str).unwrap_or("").to_owned();
-            let path = payload.get("path").and_then(Value::as_str).map(str::to_owned);
-            let app = app.clone();
-            blocking_result_response(move || four_domains::children(&app, &domain, path.as_deref())).await
-        }
-        "list_domain_assets" => {
-            let domain = payload.get("domain").and_then(Value::as_str).unwrap_or("").to_owned();
-            let media_type = payload.get("mediaType").and_then(Value::as_str).map(str::to_owned);
-            let query = payload.get("query").and_then(Value::as_str).map(str::to_owned);
-            let limit = payload.get("limit").and_then(Value::as_i64).unwrap_or(100);
-            let offset = payload.get("offset").and_then(Value::as_i64).unwrap_or(0);
-            let app = app.clone();
-            blocking_result_response(move || four_domains::list_assets(&app, &domain, media_type.as_deref(), query.as_deref(), limit, offset)).await
-        }
-        "list_pending_projects" => {
-            let app = app.clone();
-            blocking_result_response(move || four_domains::projects(&app)).await
-        }
-        "pending_project_items" => {
-            let project_id = payload.get("projectId").and_then(Value::as_str).unwrap_or("").to_owned();
-            let app = app.clone();
-            blocking_result_response(move || four_domains::project_items(&app, &project_id)).await
-        }
-        "assign_pending_item" => {
-            let asset_id = payload.get("assetId").and_then(Value::as_str).unwrap_or("").to_owned();
-            let category_id = payload.get("categoryId").and_then(Value::as_str).map(str::to_owned);
-            let author_id = payload.get("authorId").and_then(Value::as_str).map(str::to_owned);
-            let app = app.clone();
-            blocking_result_response(move || four_domains::assign_pending(&app, &asset_id, category_id, author_id)).await
-        }
-        "move_pending_item" => {
-            let asset_id = payload.get("assetId").and_then(Value::as_str).unwrap_or("").to_owned();
-            result_response(four_domains::move_pending_item(app.clone(), app.state::<MediaLibraryState>(), asset_id).await)
-        }
         "scrape_asset" => {
             let asset_id = payload.get("assetId").and_then(Value::as_str).unwrap_or("").to_owned();
             let file_name = payload.get("fileName").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -1640,7 +1549,7 @@ async fn dispatch_command(
             let explicit_number = payload.get("number").and_then(Value::as_str).unwrap_or("").trim().to_owned();
             let app = app.clone();
             let res: Result<crate::jav_scraper::MovieMetadata, String> = async move {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 // Titles are display data, not stable scraper identities. New clients
                 // pass number explicitly; old directory clients can still use fileName.
                 let number = if !explicit_number.is_empty() {
@@ -1682,7 +1591,7 @@ async fn dispatch_command(
         "get_batch_scrape_stats" => {
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::jav_scraper::get_batch_scrape_stats(&conn)
                     .map_err(|e| format!("获取待刮削统计失败：{e}"))
             }).await
@@ -1693,21 +1602,21 @@ async fn dispatch_command(
         "start_batch_scrape" => {
             let app = app.clone();
             blocking_result_response(move || {
-                let p = four_domains::v2_path(&app)?;
+                let p = library_db::path(&app)?;
                 crate::jav_scraper::start_batch_scrape_engine(p.to_string_lossy().to_string())
             }).await
         }
         "start_batch_scrape_failed" => {
             let app = app.clone();
             blocking_result_response(move || {
-                let p = four_domains::v2_path(&app)?;
+                let p = library_db::path(&app)?;
                 crate::jav_scraper::start_failed_batch_scrape_engine(p.to_string_lossy().to_string())
             }).await
         }
         "start_batch_scrape_new" => {
             let app = app.clone();
             blocking_result_response(move || {
-                let p = four_domains::v2_path(&app)?;
+                let p = library_db::path(&app)?;
                 crate::jav_scraper::start_new_batch_scrape_engine(p.to_string_lossy().to_string())
             }).await
         }
@@ -1750,7 +1659,7 @@ async fn dispatch_command(
             let samples_json = serde_json::to_string(&samples).unwrap_or_else(|_| "[]".to_owned());
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 let changed = conn.execute("UPDATE movie_metadata SET title=?1,actors_json=?2,maker=?3,release_date=?4,cover_url=?5,sample_images_json=?6,verification_version=1,updated_at=?7 WHERE number=?8 AND verification_version=1", rusqlite::params![title, actors_json, maker, release_date, cover_url, samples_json, chrono::Utc::now().timestamp(), number]).map_err(|e| format!("保存元数据失败：{e}"))?;
                 if changed == 0 { return Err("仅允许编辑已验证元数据记录".into()); }
                 crate::jav_scraper::invalidate_metadata_cache(&number);
@@ -1762,7 +1671,7 @@ async fn dispatch_command(
             let number = payload.get("number").and_then(Value::as_str).unwrap_or("").to_owned();
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::jav_scraper::get_movie_metadata(&conn, &number)
                     .map_err(|e| format!("查询元数据失败：{e}"))
             }).await
@@ -1779,7 +1688,7 @@ async fn dispatch_command(
             let offset = payload.get("offset").and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 match operation.as_str() {
                     "query_movie_library" => serde_json::to_value(crate::jav_scraper::query_movie_library_filtered(&conn, &query, &maker, &actor, &sort, limit, offset, only_favorites).map_err(|e| e.to_string())?).map_err(|e| e.to_string()),
                     "list_scrape_issues" => serde_json::to_value(crate::jav_scraper::list_scrape_issues(&conn, &category, &query, limit, offset).map_err(|e| e.to_string())?).map_err(|e| e.to_string()),
@@ -1802,7 +1711,7 @@ async fn dispatch_command(
             };
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::performers::list_performers_filtered(&conn, &fq).map_err(|e| e.to_string())
             }).await
         }
@@ -1813,7 +1722,7 @@ async fn dispatch_command(
             let app_read = app.clone();
             let id_read = id.clone();
             let target = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), String> {
-                let conn = four_domains::open_v2(&app_read)?;
+                let conn = library_db::open(&app_read)?;
                 let detail = crate::performers::get_performer(&conn, &id_read)
                     .map_err(|e| e.to_string())?
                     .ok_or("人物不存在")?;
@@ -1836,7 +1745,7 @@ async fn dispatch_command(
             };
             let app_check = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app_check)?;
+                let conn = library_db::open(&app_check)?;
                 let (total_fetched, unowned_count, items) =
                     crate::performers::mark_library_ownership(&conn, raw_items, include_owned)
                         .map_err(|e| e.to_string())?;
@@ -1865,7 +1774,7 @@ async fn dispatch_command(
             };
             let app_check = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app_check)?;
+                let conn = library_db::open(&app_check)?;
                 let (_, _, items) = crate::performers::mark_library_ownership(&conn, raw_items, true)
                     .map_err(|e| e.to_string())?;
                 Ok(items)
@@ -1875,7 +1784,7 @@ async fn dispatch_command(
             let series = payload.get("series").and_then(Value::as_str).unwrap_or("").to_owned();
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::jav_scraper::list_movies_by_series(&conn, &series)
                     .map_err(|e| format!("查询系列作品失败：{e}"))
             }).await
@@ -1889,7 +1798,7 @@ async fn dispatch_command(
             };
             let app_check = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app_check)?;
+                let conn = library_db::open(&app_check)?;
                 let (_, _, items) = crate::performers::mark_library_ownership(&conn, raw_items, true)
                     .map_err(|e| e.to_string())?;
                 Ok(items)
@@ -1903,7 +1812,7 @@ async fn dispatch_command(
             let app_check = app.clone();
             let num_for_db = number.clone();
             let local_meta = tokio::task::spawn_blocking(move || -> Option<crate::jav_scraper::MovieMetadata> {
-                let conn = four_domains::open_v2(&app_check).ok()?;
+                let conn = library_db::open(&app_check).ok()?;
                 let normalized = crate::jav_scraper::normalize_jav_number(&num_for_db)
                     .unwrap_or_else(|| num_for_db.to_uppercase());
                 crate::jav_scraper::get_movie_metadata(&conn, &normalized).ok().flatten()
@@ -1945,7 +1854,7 @@ async fn dispatch_command(
             };
             let app_save = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app_save)?;
+                let conn = library_db::open(&app_save)?;
                 if meta.asset_id.is_none() {
                     if let Ok(Some(existing)) = crate::jav_scraper::get_movie_metadata(&conn, &meta.number) {
                         meta.asset_id = existing.asset_id;
@@ -1962,7 +1871,7 @@ async fn dispatch_command(
             let id = payload.get("id").and_then(Value::as_str).unwrap_or("").trim().to_owned();
             let app_lookup = app.clone();
             let identity = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), String> {
-                let conn = four_domains::open_v2(&app_lookup)?;
+                let conn = library_db::open(&app_lookup)?;
                 let detail = crate::performers::get_performer(&conn, &id)
                     .map_err(|e| e.to_string())?
                     .ok_or("演员不存在")?;
@@ -1987,7 +1896,7 @@ async fn dispatch_command(
             };
             let app_save = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app_save)?;
+                let conn = library_db::open(&app_save)?;
                 crate::performers::apply_performer_source_candidate(&conn, &id, &candidate, avatar_only)
                     .map_err(|e| e.to_string())
             }).await
@@ -1997,7 +1906,7 @@ async fn dispatch_command(
             let profile_url = payload.get("profileUrl").and_then(Value::as_str).unwrap_or("").to_owned();
             let app = app.clone();
             let identity = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), String> {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 let detail = crate::performers::get_performer(&conn, &id).map_err(|e| e.to_string())?.ok_or("人物不存在")?;
                 let mut names = detail.person.aliases;
                 names.push(detail.person.name);
@@ -2018,7 +1927,7 @@ async fn dispatch_command(
             let app_read = app.clone();
             let id_read = id.clone();
             let target = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), String> {
-                let conn = four_domains::open_v2(&app_read)?;
+                let conn = library_db::open(&app_read)?;
                 let detail = crate::performers::get_performer(&conn, &id_read)
                     .map_err(|e| e.to_string())?
                     .ok_or("人物不存在")?;
@@ -2030,7 +1939,7 @@ async fn dispatch_command(
                         Ok(info) => {
                             let app_write = app.clone();
                             blocking_result_response(move || {
-                                let conn = four_domains::open_v2(&app_write)?;
+                                let conn = library_db::open(&app_write)?;
                                 crate::performers::apply_performer_enrichment(&conn, &id, &info, force)
                                     .map_err(|e| e.to_string())
                             }).await
@@ -2046,7 +1955,7 @@ async fn dispatch_command(
             let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(15).min(50) as u32;
             let app_list = app.clone();
             let pending = tokio::task::spawn_blocking(move || -> Result<(Vec<(String, String, Option<String>)>, u64), String> {
-                let conn = four_domains::open_v2(&app_list)?;
+                let conn = library_db::open(&app_list)?;
                 crate::performers::list_performers_missing_profile(&conn, limit).map_err(|e| e.to_string())
             }).await;
             match pending {
@@ -2058,7 +1967,7 @@ async fn dispatch_command(
                             Ok(info) => {
                                 let app_save = app.clone();
                                 let saved = tokio::task::spawn_blocking(move || -> Result<(), String> {
-                                    let conn = four_domains::open_v2(&app_save)?;
+                                    let conn = library_db::open(&app_save)?;
                                     crate::performers::apply_performer_enrichment(&conn, &id, &info, false)
                                         .map_err(|e| e.to_string())?;
                                     Ok(())
@@ -2084,7 +1993,7 @@ async fn dispatch_command(
             let id = payload.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 if operation == "get_movie_performer" {
                     return serde_json::to_value(crate::performers::get_performer(&conn, &id).map_err(|e| e.to_string())?).map_err(|e| e.to_string());
                 }
@@ -2105,7 +2014,7 @@ async fn dispatch_command(
             let number = payload.get("number").and_then(Value::as_str).unwrap_or("").to_owned();
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::jav_scraper::list_movie_assets(&conn, &number)
                     .map_err(|e| format!("获取影片分片失败：{e}"))
             }).await
@@ -2136,7 +2045,7 @@ async fn dispatch_command(
             let app = app.clone();
             blocking_result_response(move || {
                 let (id, clean_num, clean_name, clean_lang, source, content) = downloaded;
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::jav_scraper::save_movie_subtitle_row(
                     &conn,
                     &id,
@@ -2167,7 +2076,7 @@ async fn dispatch_command(
             let res = crate::movie_extras::fetch_javdb_comments(&number, force_refresh).await;
             if let Ok(ref comments) = res {
                 if let Some(site_rating) = comments.site_rating {
-                    if let Ok(conn) = crate::four_domains::open_v2(&app) {
+                    if let Ok(conn) = crate::library_db::open(&app) {
                         let _ = crate::jav_scraper::update_movie_external_rating(
                             &conn,
                             &comments.number,
@@ -2511,7 +2420,7 @@ async fn dispatch_command(
                 let tr_save = translated.clone();
                 let eng_save = engine.clone();
                 blocking_result_response(move || {
-                    let conn = four_domains::open_v2(&app_save)?;
+                    let conn = library_db::open(&app_save)?;
                     let updated = crate::jav_scraper::set_movie_translated_title(
                         &conn,
                         &num_save,
@@ -2568,7 +2477,7 @@ async fn dispatch_command(
             let pairs_clone = pairs.clone();
             let eng_out = engine.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app_save)?;
+                let conn = library_db::open(&app_save)?;
                 let mut saved_items = Vec::new();
                 for (num, tr) in pairs_clone {
                     if !tr.trim().is_empty() {
@@ -2584,7 +2493,7 @@ async fn dispatch_command(
             let number = payload.get("number").and_then(Value::as_str).unwrap_or("").to_owned();
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::jav_scraper::list_movie_subtitles(&conn, &number)
                     .map_err(|e| format!("读取已保存字幕失败：{e}"))
             })
@@ -2594,7 +2503,7 @@ async fn dispatch_command(
             let id = payload.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::jav_scraper::delete_movie_subtitle(&conn, &id)
                     .map_err(|e| format!("删除字幕失败：{e}"))
             })
@@ -2605,7 +2514,7 @@ async fn dispatch_command(
             let limit = payload.get("limitPerGroup").and_then(Value::as_u64).unwrap_or(8) as u32;
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::jav_scraper::get_related_movies_grouped(&conn, &number, limit)
                     .map_err(|e| format!("获取分区关联推荐失败：{e}"))
             }).await
@@ -2613,7 +2522,7 @@ async fn dispatch_command(
         "get_performer_enrich_stats" => {
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::performers::get_performer_enrich_stats(&conn)
                     .map_err(|e| format!("获取演员资料统计失败：{e}"))
             }).await
@@ -2625,7 +2534,7 @@ async fn dispatch_command(
             let force_all = payload.get("forceAll").and_then(Value::as_bool).unwrap_or(false);
             let app_clone = app.clone();
             result_response(crate::performers::start_performer_enrich_task(
-                move || four_domains::open_v2(&app_clone),
+                move || library_db::open(&app_clone),
                 force_all,
             ))
         }
@@ -2642,7 +2551,7 @@ async fn dispatch_command(
             let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(20) as u32;
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::jav_scraper::get_random_featured_movies(&conn, limit)
                     .map_err(|e| format!("获取随机推荐影片失败：{e}"))
             }).await
@@ -2651,19 +2560,19 @@ async fn dispatch_command(
             let asset_id = payload.get("assetId").and_then(Value::as_str).unwrap_or("").to_owned();
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::jav_scraper::ignore_unrecognized_video(&conn, &asset_id)
                     .map_err(|e| format!("忽略视频失败：{e}"))
             }).await
         }
         "run_movie_db_sync" => {
             if SYNC_RECONCILE_RUNNING.compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_err() {
-                return result_response(Ok(four_domains::get_movie_db_sync_progress()));
+                return result_response(Ok(module_scan::get_movie_db_sync_progress()));
             }
             let mode = payload.get("mode").and_then(Value::as_str).unwrap_or("incremental").to_ascii_lowercase();
             let incremental = mode != "full";
             let mode_label = if incremental { "incremental" } else { "full" }.to_string();
-            let initial = four_domains::start_movie_db_sync_progress(&mode_label);
+            let initial = module_scan::start_movie_db_sync_progress(&mode_label);
             let app_bg = app.clone();
 
             tokio::spawn(async move {
@@ -2677,24 +2586,24 @@ async fn dispatch_command(
 
                 let app_pre = app_bg.clone();
                 let pre_res = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, std::collections::HashMap<String, (String, String)>), String> {
-                    let conn = four_domains::open_v2(&app_pre)?;
-                    let paths = crate::jav_scraper::get_scrape_whitelist(&conn).map_err(|e| e.to_string())?;
+                    let conn = library_db::open(&app_pre)?;
+                    let paths = crate::jav_scraper::movie_module_paths(&conn).map_err(|e| e.to_string())?;
                     let snap = crate::jav_scraper::snapshot_whitelisted_videos(&conn).map_err(|e| e.to_string())?;
                     Ok((paths, snap))
                 }).await;
                 let (paths, before_snap) = match pre_res {
                     Ok(Ok(v)) => v,
                     Ok(Err(e)) => {
-                        four_domains::fail_movie_db_sync_progress(e);
+                        module_scan::fail_movie_db_sync_progress(e);
                         return;
                     }
                     Err(e) => {
-                        four_domains::fail_movie_db_sync_progress(e.to_string());
+                        module_scan::fail_movie_db_sync_progress(e.to_string());
                         return;
                     }
                 };
 
-                let (scanned_dirs, added, updated, removed) = match four_domains::sync_whitelisted_paths(
+                let (scanned_dirs, added, updated, removed) = match module_scan::sync_movie_paths(
                     app_bg.clone(),
                     app_bg.state::<MediaLibraryState>(),
                     &paths,
@@ -2703,15 +2612,15 @@ async fn dispatch_command(
                 ).await {
                     Ok(counts) => counts,
                     Err(e) => {
-                        four_domains::fail_movie_db_sync_progress(e);
+                        module_scan::fail_movie_db_sync_progress(e);
                         return;
                     }
                 };
 
-                four_domains::set_movie_db_sync_phase("reconciling");
+                module_scan::set_movie_db_sync_phase("reconciling");
                 let app_post = app_bg.clone();
                 let post_res = tokio::task::spawn_blocking(move || -> Result<crate::jav_scraper::MovieSyncDiffSummary, String> {
-                    let mut conn = four_domains::open_v2(&app_post)?;
+                    let mut conn = library_db::open(&app_post)?;
                     let after_snap = crate::jav_scraper::snapshot_whitelisted_videos(&conn).map_err(|e| e.to_string())?;
                     let diff = crate::jav_scraper::record_movie_sync_diff(&conn, &mode_label, scanned_dirs, &before_snap, &after_snap)
                         .map_err(|e| format!("记录同步变动失败：{e}"))?;
@@ -2727,21 +2636,21 @@ async fn dispatch_command(
                     Ok(diff)
                 }).await;
                 match post_res {
-                    Ok(Ok(diff)) => four_domains::finish_movie_db_sync_progress(diff),
-                    Ok(Err(e)) => four_domains::fail_movie_db_sync_progress(e),
-                    Err(e) => four_domains::fail_movie_db_sync_progress(e.to_string()),
+                    Ok(Ok(diff)) => module_scan::finish_movie_db_sync_progress(diff),
+                    Ok(Err(e)) => module_scan::fail_movie_db_sync_progress(e),
+                    Err(e) => module_scan::fail_movie_db_sync_progress(e.to_string()),
                 }
             });
 
             result_response(Ok(initial))
         }
         "get_movie_db_sync_progress" => {
-            result_response(Ok(four_domains::get_movie_db_sync_progress()))
+            result_response(Ok(module_scan::get_movie_db_sync_progress()))
         }
         "get_movie_sync_diff" => {
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::jav_scraper::get_latest_movie_sync_diff(&conn).map_err(|e| e.to_string())
             }).await
         }
@@ -2749,7 +2658,7 @@ async fn dispatch_command(
             let scope = payload.get("scope").and_then(Value::as_str).unwrap_or("new").to_ascii_lowercase();
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::jav_scraper::extract_movie_numbers_summary(&conn, &scope).map_err(|e| e.to_string())
             }).await
         }
@@ -2771,11 +2680,11 @@ async fn dispatch_command(
             let app_wl = app.clone();
             let mode_for_paths = mode.clone();
             let paths_res = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
-                let conn = four_domains::open_v2(&app_wl)?;
+                let conn = library_db::open(&app_wl)?;
                 if mode_for_paths == "issues" {
                     crate::jav_scraper::issue_and_unrecognized_parent_dirs(&conn).map_err(|e| e.to_string())
                 } else {
-                    crate::jav_scraper::get_scrape_whitelist(&conn).map_err(|e| e.to_string())
+                    crate::jav_scraper::movie_module_paths(&conn).map_err(|e| e.to_string())
                 }
             }).await;
             let paths = match paths_res {
@@ -2788,7 +2697,7 @@ async fn dispatch_command(
                 "deep" => (true, false),
                 _ => (true, true),
             };
-            let (scanned_dirs, added, updated, removed) = match four_domains::sync_whitelisted_paths(
+            let (scanned_dirs, added, updated, removed) = match module_scan::sync_movie_paths(
                 app.clone(),
                 app.state::<MediaLibraryState>(),
                 &paths,
@@ -2800,7 +2709,7 @@ async fn dispatch_command(
             };
             let app_rec = app.clone();
             blocking_result_response(move || {
-                let mut conn = four_domains::open_v2(&app_rec)?;
+                let mut conn = library_db::open(&app_rec)?;
                 let report = crate::jav_scraper::reconcile_movie_library_changes(
                     &conn,
                     scanned_dirs,
@@ -2814,7 +2723,7 @@ async fn dispatch_command(
                     rusqlite::params![chrono::Utc::now().timestamp()],
                 );
                 if auto_scrape && report.pending_new_count > 0 {
-                    if let Ok(db_path) = four_domains::v2_path(&app_rec) {
+                    if let Ok(db_path) = library_db::path(&app_rec) {
                         let path_str = db_path.to_string_lossy().to_string();
                         if skip_failed {
                             let _ = crate::jav_scraper::start_new_batch_scrape_engine(path_str);
@@ -2831,7 +2740,7 @@ async fn dispatch_command(
             let offset = payload.get("offset").and_then(Value::as_u64).unwrap_or(0) as u32;
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::jav_scraper::list_movie_metadata(&conn, limit, offset)
                     .map_err(|e| format!("列出元数据失败：{e}"))
             }).await
@@ -2841,54 +2750,19 @@ async fn dispatch_command(
             let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(12) as u32;
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::jav_scraper::get_related_movies(&conn, &number, limit)
                     .map_err(|e| format!("获取关联作品失败：{e}"))
-            }).await
-        }
-        "get_scrape_whitelist" => {
-            let app = app.clone();
-            blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
-                crate::jav_scraper::get_scrape_whitelist(&conn)
-                    .map_err(|e| format!("获取白名单失败：{e}"))
-            }).await
-        }
-        "set_scrape_whitelist" => {
-            let paths = payload.get("paths")
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>())
-                .unwrap_or_default();
-            let app = app.clone();
-            blocking_result_response(move || {
-                let mut conn = four_domains::open_v2(&app)?;
-                crate::jav_scraper::set_scrape_whitelist(&mut conn, paths)
-                    .map_err(|e| format!("设置白名单失败：{e}"))?;
-                let _ = crate::library_modules::rebuild_module_index_with_conn(&mut conn, "movies");
-                Ok(())
             }).await
         }
         "get_album_details" => {
             let dir_path = payload.get("dirPath").and_then(Value::as_str).unwrap_or("").to_owned();
             let app = app.clone();
             blocking_result_response(move || {
-                let conn = four_domains::open_v2(&app)?;
+                let conn = library_db::open(&app)?;
                 crate::album_bundler::get_album_details(&conn, &dir_path)
                     .map_err(|e| format!("获取画册详情失败：{e}"))
             }).await
-        }
-        "list_domain_meta" => {
-            let app = app.clone();
-            blocking_result_response(move || four_domains::metadata(&app)).await
-        }
-        "create_pending_project" => {
-            let name = payload.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
-            let asset_ids = payload.get("assetIds").and_then(Value::as_array).map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
-            result_response(four_domains::create_pending_project(app.clone(), app.state::<MediaLibraryState>(), name, asset_ids).await)
-        }
-        "list_move_conflicts" => {
-            let app = app.clone();
-            blocking_result_response(move || four_domains::conflicts(&app)).await
         }
         "get_library_status" => result_response(
             media_library::get_library_status(app.clone(), app.state::<MediaLibraryState>()).await,
@@ -2915,18 +2789,10 @@ async fn dispatch_command(
                 Ok(value) => value,
                 Err(error) => return error,
             };
-            let v2 = four_domains::compat_remote_children(
-                app.clone(),
-                app.state::<MediaLibraryState>(),
-                &args.root_id,
-                &args.path,
-                args.refresh.unwrap_or(false),
-                args.sort.as_deref().unwrap_or("name"),
-            )
-            .await;
-            // A failed provider refresh must remain visible to the caller; returning
-            // V1 data here makes an unsuccessful refresh look like success.
-            result_response(v2)
+            result_response(media_library::list_remote_children(
+                app.clone(), app.state::<MediaLibraryState>(), args.path, args.cursor,
+                args.refresh, args.sort,
+            ).await)
         }
         "search_remote_files" => {
             let args: SearchRemoteRequest = match parse_args(&payload) {
@@ -2937,7 +2803,6 @@ async fn dispatch_command(
                 media_library::search_remote_files(
                     app.clone(),
                     app.state::<MediaLibraryState>(),
-                    args.root_id,
                     args.parent_path,
                     args.keywords,
                     args.cursor,
@@ -2945,41 +2810,13 @@ async fn dispatch_command(
                 .await,
             )
         }
-        "list_library_roots" => {
-            let app = app.clone();
-            blocking_result_response(move || media_library::list_library_roots(app)).await
-        }
-        "add_library_root" => {
-            let args: RootRequest = match parse_args(&payload) {
-                Ok(value) => value,
-                Err(error) => return error,
-            };
-            result_response(
-                media_library::add_library_root(
-                    app.clone(),
-                    app.state::<MediaLibraryState>(),
-                    args.kind,
-                    args.remote_path,
-                )
-                .await,
-            )
-        }
-        "remove_library_root" => {
-            let args: RootIdRequest = match parse_args(&payload) {
-                Ok(value) => value,
-                Err(error) => return error,
-            };
-            let app = app.clone();
-            blocking_result_response(move || media_library::remove_library_root(app, args.root_id))
-                .await
-        }
         "scan_library" => {
             let args: ScanLibraryRequest = parse_args(&payload).unwrap_or_default();
             result_response(
                 media_library::scan_library(
                     app.clone(),
                     app.state::<MediaLibraryState>(),
-                    args.root_id,
+                    args.module_id,
                     args.folder_path,
                 )
                 .await,
@@ -2990,7 +2827,7 @@ async fn dispatch_command(
             result_response(media_library::start_scan(
                 app.clone(),
                 app.state::<MediaLibraryState>(),
-                args.root_id,
+                args.module_id,
                 args.folder_path,
             ))
         }
@@ -3110,7 +2947,7 @@ async fn dispatch_command(
                     args.query,
                     args.author_id,
                     args.collection_id,
-                    args.category_id,
+                    args.module_id,
                     args.limit,
                     args.offset,
                     args.parent_path,
@@ -3152,17 +2989,6 @@ async fn dispatch_command(
             })
             .await
         }
-        "list_library_categories" => {
-            let args: CategoriesRequest = match parse_args(&payload) {
-                Ok(value) => value,
-                Err(error) => return error,
-            };
-            let app = app.clone();
-            blocking_result_response(move || {
-                media_library::list_library_categories(app, args.filter, args.parent_id)
-            })
-            .await
-        }
         "list_library_authors" => {
             let args: AuthorsRequest = match parse_args(&payload) {
                 Ok(value) => value,
@@ -3170,39 +2996,7 @@ async fn dispatch_command(
             };
             let app = app.clone();
             blocking_result_response(move || {
-                media_library::list_library_authors(app, args.category_id, args.filter, args.author_id)
-            })
-            .await
-        }
-        "list_library_collections" => {
-            let args: CollectionsRequest = match parse_args(&payload) {
-                Ok(value) => value,
-                Err(error) => return error,
-            };
-            let app = app.clone();
-            blocking_result_response(move || {
-                media_library::list_library_collections(
-                    app,
-                    args.author_id,
-                    args.parent_id,
-                    args.category_id,
-                )
-            })
-            .await
-        }
-        "assign_asset_metadata" => {
-            let args: MetadataRequest = match parse_args(&payload) {
-                Ok(value) => value,
-                Err(error) => return error,
-            };
-            let app = app.clone();
-            blocking_result_response(move || {
-                media_library::assign_asset_metadata(
-                    app,
-                    args.asset_id,
-                    args.author_name,
-                    args.collection_name,
-                )
+                media_library::list_library_authors(app, args.module_id, args.filter, args.author_id)
             })
             .await
         }
@@ -3360,17 +3154,6 @@ async fn dispatch_command(
             None => return error_response("缺少 assetId 参数"),
         };
         result_response(media_library::find_asset_subtitles(app.clone(), app.state::<MediaLibraryState>(), asset_id).await)
-    }    "get_directory_config" => {
-        let app = app.clone();
-        blocking_result_response(move || media_library::get_directory_config(app)).await
-    }
-    "save_directory_config" => {
-        let args: media_library::DirectoryConfig = match parse_args(&payload) {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        let app = app.clone();
-        blocking_result_response(move || media_library::save_directory_config(app, args)).await
     }
     "list_source_directories" => {
         let path: String = match payload.get("path").and_then(Value::as_str) {
@@ -3396,7 +3179,8 @@ async fn dispatch_command(
             None => return error_response("缺少 alistPath 参数"),
         };
         result_response(media_library::validate_alist_mapping(app.clone(), app.state::<MediaLibraryState>(), cd2_path, alist_path).await)
-    }    "get_curator_config" => {
+        }
+        "get_curator_config" => {
             let app = app.clone();
             blocking_result_response(move || media_library::get_curator_config(app)).await
         }
@@ -3470,6 +3254,14 @@ async fn dispatch_command(
                 .await,
             ))
         }
+        "curate_delete_file" => {
+            let Some(path) = payload.get("filePath").and_then(Value::as_str) else {
+                return error_response("缺少 filePath 参数");
+            };
+            result_response(media_library::curate_delete_file(
+                app.clone(), app.state::<MediaLibraryState>(), path.to_owned(),
+            ).await)
+        }
         "delete_empty_pending_batch" => {
             let batch_path: String = match payload.get("batchPath").and_then(Value::as_str) {
                 Some(value) => value.to_owned(),
@@ -3497,14 +3289,6 @@ async fn dispatch_command(
                 )
                 .await,
             )
-        }
-        "purge_pending_assets" => {
-            let pending_path: String = match payload.get("pendingPath").and_then(Value::as_str) {
-                Some(value) => value.to_owned(),
-                None => return error_response("缺少 pendingPath 参数"),
-            };
-            let app = app.clone();
-            blocking_result_response(move || media_library::purge_pending_assets(app, pending_path)).await
         }
         "set_author_avatar" => {
             let author_id: String = match payload.get("authorId").and_then(Value::as_str) {
@@ -3617,7 +3401,7 @@ async fn dispatch_command(
                 Err(error) => return error,
             };
             result_response(rewrite_media_url(
-                four_domains::compat_media_source(
+                media_library::open_media_source(
                     app.clone(),
                     app.state::<MediaLibraryState>(),
                     args.asset_id,
@@ -3742,6 +3526,7 @@ async fn dispatch_command(
             #[derive(Deserialize, Default)]
             #[serde(rename_all = "camelCase")]
             struct SetDirCoverRequest {
+                #[serde(alias = "moduleId")]
                 root_id: String,
                 remote_path: String,
                 cover_asset_id: String,
@@ -3761,6 +3546,7 @@ async fn dispatch_command(
             #[derive(Deserialize, Default)]
             #[serde(rename_all = "camelCase")]
             struct UploadCoverRequest {
+                #[serde(alias = "moduleId")]
                 root_id: Option<String>,
                 target_type: String,
                 target_id_or_path: String,
@@ -4321,7 +4107,7 @@ async fn serve_movie_subtitle(
 ) -> Response {
     let app = context.app.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<Option<(String, String)>, String> {
-        let conn = four_domains::open_v2(&app)?;
+        let conn = library_db::open(&app)?;
         crate::jav_scraper::get_movie_subtitle_content(&conn, &id)
             .map_err(|e| format!("读取字幕失败：{e}"))
     })

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{four_domains, AppHandle};
+use crate::{library_db, AppHandle};
 
 const DEFAULT_JM_API_DOMAINS: &[&str] = &[
     "www.cdnhjk.net",
@@ -501,8 +501,6 @@ fn resolve_default_save_dirs(app: &AppHandle, conn: &Connection) -> (String, Str
     } else if let Ok(off_cfg) = crate::offline_download::get_offline_download_config(app) {
         let candidate = if !off_cfg.gallery_dir.trim().is_empty() {
             off_cfg.gallery_dir
-        } else if !off_cfg.gallery_pending_dir.trim().is_empty() {
-            off_cfg.gallery_pending_dir
         } else {
             "/115open/图集".to_string()
         };
@@ -556,8 +554,7 @@ fn load_stored_config(conn: &Connection) -> StoredOnlineConfig {
 }
 
 pub fn get_online_comic_config(app: &AppHandle) -> Result<OnlineComicConfigView, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_config_schema(&conn)?;
     let cfg = load_stored_config(&conn);
     let (comic_save_dir, gallery_save_dir) = resolve_default_save_dirs(app, &conn);
@@ -578,8 +575,7 @@ pub fn get_online_comic_config(app: &AppHandle) -> Result<OnlineComicConfigView,
 }
 
 pub fn save_online_comic_config(app: &AppHandle, req: SaveOnlineComicConfigRequest) -> Result<OnlineComicConfigView, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_config_schema(&conn)?;
 
     if let Some(domains) = req.jm_domains {
@@ -1435,8 +1431,7 @@ fn get_pica_chapter_pages(conn: &Connection, cfg: &mut StoredOnlineConfig, comic
 // ============================================================================
 
 pub fn list_online_comic_categories(app: &AppHandle, source: &str) -> Result<Vec<String>, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_config_schema(&conn)?;
     let mut cfg = load_stored_config(&conn);
 
@@ -1487,8 +1482,7 @@ pub fn toggle_online_comic_favorite(app: &AppHandle, source: &str, comic_id: &st
     if source != "pica" {
         return Err("当前仅哔咔漫画支持账号同步收藏".to_string());
     }
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_config_schema(&conn)?;
     let mut cfg = load_stored_config(&conn);
     let token = ensure_pica_token(&conn, &mut cfg)?;
@@ -1512,8 +1506,7 @@ pub fn browse_online_comics(
     sort: Option<String>,
     page: Option<i64>,
 ) -> Result<OnlineComicPageResult, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_config_schema(&conn)?;
     let mut cfg = load_stored_config(&conn);
     match source {
@@ -1523,8 +1516,7 @@ pub fn browse_online_comics(
 }
 
 pub fn get_online_comic_detail(app: &AppHandle, source: &str, comic_id: &str) -> Result<OnlineComicDetail, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_config_schema(&conn)?;
     let mut cfg = load_stored_config(&conn);
     let mut detail = match source {
@@ -1541,8 +1533,7 @@ pub fn get_online_comic_chapter_pages(
     comic_id: &str,
     chapter_id: &str,
 ) -> Result<OnlineChapterPagesResult, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_config_schema(&conn)?;
     let mut cfg = load_stored_config(&conn);
     match source {
@@ -1644,7 +1635,7 @@ pub async fn fetch_online_comic_image(
 ) -> Result<(Vec<u8>, String), String> {
     let source = params.get("source").map(String::as_str).unwrap_or("");
     let cfg = {
-        let conn = four_domains::open_v2(app)?;
+        let conn = library_db::open(app)?;
         let _ = ensure_config_schema(&conn);
         load_stored_config(&conn)
     };
@@ -2010,7 +2001,7 @@ fn upsert_cbz_task_db_conn(conn: &Connection, task: &CbzPackageTask) -> Result<(
 }
 
 fn upsert_cbz_task_db(app: &AppHandle, task: &CbzPackageTask) {
-    if let Ok(conn) = four_domains::open_v2(app) {
+    if let Ok(conn) = library_db::open(app) {
         let _ = ensure_config_schema(&conn);
         let _ = upsert_cbz_task_db_conn(&conn, task);
     }
@@ -2128,8 +2119,7 @@ pub fn get_online_comic_cbz_status(app: &AppHandle, task_id: &str) -> Result<Cbz
             return Ok(t.clone());
         }
     }
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_config_schema(&conn)?;
     conn.query_row(
         "SELECT task_id, source, comic_id, chapter_id, chapter_name, author, cover_url,
@@ -2161,8 +2151,7 @@ pub fn start_online_comic_cbz(
     if comic_id.trim().is_empty() || chapter_id.trim().is_empty() {
         return Err("缺少漫画或章节 ID".to_string());
     }
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_config_schema(&conn)?;
 
     let normalized_kind = if !upload_to_cloud {
@@ -2474,8 +2463,7 @@ pub fn list_online_comic_downloads(
     app: &AppHandle,
     limit: Option<usize>,
 ) -> Result<Vec<CbzPackageTask>, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_config_schema(&conn)?;
     let lim = limit.unwrap_or(100).clamp(1, 500) as i64;
 
@@ -2547,8 +2535,7 @@ pub fn list_online_comic_downloads(
 pub fn list_downloaded_online_comics(
     app: &AppHandle,
 ) -> Result<DownloadedOnlineComicsSummary, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_config_schema(&conn)?;
 
     let mut comic_set = std::collections::HashSet::new();
@@ -2621,7 +2608,7 @@ pub fn retry_online_comic_download(app: &AppHandle, task_id: &str) -> Result<Cbz
         Some(&old.save_kind),
         old.cover_url.as_deref(),
     )?;
-    if let Ok(conn) = four_domains::open_v2(app) {
+    if let Ok(conn) = library_db::open(app) {
         let _ = conn.execute(
             "UPDATE online_comic_downloads SET hidden_in_queue = 1 WHERE task_id = ?1",
             params![task_id],
@@ -2654,7 +2641,7 @@ fn auto_sync_gen_map() -> &'static Mutex<HashMap<String, u64>> {
 
 /// Debounced incremental library scan after online downloads upload to cloud storage.
 fn trigger_auto_sync_after_download(app: &AppHandle, save_kind: &str) {
-    let enabled = four_domains::open_v2(app)
+    let enabled = library_db::open(app)
         .map(|c| {
             get_kv(&c, "auto_sync_after_download")
                 .map(|v| v != "0" && v != "false")
@@ -2715,8 +2702,7 @@ pub fn cancel_online_comic_download(
     app: &AppHandle,
     task_id: &str,
 ) -> Result<serde_json::Value, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_config_schema(&conn)?;
 
     let live_status = cbz_tasks_store()
@@ -2757,8 +2743,7 @@ pub fn delete_online_comic_download(
     app: &AppHandle,
     task_id: &str,
 ) -> Result<serde_json::Value, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_config_schema(&conn)?;
 
     let live_status = cbz_tasks_store()
@@ -2803,8 +2788,7 @@ pub fn clear_finished_online_comic_downloads(
     app: &AppHandle,
     include_errors: bool,
 ) -> Result<serde_json::Value, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_config_schema(&conn)?;
 
     conn.execute(
@@ -2881,8 +2865,7 @@ mod tests {
     #[test]
     fn clearing_finished_queue_preserves_downloaded_state() {
         let (app, dir) = temp_app("queue_done");
-        four_domains::ensure_v2(&app).unwrap();
-        let conn = four_domains::open_v2(&app).unwrap();
+        let conn = library_db::open(&app).unwrap();
         ensure_config_schema(&conn).unwrap();
 
         let done_task = CbzPackageTask {
@@ -2951,7 +2934,7 @@ mod tests {
         assert!(summary.chapter_keys.contains(&"jm:123456:123456".to_string()));
         assert!(!summary.comic_keys.contains(&"pica:p999".to_string()));
 
-        let conn2 = four_domains::open_v2(&app).unwrap();
+        let conn2 = library_db::open(&app).unwrap();
         let mut detail = OnlineComicDetail {
             source: "jm".into(),
             id: "123456".into(),

@@ -34,8 +34,8 @@ enum OfflineCategoryOption: String, CaseIterable, Identifiable {
         case .movie: return "自动落入 _movie 并按影视番号清洗"
         case .comic: return "自动落入 _comic 并整理漫画压缩包"
         case .gallery: return "自动落入 _gallery 并整理写真图集"
-        case .creator: return "自动落入创作者待整理目录"
-        case .collection: return "自动落入合集待整理目录"
+        case .creator: return "清洗后归档到创作者目录"
+        case .collection: return "清洗后归档到合集目录"
         }
     }
 }

@@ -7,26 +7,17 @@ extension PMLAPIClient {
         try await command("get_library_status")
     }
 
-    func libraryRoots() async throws -> [LibraryRoot] {
-        try await command("list_library_roots")
+    func moduleDirectories() async throws -> [LibraryRoot] {
+        try await listLibraryModules().filter(\.enabled).flatMap(\.directories)
     }
 
-    func addLibraryRoot(kind: String, remotePath: String) async throws {
-        try await perform("add_library_root", arguments: ["kind": kind, "remotePath": remotePath])
-    }
-
-    func removeLibraryRoot(rootId: String) async throws {
-        try await perform("remove_library_root", arguments: ["rootId": rootId])
-    }
-
-    func remoteChildren(
-        rootId: String,
+    func listRemoteChildren(
         path: String,
         cursor: String? = nil,
         refresh: Bool = false,
         sort: String = "name"
     ) async throws -> RemoteBrowserPage {
-        var arguments: [String: Any] = ["rootId": rootId, "path": path, "sort": sort]
+        var arguments: [String: Any] = ["path": path, "sort": sort]
         if let cursor { arguments["cursor"] = cursor }
         if refresh { arguments["refresh"] = true }
         return try await command("list_remote_children", arguments: arguments)
@@ -56,9 +47,22 @@ extension PMLAPIClient {
         try await command("restore_alist_connection")
     }
 
-    func scanLibrary(rootId: String? = nil) async throws {
+    func allRemoteChildren(path: String, refresh: Bool) async throws -> [RemoteBrowserEntry] {
+        var entries: [RemoteBrowserEntry] = []
+        var cursor: String?
+        repeat {
+            try Task.checkCancellation()
+            let page = try await listRemoteChildren(path: path, cursor: cursor, refresh: refresh && cursor == nil)
+            entries.append(contentsOf: page.items)
+            cursor = page.nextCursor
+        } while cursor != nil
+        return entries
+    }
+
+    func scanLibrary(moduleId: String? = nil, folderPath: String? = nil) async throws {
         var arguments: [String: Any] = [:]
-        if let rootId { arguments["rootId"] = rootId }
+        if let moduleId { arguments["moduleId"] = moduleId }
+        if let folderPath { arguments["folderPath"] = folderPath }
         try await perform("scan_library", arguments: arguments)
     }
 

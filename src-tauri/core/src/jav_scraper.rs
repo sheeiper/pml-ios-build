@@ -68,11 +68,6 @@ pub fn ensure_scraper_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             error TEXT NOT NULL,
             updated_at INTEGER NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS scrape_whitelist (
-            path TEXT PRIMARY KEY,
-            enabled INTEGER NOT NULL DEFAULT 1,
-            created_at INTEGER NOT NULL
-        );
         CREATE TABLE IF NOT EXISTS scrape_ignored_assets (
             asset_id TEXT PRIMARY KEY,
             created_at INTEGER NOT NULL
@@ -3354,7 +3349,7 @@ pub struct RemoteSyncReport {
 /// and unrecognized whitelisted videos, so targeted remote refresh finishes in ~1 second.
 pub fn issue_and_unrecognized_parent_dirs(conn: &Connection) -> Result<Vec<String>, rusqlite::Error> {
     ensure_scraper_schema(conn)?;
-    let whitelist = get_scrape_whitelist(conn)?;
+    let whitelist = movie_module_paths(conn)?;
     if whitelist.is_empty() {
         return Ok(Vec::new());
     }
@@ -3546,7 +3541,7 @@ fn classify_scrape_error(number: &str, error: &str) -> (&'static str, bool) {
 
 pub fn list_scrape_issues(conn: &Connection, kind: &str, query: &str, limit: u32, offset: u32) -> Result<ScrapeIssuePage, rusqlite::Error> {
     ensure_scraper_schema(conn)?;
-    let whitelist = get_scrape_whitelist(conn)?;
+    let whitelist = movie_module_paths(conn)?;
     let mut files_by_number = std::collections::HashMap::<String, Vec<UnrecognizedVideo>>::new();
     if let Ok(mut asset_stmt) = conn.prepare("SELECT id, file_name, remote_path FROM assets WHERE missing = 0 AND media_type = 'video' ORDER BY file_name COLLATE NOCASE ASC, id ASC") {
         if let Ok(asset_rows) = asset_stmt.query_map([], |r| Ok(UnrecognizedVideo { id: r.get(0)?, file_name: r.get(1)?, remote_path: r.get(2)? })) {
@@ -3614,7 +3609,7 @@ pub fn is_ad_or_promo_asset(file_name: &str, _remote_path: &str, size_bytes: i64
 /// whose filename extractor cannot establish one unambiguous identity.
 pub fn list_unrecognized_videos(conn: &Connection, limit: u32, offset: u32) -> Result<UnrecognizedVideoPage, rusqlite::Error> {
     ensure_scraper_schema(conn)?;
-    let whitelist = get_scrape_whitelist(conn)?;
+    let whitelist = movie_module_paths(conn)?;
     let mut stmt = conn.prepare(
         "SELECT id, file_name, remote_path, size_bytes FROM assets
          WHERE missing = 0 AND media_type = 'video'
@@ -3812,42 +3807,15 @@ pub fn get_related_movies_grouped(conn: &Connection, number: &str, limit_per_gro
 }
 
 /// Whitelist management
-pub fn get_scrape_whitelist(conn: &Connection) -> Result<Vec<String>, rusqlite::Error> {
-    ensure_scraper_schema(conn)?;
-    let mut stmt = conn.prepare("SELECT path FROM scrape_whitelist WHERE enabled = 1 ORDER BY path ASC")?;
-    let rows = stmt.query_map([], |row| row.get(0))?;
-    let mut list = Vec::new();
-    for r in rows.flatten() {
-        list.push(r);
-    }
-    Ok(list)
+pub(crate) fn movie_module_paths(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    Ok(crate::library_modules::module_paths(conn, true)?.into_iter()
+        .filter(|module| module.kind == "movies").flat_map(|module| module.paths).collect())
 }
 
-pub fn set_scrape_whitelist(conn: &mut Connection, paths: Vec<String>) -> Result<(), rusqlite::Error> {
-    ensure_scraper_schema(conn)?;
-    let tx = conn.transaction()?;
-    tx.execute("DELETE FROM scrape_whitelist", [])?;
-    let now = chrono::Utc::now().timestamp();
-    let mut clean_list = Vec::new();
-    for p in paths {
-        let clean = normalize_scrape_path(&p);
-        if !clean.is_empty() && !clean_list.contains(&clean) {
-            tx.execute(
-                "INSERT OR IGNORE INTO scrape_whitelist (path, enabled, created_at) VALUES (?1, 1, ?2)",
-                params![clean, now],
-            )?;
-            clean_list.push(clean);
-        }
-    }
-    if !clean_list.is_empty() {
-        let first = &clean_list[0];
-        let extra_json = serde_json::to_string(&clean_list[1..]).unwrap_or_else(|_| "[]".to_string());
-        let _ = tx.execute(
-            "UPDATE library_modules SET remote_path = ?1, extra_paths_json = ?2, updated_at = ?3 WHERE kind = 'movies'",
-            params![first, extra_json, now],
-        );
-    }
-    tx.commit()?;
+#[cfg(test)]
+fn set_movie_module_paths(conn: &Connection, paths: Vec<String>) -> rusqlite::Result<()> {
+    conn.execute("UPDATE library_modules SET remote_path=?1,extra_paths_json=?2 WHERE id='movies'",
+        params![paths[0],serde_json::to_string(&paths[1..]).unwrap()])?;
     Ok(())
 }
 
@@ -3868,11 +3836,11 @@ fn path_under(path: &str, prefix: &str) -> bool {
 }
 
 pub fn is_path_whitelisted(conn: &Connection, path: &str) -> bool {
-    get_scrape_whitelist(conn).map(|paths| paths.iter().any(|p| path_under(path, p))).unwrap_or(false)
+    movie_module_paths(conn).map(|paths| paths.iter().any(|p| path_under(path, p))).unwrap_or(false)
 }
 
 fn whitelisted_number_assets(conn: &Connection) -> Result<(usize, std::collections::BTreeMap<String, Vec<String>>), rusqlite::Error> {
-    let whitelist = get_scrape_whitelist(conn)?;
+    let whitelist = movie_module_paths(conn)?;
     if whitelist.is_empty() {
         return Ok((0, std::collections::BTreeMap::new()));
     }
@@ -3975,13 +3943,13 @@ pub struct MovieExtractSummary {
 
 pub fn snapshot_whitelisted_videos(conn: &Connection) -> Result<std::collections::HashMap<String, (String, String)>, rusqlite::Error> {
     ensure_scraper_schema(conn)?;
-    let whitelist = get_scrape_whitelist(conn)?;
+    let whitelist = movie_module_paths(conn)?;
     let mut map = std::collections::HashMap::new();
     let mut stmt = conn.prepare("SELECT id, file_name, remote_path FROM assets WHERE missing = 0 AND media_type = 'video'")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
     for row in rows.flatten() {
         let (id, fname, rpath) = row;
-        if whitelist.is_empty() || whitelist.iter().any(|w| path_under(&rpath, w)) {
+        if whitelist.iter().any(|w| path_under(&rpath, w)) {
             map.insert(id, (fname, rpath));
         }
     }
@@ -4145,7 +4113,7 @@ pub fn get_latest_movie_sync_diff(conn: &Connection) -> Result<MovieSyncDiffSumm
 
 pub fn extract_movie_numbers_summary(conn: &Connection, scope: &str) -> Result<MovieExtractSummary, rusqlite::Error> {
     ensure_scraper_schema(conn)?;
-    let whitelist = get_scrape_whitelist(conn)?;
+    let whitelist = movie_module_paths(conn)?;
     let mut ignored = std::collections::HashSet::<String>::new();
     if let Ok(mut stmt) = conn.prepare("SELECT asset_id FROM scrape_ignored_assets") {
         if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
@@ -4180,7 +4148,7 @@ pub fn extract_movie_numbers_summary(conn: &Connection, scope: &str) -> Result<M
         let mut stmt = conn.prepare("SELECT id, file_name, remote_path, COALESCE(size_bytes, 0) FROM assets WHERE missing = 0 AND media_type = 'video'")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))?;
         for (id, fname, rpath, sz) in rows.flatten() {
-            if whitelist.is_empty() || whitelist.iter().any(|w| rpath.starts_with(w)) {
+            if whitelist.iter().any(|w| path_under(&rpath,w)) {
                 target_videos.push((id, fname, rpath, sz));
             }
         }
@@ -4460,7 +4428,7 @@ fn start_batch_scrape_with_mode(db_path: String, mode: BatchScrapeMode) -> Resul
     pause_batch_flag().store(false, Ordering::SeqCst);
 
     tokio::spawn(async move {
-        let conn = match Connection::open(&db_path) {
+        let conn = match crate::library_db::open_path(std::path::Path::new(&db_path)) {
             Ok(c) => c,
             Err(e) => {
                 if let Ok(mut g) = batch_progress_cell().lock() {
@@ -4479,7 +4447,7 @@ fn start_batch_scrape_with_mode(db_path: String, mode: BatchScrapeMode) -> Resul
             return;
         }
 
-        let whitelist = match get_scrape_whitelist(&conn) {
+        let whitelist = match movie_module_paths(&conn) {
             Ok(w) => w,
             Err(e) => {
                 if let Ok(mut g) = batch_progress_cell().lock() {
@@ -4736,6 +4704,7 @@ mod tests {
     fn database() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE assets(id TEXT PRIMARY KEY, file_name TEXT, remote_path TEXT, missing INTEGER, media_type TEXT, size_bytes INTEGER DEFAULT 0);").unwrap();
+        conn.execute_batch("CREATE TABLE library_modules(id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, remote_path TEXT NOT NULL, extra_paths_json TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, sort_order INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0); INSERT INTO library_modules(id,kind,name,remote_path) VALUES('movies','movies','Movies','/media');").unwrap();
         ensure_scraper_schema(&conn).unwrap();
         conn
     }
@@ -4894,7 +4863,7 @@ mod tests {
     #[test]
     fn overlapping_whitelists_and_wildcards_do_not_duplicate_or_escape() {
         let mut conn = database();
-        set_scrape_whitelist(&mut conn, vec!["/media/a_1".into(), "/media/a_1/sub".into()]).unwrap();
+        set_movie_module_paths(&mut conn, vec!["/media/a_1".into(), "/media/a_1/sub".into()]).unwrap();
         for (id, name, path) in [
             ("part1", "SSIS-123.mp4", "/media/a_1/sub/SSIS-123.mp4"),
             ("part2", "SSIS-123-CD2.mkv", "/media/a_1/SSIS-123-CD2.mkv"),
@@ -4951,7 +4920,7 @@ mod tests {
     #[test]
     fn unrecognized_videos_honor_whitelist_and_current_video_boundary() {
         let mut conn = database();
-        set_scrape_whitelist(&mut conn, vec!["/media".into()]).unwrap();
+        set_movie_module_paths(&mut conn, vec!["/media".into()]).unwrap();
         for (id, name, path, missing, media) in [("a", "holiday.mp4", "/media/holiday.mp4", 0, "video"), ("b", "SSIS-123.mp4", "/media/ok.mp4", 0, "video"), ("c", "unknown.mp4", "/outside/unknown.mp4", 0, "video"), ("d", "gone.mp4", "/media/gone.mp4", 1, "video"), ("e", "doc.bin", "/media/doc.bin", 0, "image")] {
             conn.execute("INSERT INTO assets(id, file_name, remote_path, missing, media_type, size_bytes) VALUES (?1,?2,?3,?4,?5,100000000)", params![id,name,path,missing,media]).unwrap();
         }
@@ -5001,7 +4970,7 @@ mod tests {
     #[test]
     fn snapshot_whitelisted_videos_honors_path_boundary() {
         let mut conn = database();
-        set_scrape_whitelist(&mut conn, vec!["/media".into()]).unwrap();
+        set_movie_module_paths(&mut conn, vec!["/media".into()]).unwrap();
         for (id, name, path) in [
             ("inside", "SSIS-001.mp4", "/media/sub/SSIS-001.mp4"),
             ("sibling", "SSIS-002.mp4", "/media2/SSIS-002.mp4"),

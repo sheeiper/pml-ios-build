@@ -112,7 +112,7 @@ struct ImageViewer: View {
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 0) {
                         ForEach(context.entries) { entry in
-                            ZoomableImagePage(url: resolvedURL(for: entry), posterAssetId: entry.assetId)
+                            ZoomableImagePage(url: resolvedURL(for: entry), posterAssetId: entry.indexedAssetId)
                                 .frame(width: geo.size.width, height: geo.size.height)
                                 .id(entry.id)
                                 .task { await load(entry) }
@@ -162,7 +162,7 @@ struct ImageViewer: View {
     }
 
     private var isFavorite: Bool {
-        guard let assetId = currentEntry?.assetId else { return false }
+        guard let assetId = currentEntry?.indexedAssetId else { return false }
         return favorites.contains(assetId)
     }
 
@@ -181,8 +181,7 @@ struct ImageViewer: View {
             }
             return existing
         }
-        guard let assetId = entry.assetId,
-              let source = await model.imageSource(assetId: assetId, remotePath: entry.path) else { return nil }
+        guard let source = await model.imageSource(assetId: entry.indexedAssetId, remotePath: entry.path) else { return nil }
         urls[entry.id] = source.url
         return source.url
     }
@@ -212,7 +211,7 @@ struct ImageViewer: View {
 
     @MainActor
     private func toggleFavorite() async {
-        guard let client = model.apiClient, let assetId = currentEntry?.assetId else { return }
+        guard let client = model.apiClient, let assetId = currentEntry?.indexedAssetId else { return }
         if let nowFavorite = try? await client.toggleFavorite(assetId: assetId) {
             if nowFavorite {
                 favorites.insert(assetId)

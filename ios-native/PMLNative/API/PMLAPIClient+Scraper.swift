@@ -24,14 +24,6 @@ extension PMLAPIClient {
         return try await command("get_related_movies", arguments: ["number": number, "limit": limit], as: [MovieMetadata].self)
     }
 
-    func getScrapeWhitelist() async throws -> [String] {
-        return try await command("get_scrape_whitelist", as: [String].self)
-    }
-
-    func setScrapeWhitelist(paths: [String]) async throws {
-        try await perform("set_scrape_whitelist", arguments: ["paths": paths])
-    }
-
     func getAlbumDetails(dirPath: String) async throws -> AlbumInfo {
         return try await command("get_album_details", arguments: ["dirPath": dirPath], as: AlbumInfo.self)
     }

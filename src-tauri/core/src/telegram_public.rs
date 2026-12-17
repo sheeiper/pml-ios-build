@@ -1,6 +1,6 @@
 //! Public Telegram channel preview.
 //!
-//! This is a separate source from the four-domain library. The server fetches
+//! This is a separate source from the module library. The server fetches
 //! `https://t.me/s/<username>` HTML, stores only the channel the user added,
 //! and returns post text plus CDN URLs. It does not log in, does not use
 //! TDLib, and does not proxy media bytes.
@@ -16,7 +16,7 @@ use tokio::sync::RwLock;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use crate::{four_domains, AppHandle};
+use crate::{library_db, AppHandle};
 
 static FEED_CACHE: LazyLock<RwLock<HashMap<String, (i64, TelegramFeed)>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
@@ -250,8 +250,7 @@ pub async fn resolve_media(
 }
 
 fn open(app: &AppHandle) -> Result<Connection, String> {
-    four_domains::ensure_v2(app)?;
-    let connection = four_domains::open_v2(app)?;
+    let connection = library_db::open(app)?;
     ensure_schema(&connection)?;
     Ok(connection)
 }

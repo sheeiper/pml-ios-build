@@ -11,7 +11,6 @@ private struct FolderVideoTarget: Identifiable {
 }
 
 struct PendingFolderPreviewSheet: View {
-    let rootId: String
     let folderPath: String
     let folderName: String
 
@@ -39,8 +38,7 @@ struct PendingFolderPreviewSheet: View {
     @State private var actionBusy = false
     @State private var toastMessage: String?
 
-    init(rootId: String, folderPath: String, folderName: String) {
-        self.rootId = rootId
+    init(folderPath: String, folderName: String) {
         self.folderPath = folderPath
         self.folderName = folderName
         _currentPath = State(initialValue: folderPath)
@@ -192,7 +190,7 @@ struct PendingFolderPreviewSheet: View {
                                         ZStack {
                                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                                 .fill(Color(.secondarySystemFill))
-                                            if let thumbId = entry.assetId ?? entry.coverAssetId {
+                                            if let thumbId = entry.previewAssetId {
                                                 AssetThumbnailView(assetId: thumbId, contentMode: .fill) {
                                                     Image(systemName: entry.symbol)
                                                         .foregroundStyle(.tint)
@@ -460,11 +458,8 @@ struct PendingFolderPreviewSheet: View {
         errorText = ""
         defer { loading = false }
         do {
-            var page = try await client.remoteChildren(rootId: rootId, path: path, refresh: forceRefresh)
-            if !forceRefresh && page.items.isEmpty {
-                page = try await client.remoteChildren(rootId: rootId, path: path, refresh: true)
-            }
-            entries = page.items.filter {
+            let children = try await client.allRemoteChildren(path: path, refresh: forceRefresh)
+            entries = children.filter {
                 !$0.name.hasPrefix(".") && !$0.name.hasPrefix("@") && $0.name != "desktop.ini" && $0.name != "Thumbs.db"
             }
             .sorted { a, b in
@@ -484,7 +479,7 @@ struct PendingFolderPreviewSheet: View {
         }
         if entry.isVideo {
             Task {
-                if let source = await model.playbackSource(assetId: entry.assetId, remotePath: entry.path) {
+                if let source = await model.playbackSource(assetId: entry.indexedAssetId, remotePath: entry.path) {
                     activeVideo = FolderVideoTarget(url: source.url, title: entry.name, fallbackURL: source.fallbackURL)
                 }
             }
@@ -498,29 +493,26 @@ struct PendingFolderPreviewSheet: View {
     }
 }
 
-// MARK: - 2. 高级分类与作者级联选择 Sheet（对齐 Web CurateDialog）
+// MARK: - 2. 选择模块目标目录与作者
 
 struct PendingAdvancedPickerResult {
-    let targetVaultPath: String
+    let targetDirectory: String
     let author: String?
     let categoryPath: String?
     let categoryName: String?
-    let newCategoryCreated: VaultCategoryNode?
+    let newCategoryCreated: ModuleDestination?
     let updatedAliases: (authorId: String, aliases: [String])?
 }
 
 struct PendingAdvancedPickerSheet: View {
     let item: PendingCurationItem
-    let vaultRoot: String
-    let categoryTree: [VaultCategoryNode]
-    let authors: [VaultAuthorEntry]
+    let destinations: [ModuleDestination]
+    let authors: [ModuleAuthorEntry]
     let onConfirm: (PendingAdvancedPickerResult) -> Void
 
     @Environment(\.dismiss) private var dismiss
 
     @State private var omniQuery = ""
-    @State private var selectedL1: VaultCategoryNode?
-    @State private var selectedL2: VaultCategoryNode?
     @State private var selectedCategoryPath = ""
     @State private var selectedCategoryName = ""
     @State private var directCategoryMode = false
@@ -532,42 +524,39 @@ struct PendingAdvancedPickerSheet: View {
     // 新建分类
     @State private var showCreateCategory = false
     @State private var newCategoryName = ""
-    @State private var createAsChild = true
-    @State private var localCategoryTree: [VaultCategoryNode] = []
-    @State private var createdCategoryNode: VaultCategoryNode?
+    @State private var localDestinations: [ModuleDestination] = []
+    @State private var createdCategoryNode: ModuleDestination?
 
     // 最近常用分类（持久化 UserDefaults）
     @AppStorage("pml.pending.recentCategories") private var recentCategoriesRaw = ""
 
     private var recentCategoryPaths: [String] {
-        recentCategoriesRaw.split(separator: "|").map(String.init).filter { !$0.isEmpty }
+        recentCategoriesRaw.split(separator: "|").map(String.init).filter { path in
+            localDestinations.contains { $0.path == path }
+        }
     }
 
-    private var flatCategories: [VaultCategoryNode] {
-        MediaOrganizer.flattenCategories(localCategoryTree)
-    }
-
-    private var omniMatchedCategories: [VaultCategoryNode] {
+    private var omniMatchedCategories: [ModuleDestination] {
         let q = omniQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return [] }
-        return flatCategories.filter {
+        return localDestinations.filter {
             $0.cleanName.localizedCaseInsensitiveContains(q) || $0.fullDisplayName.localizedCaseInsensitiveContains(q)
         }.prefix(8).map { $0 }
     }
 
-    private var omniMatchedAuthors: [VaultAuthorEntry] {
+    private var omniMatchedAuthors: [ModuleAuthorEntry] {
         let q = omniQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return [] }
         return authors.filter { a in
             a.canonicalName.localizedCaseInsensitiveContains(q) ||
             a.aliases.contains { $0.localizedCaseInsensitiveContains(q) }
         }
-        .sorted { ($0.vaultPath != nil) && ($1.vaultPath == nil) }
+        .sorted { ($0.directoryPath != nil) && ($1.directoryPath == nil) }
         .prefix(8)
         .map { $0 }
     }
 
-    private var authorsInSelectedCategory: [VaultAuthorEntry] {
+    private var authorsInSelectedCategory: [ModuleAuthorEntry] {
         guard !selectedCategoryPath.isEmpty else { return [] }
         let base = authors.filter { $0.categoryPath == selectedCategoryPath }
         let q = authorFilterKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -575,7 +564,7 @@ struct PendingAdvancedPickerSheet: View {
         return base.filter { $0.canonicalName.localizedCaseInsensitiveContains(q) }
     }
 
-    private var matchedExistingAuthor: VaultAuthorEntry? {
+    private var matchedExistingAuthor: ModuleAuthorEntry? {
         let clean = authorNameInput.trimmingCharacters(in: CharacterSet(charactersIn: "【】[] "))
         guard !clean.isEmpty else { return nil }
         return authors.first { $0.canonicalName.lowercased() == clean.lowercased() }
@@ -587,16 +576,14 @@ struct PendingAdvancedPickerSheet: View {
             return catPath.isEmpty ? nil : catPath
         }
         let authorClean = authorNameInput.trimmingCharacters(in: CharacterSet(charactersIn: "【】[] "))
-        if authorClean.isEmpty {
-            return nil
-        }
+        guard PendingV2Context.isComponent(authorClean) else { return nil }
         if !catPath.isEmpty {
             return "\(catPath)/【\(authorClean)】"
         }
-        if let existing = matchedExistingAuthor, let vp = existing.vaultPath, !vp.isEmpty {
+        if let existing = matchedExistingAuthor, let vp = existing.directoryPath, !vp.isEmpty {
             return vp
         }
-        return vaultRoot.isEmpty ? nil : "\(vaultRoot)/【\(authorClean)】"
+        return nil
     }
 
     var body: some View {
@@ -724,7 +711,7 @@ struct PendingAdvancedPickerSheet: View {
                                                 Image(systemName: "person.fill").foregroundStyle(.purple)
                                                 VStack(alignment: .leading, spacing: 2) {
                                                     Text("【\(auth.canonicalName)】").font(.caption.weight(.bold))
-                                                    if let vp = auth.vaultPath {
+                                                    if let vp = auth.directoryPath {
                                                         Text(vp).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                                     }
                                                 }
@@ -783,10 +770,9 @@ struct PendingAdvancedPickerSheet: View {
                         }
                     }
 
-                    // 三级平铺级联分类胶囊 + 新建分类
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("选择目标分类（三级级联）")
+                            Text("选择模块目录")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
                             Button {
@@ -799,12 +785,8 @@ struct PendingAdvancedPickerSheet: View {
 
                         if showCreateCategory {
                             VStack(alignment: .leading, spacing: 8) {
-                                TextField("输入新分类名（如：4K经典 / 推特）", text: $newCategoryName)
+                                TextField("输入子目录名称", text: $newCategoryName)
                                     .textFieldStyle(.roundedBorder)
-                                if !selectedCategoryPath.isEmpty {
-                                    Toggle("在已选分类下创建子目录", isOn: $createAsChild)
-                                        .font(.caption)
-                                }
                                 HStack {
                                     Spacer()
                                     Button("取消") { showCreateCategory = false }
@@ -813,36 +795,15 @@ struct PendingAdvancedPickerSheet: View {
                                         .font(.caption.weight(.semibold))
                                         .buttonStyle(.borderedProminent)
                                         .controlSize(.small)
-                                        .disabled(newCategoryName.trimmingCharacters(in: .whitespaces).isEmpty)
+                                        .disabled(selectedCategoryPath.isEmpty || !PendingV2Context.isComponent(newCategoryName.trimmingCharacters(in: .whitespacesAndNewlines)))
                                 }
                             }
                             .padding(10)
                             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
                         }
 
-                        // 一级大类
-                        cascaderRow(title: "一级大类", nodes: localCategoryTree, activeId: selectedL1?.id) { node in
-                            selectedL1 = node
-                            selectedL2 = nil
-                            selectedCategoryPath = node.path
-                            selectedCategoryName = node.fullDisplayName
-                        }
-
-                        // 二级子分类
-                        if let l1 = selectedL1, !l1.children.isEmpty {
-                            cascaderRow(title: "二级子分类", nodes: l1.children, activeId: selectedL2?.id) { node in
-                                selectedL2 = node
-                                selectedCategoryPath = node.path
-                                selectedCategoryName = node.fullDisplayName
-                            }
-                        }
-
-                        // 三级分类
-                        if let l2 = selectedL2, !l2.children.isEmpty {
-                            cascaderRow(title: "三级分类", nodes: l2.children, activeId: flatCategories.first(where: { $0.path == selectedCategoryPath })?.id) { node in
-                                selectedCategoryPath = node.path
-                                selectedCategoryName = node.fullDisplayName
-                            }
+                        destinationRow(title: "可用目录", nodes: localDestinations, activeId: selectedCategoryPath) { node in
+                            applySelectedCategory(node)
                         }
                     }
 
@@ -995,7 +956,7 @@ struct PendingAdvancedPickerSheet: View {
                 }
             }
             .onAppear {
-                localCategoryTree = categoryTree
+                localDestinations = destinations
                 if let matched = item.matchedAuthor, !matched.isEmpty {
                     authorNameInput = matched
                 } else if let firstChip = item.candidateAuthorChips.first, !firstChip.isEmpty {
@@ -1013,11 +974,11 @@ struct PendingAdvancedPickerSheet: View {
         }
     }
 
-    private func cascaderRow(
+    private func destinationRow(
         title: String,
-        nodes: [VaultCategoryNode],
+        nodes: [ModuleDestination],
         activeId: String?,
-        onTap: @escaping (VaultCategoryNode) -> Void
+        onTap: @escaping (ModuleDestination) -> Void
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title)
@@ -1033,13 +994,6 @@ struct PendingAdvancedPickerSheet: View {
                             HStack(spacing: 4) {
                                 Text(node.cleanName)
                                     .font(.caption.weight(isActive ? .bold : .medium))
-                                if !node.children.isEmpty {
-                                    Text("\(node.children.count)")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Color.primary.opacity(0.08), in: Capsule())
-                                }
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
@@ -1054,11 +1008,11 @@ struct PendingAdvancedPickerSheet: View {
         }
     }
 
-    private func applySelectedCategory(_ cat: VaultCategoryNode) {
+    private func applySelectedCategory(_ cat: ModuleDestination) {
         selectCategoryByPath(cat.path)
     }
 
-    private func applySelectedAuthor(_ auth: VaultAuthorEntry) {
+    private func applySelectedAuthor(_ auth: ModuleAuthorEntry) {
         directCategoryMode = false
         authorNameInput = auth.canonicalName
         if let cp = auth.categoryPath, !cp.isEmpty {
@@ -1068,53 +1022,22 @@ struct PendingAdvancedPickerSheet: View {
 
     private func selectCategoryByPath(_ path: String) {
         selectedCategoryPath = path
-        if let hit = flatCategories.first(where: { $0.path == path }) {
+        if let hit = localDestinations.first(where: { $0.path == path }) {
             selectedCategoryName = hit.fullDisplayName
         } else {
             selectedCategoryName = path.split(separator: "/").suffix(2).map { MediaOrganizer.cleanCategoryName(String($0)) }.joined(separator: " / ")
-        }
-        // 同步级联高亮
-        for l1 in localCategoryTree {
-            if l1.path == path {
-                selectedL1 = l1
-                selectedL2 = nil
-                return
-            }
-            for l2 in l1.children {
-                if l2.path == path {
-                    selectedL1 = l1
-                    selectedL2 = l2
-                    return
-                }
-                for l3 in l2.children where l3.path == path {
-                    selectedL1 = l1
-                    selectedL2 = l2
-                    return
-                }
-            }
         }
     }
 
     private func createInlineCategory() {
         let trimmed = newCategoryName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !vaultRoot.isEmpty else { return }
-        let segment = (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) ? trimmed : "{\(trimmed)}"
-        let parentPath = (createAsChild && !selectedCategoryPath.isEmpty) ? selectedCategoryPath : vaultRoot
-        let fullPath = "\(parentPath)/\(segment)"
-        let clean = MediaOrganizer.cleanCategoryName(trimmed)
-        let node = VaultCategoryNode(
-            id: "custom-\(fullPath)",
-            rawName: trimmed,
-            cleanName: clean,
-            fullDisplayName: (createAsChild && !selectedCategoryName.isEmpty) ? "\(selectedCategoryName) / \(clean)" : clean,
-            path: fullPath,
-            parentId: nil,
-            children: []
-        )
-        if !createAsChild || selectedCategoryPath.isEmpty {
-            localCategoryTree.append(node)
-            selectedL1 = node
-            selectedL2 = nil
+        guard PendingV2Context.isComponent(trimmed), !selectedCategoryPath.isEmpty else { return }
+        let fullPath = (selectedCategoryPath == "/" ? "" : selectedCategoryPath) + "/" + trimmed
+        let node = ModuleDestination(cleanName: trimmed,
+                                     fullDisplayName: selectedCategoryName + " / " + trimmed,
+                                     path: fullPath)
+        if !localDestinations.contains(where: { $0.path == fullPath }) {
+            localDestinations.append(node)
         }
         selectedCategoryPath = node.path
         selectedCategoryName = node.fullDisplayName
@@ -1161,7 +1084,7 @@ struct PendingAdvancedPickerSheet: View {
 
         onConfirm(
             PendingAdvancedPickerResult(
-                targetVaultPath: dest,
+                targetDirectory: dest,
                 author: authorClean,
                 categoryPath: selectedCategoryPath.isEmpty ? nil : selectedCategoryPath,
                 categoryName: selectedCategoryName.isEmpty ? nil : selectedCategoryName,
@@ -1369,7 +1292,6 @@ struct PendingFilterWordsSheet: View {
 
 struct PendingInboxPackSheet: View {
     let inboxPath: String
-    let inboxRootId: String?
     let onPacked: () async -> Void
 
     @EnvironmentObject private var model: AppModel
@@ -1465,15 +1387,12 @@ struct PendingInboxPackSheet: View {
     }
 
     private func loadInbox() async {
-        guard let client = model.apiClient, let rootId = inboxRootId, !inboxPath.isEmpty else { return }
+        guard let client = model.apiClient, !inboxPath.isEmpty else { return }
         loading = true
         defer { loading = false }
         do {
-            var page = try await client.remoteChildren(rootId: rootId, path: inboxPath, refresh: false)
-            if page.items.isEmpty {
-                page = try await client.remoteChildren(rootId: rootId, path: inboxPath, refresh: true)
-            }
-            entries = page.items.filter {
+            let children = try await client.allRemoteChildren(path: inboxPath, refresh: true)
+            entries = children.filter {
                 !$0.name.hasPrefix(".") && !$0.name.hasPrefix("@")
             }
             if batchName.isEmpty {

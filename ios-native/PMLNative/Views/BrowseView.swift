@@ -1,12 +1,10 @@
 import SwiftUI
 
-/// 浏览页只展示媒体源里配置好的四个目录。
 struct BrowseView: View {
     @EnvironmentObject private var model: AppModel
-
     @State private var status: LibraryStatus?
-    @State private var roots: [LibraryRoot] = []
-    @State private var config: DirectoryConfigPayload?
+    @State private var modules: [LibraryModuleInfo] = []
+    @State private var curator: CuratorConfig?
     @State private var loading = false
     @State private var checking = false
     @State private var notice = ""
@@ -15,99 +13,50 @@ struct BrowseView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("资料库") {
-                    if let config {
-                        if let path = config.recentPath, let root = root(for: path) {
-                            NavigationLink {
-                                DirectoryView(root: root, path: path)
-                            } label: {
-                                slot("最近添加", path, "clock.arrow.circlepath")
-                            }
-                        }
-                        if let path = config.pendingPath, !path.isEmpty {
-                            NavigationLink {
-                                PendingCurationView()
-                            } label: {
-                                slot("待整理", path, "tray.and.arrow.down")
-                            }
-                        }
-                        if let path = config.vaultPath, let root = root(for: path) {
-                            NavigationLink {
-                                DirectoryView(root: root, path: path)
-                            } label: {
-                                slot("已整理", path, "folder.fill")
-                            }
-                        }
-                        if let path = config.comicsPath, let root = root(for: path) {
-                            NavigationLink {
-                                DirectoryView(root: root, path: path)
-                            } label: {
-                                slot("漫画", path, "book.closed.fill")
-                            }
-                        }
-                        if config.recentPath == nil && config.vaultPath == nil && config.comicsPath == nil {
-                            if roots.isEmpty {
-                                emptyHint
-                            } else {
-                                ForEach(roots) { root in
-                                    NavigationLink {
-                                        DirectoryView(root: root, path: root.remotePath)
-                                    } label: {
-                                        slot(root.remotePath, root.remotePath, "folder")
-                                    }
+                Section("资料库模块") {
+                    if loading && modules.isEmpty {
+                        ProgressView()
+                    } else if modules.isEmpty {
+                        emptyHint
+                    } else {
+                        ForEach(modules) { module in
+                            ForEach(module.allPaths, id: \.self) { path in
+                                NavigationLink {
+                                    DirectoryView(root: LibraryRoot(id: module.id, kind: module.kind, remotePath: path), path: path)
+                                } label: {
+                                    slot(module.name, path, module.symbol)
                                 }
                             }
                         }
-                    } else if loading {
-                        ProgressView()
-                    } else {
-                        emptyHint
                     }
                 }
-
+                if let pendingPath = curator?.pendingPath, !pendingPath.isEmpty {
+                    Section("待收纳整理") {
+                        NavigationLink { PendingCurationView() } label: {
+                            slot("待整理收件箱", pendingPath, "tray.and.arrow.down.fill")
+                        }
+                    }
+                }
                 if !(status?.connected ?? false) {
                     Section {
-                        NavigationLink {
-                            SettingsView()
-                        } label: {
+                        NavigationLink { SettingsView() } label: {
                             Label("去设置连接媒体源", systemImage: "gearshape")
                         }
-                        if let status {
-                            Text(status.message)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                        if let status { Text(status.message).font(.caption).foregroundStyle(.secondary) }
                     }
                 }
-
-                if !notice.isEmpty {
-                    Section {
-                        Text(notice).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-
-                if !errorText.isEmpty {
-                    Section {
-                        Text(errorText).font(.footnote).foregroundStyle(.red)
-                    }
-                }
+                if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.secondary) }
+                if !errorText.isEmpty { Text(errorText).font(.footnote).foregroundStyle(.red) }
             }
             .navigationTitle("浏览")
             .task { await refresh() }
             .refreshable { await refreshAndCheckProvider() }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await refreshAndCheckProvider() }
-                    } label: {
-                        if checking {
-                            ProgressView()
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
+                    Button { Task { await refreshAndCheckProvider() } } label: {
+                        if checking { ProgressView() } else { Image(systemName: "arrow.clockwise") }
                     }
                     .disabled(checking)
-                    .accessibilityLabel("检查 CD2 更新")
                 }
             }
         }
@@ -115,10 +64,8 @@ struct BrowseView: View {
 
     private var emptyHint: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("还没有配置目录")
-            Text("请到「设置 → 媒体源」连接 CD2，并选择最近添加、待整理、已整理、漫画四个目录。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Text("还没有启用的资料库模块")
+            Text("请到设置中的多模块资料库配置路径").font(.caption).foregroundStyle(.secondary)
         }
         .padding(.vertical, 4)
     }
@@ -127,58 +74,33 @@ struct BrowseView: View {
         Label {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                Text(path)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.head)
+                Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
             }
-        } icon: {
-            Image(systemName: symbol)
-        }
+        } icon: { Image(systemName: symbol) }
     }
 
-    private func root(for path: String) -> LibraryRoot? {
-        roots
-            .filter { path == $0.remotePath || path.hasPrefix($0.remotePath + "/") }
-            .sorted { $0.remotePath.count > $1.remotePath.count }
-            .first
-            ?? roots.first(where: { $0.kind == "media" })
-            ?? roots.first
-    }
-
-    /// Single refresh path: provider check first, then authoritative reads.
     private func refreshAndCheckProvider() async {
         guard let client = model.apiClient, !checking else { return }
         checking = true
-        errorText = ""
+        defer { checking = false }
         do {
-            let outcomes = try await client.checkDomainRootsForUpdates()
+            let outcomes = try await client.checkLibraryModulesForUpdates()
             await refresh()
             notice = outcomes.refreshNotice
-        } catch {
-            if !pmlIsCancellation(error) { errorText = error.localizedDescription }
-        }
-        checking = false
+        } catch { if !pmlIsCancellation(error) { errorText = error.localizedDescription } }
     }
 
     private func refresh() async {
         guard let client = model.apiClient else { return }
         loading = true
         errorText = ""
+        defer { loading = false }
         do {
             var latest = try await client.libraryStatus()
-            if !latest.connected && latest.configured {
-                latest = (try? await client.restoreConnection()) ?? latest
-            }
+            if !latest.connected && latest.configured { latest = (try? await client.restoreConnection()) ?? latest }
             status = latest
-            roots = try await client.libraryRoots()
-            config = try await client.directoryConfig()
-        } catch {
-            if !pmlIsCancellation(error) {
-                errorText = error.localizedDescription
-            }
-        }
-        loading = false
+            modules = try await client.listLibraryModules().filter { $0.enabled && !$0.allPaths.isEmpty }
+            curator = try? await client.curatorConfig()
+        } catch { if !pmlIsCancellation(error) { errorText = error.localizedDescription } }
     }
 }

@@ -13,7 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 
 use crate::{
-    four_domains,
+    library_db,
     media_library::{LibraryAsset, LibraryRootKind, PlaybackHistoryItem},
     AppHandle,
 };
@@ -29,12 +29,9 @@ fn now() -> i64 {
         .as_secs() as i64
 }
 
-/// Kept independent of four_domains' initializer: that initializer may already
-/// have run before this module's additive schema migration is first requested.
 fn open_state(app: &AppHandle) -> Result<Connection, String> {
     static INITIALIZED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    four_domains::ensure_v2(app)?;
-    let mut connection = four_domains::open_v2(app)?;
+    let mut connection = library_db::open(app)?;
     let path = connection.path().unwrap_or_default().to_owned();
     let mut initialized = INITIALIZED
         .get_or_init(|| Mutex::new(HashSet::new()))
@@ -55,6 +52,11 @@ fn open_state(app: &AppHandle) -> Result<Connection, String> {
 pub(crate) fn ensure_state_schema(connection: &mut Connection) -> rusqlite::Result<()> {
     // Serialize introspection + ALTER across connections/processes as well.
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    prepare_state_schema(&tx)?;
+    tx.commit()
+}
+
+pub(crate) fn prepare_state_schema(tx: &Connection) -> rusqlite::Result<()> {
     let columns = {
         let mut statement = tx.prepare("PRAGMA table_info(asset_state)")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
@@ -103,7 +105,7 @@ pub(crate) fn ensure_state_schema(connection: &mut Connection) -> rusqlite::Resu
          );
          CREATE INDEX IF NOT EXISTS idx_gallery_reading_updated ON gallery_reading_history(updated_at DESC);",
     )?;
-    tx.commit()
+    Ok(())
 }
 
 fn playback_progress(connection: &Connection, asset_id: &str) -> rusqlite::Result<f64> {
@@ -138,7 +140,7 @@ pub(crate) fn set_progress(connection: &Connection, asset_id: &str, position: f6
     Ok(())
 }
 
-/// Idempotent favorite setter shared by domain APIs. Re-applying `true` retains
+/// Idempotent favorite setter shared by the media APIs. Re-applying `true` retains
 /// the original favorite timestamp, so unrelated updates cannot reorder favorites.
 /// Requires ensure_state_schema first; preserves playback and reading columns.
 #[cfg(test)]
@@ -221,11 +223,11 @@ pub fn set_asset_playback_progress(app: AppHandle, asset_id: String, position_se
 }
 
 fn asset_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryAsset> {
-    let domain: String = row.get(2)?;
+    let kind: Option<String> = row.get(2)?;
     Ok(LibraryAsset {
         id: row.get(0)?,
         root_id: row.get(1)?,
-        root_kind: if domain == "comics" { LibraryRootKind::Comics } else { LibraryRootKind::Media },
+        root_kind: if kind.as_deref() == Some("comics") { LibraryRootKind::Comics } else { LibraryRootKind::Media },
         remote_path: row.get(3)?,
         file_name: row.get(4)?,
         parent_path: row.get(5)?,
@@ -241,17 +243,19 @@ fn asset_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryAsset> {
         metadata_origin: None,
         content_hash: row.get(9)?,
         thumbnail_asset_id: row.get(10)?,
+        progress_seconds: row.get(11)?,
+        favorite: row.get(13)?,
     })
 }
 
 pub fn list_playback_history(app: AppHandle, limit: Option<i64>) -> Result<Vec<PlaybackHistoryItem>, String> {
     let connection = open_state(&app)?;
     let mut statement = connection.prepare(
-        "SELECT a.id,a.root_id,r.domain,a.remote_path,a.file_name,a.parent_path,
+        "SELECT a.id,a.module_id,m.kind,a.remote_path,a.file_name,a.parent_path,
                 a.media_type,a.size_bytes,a.duration_seconds,a.content_hash,a.thumbnail_asset_id,
-                COALESCE(s.progress_seconds,0),s.last_played_at
+                COALESCE(s.progress_seconds,0),s.last_played_at,s.favorite
          FROM asset_state s JOIN assets a ON a.id=s.asset_id
-         JOIN domain_roots r ON r.domain=a.domain AND r.root_id=a.root_id
+         LEFT JOIN library_modules m ON m.id=a.module_id
          WHERE a.missing=0 AND a.media_type='video' AND s.last_played_at IS NOT NULL
          ORDER BY s.last_played_at DESC,a.id LIMIT ?1",
     ).map_err(database_error)?;
@@ -290,10 +294,10 @@ pub fn toggle_favorite(app: AppHandle, asset_id: String) -> Result<bool, String>
 pub fn list_favorite_assets(app: AppHandle, limit: Option<i64>, offset: Option<i64>) -> Result<Vec<LibraryAsset>, String> {
     let connection = open_state(&app)?;
     let mut statement = connection.prepare(
-        "SELECT a.id,a.root_id,r.domain,a.remote_path,a.file_name,a.parent_path,
-                a.media_type,a.size_bytes,a.duration_seconds,a.content_hash,a.thumbnail_asset_id
+        "SELECT a.id,a.module_id,m.kind,a.remote_path,a.file_name,a.parent_path,
+                a.media_type,a.size_bytes,a.duration_seconds,a.content_hash,a.thumbnail_asset_id,s.progress_seconds,s.last_played_at,s.favorite
          FROM asset_state s JOIN assets a ON a.id=s.asset_id
-         JOIN domain_roots r ON r.domain=a.domain AND r.root_id=a.root_id
+         LEFT JOIN library_modules m ON m.id=a.module_id
          WHERE a.missing=0 AND s.favorite<>0
          ORDER BY s.favorite_at DESC,a.id LIMIT ?1 OFFSET ?2",
     ).map_err(database_error)?;
@@ -603,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn domain_favorite_setter_is_idempotent_and_preserves_other_state() {
+    fn module_favorite_setter_is_idempotent_and_preserves_other_state() {
         let connection = memory_db();
         set_favorite(&connection,"video",true,100).unwrap();
         let timestamp: i64 = connection.query_row(
@@ -648,7 +652,7 @@ mod tests {
     fn gallery_and_movie_history_record_deduplicate_and_clear() {
         let c = memory_db();
         c.execute_batch(
-            "ALTER TABLE assets ADD COLUMN root_id TEXT NOT NULL DEFAULT 'r1';
+            "ALTER TABLE assets ADD COLUMN module_id TEXT NOT NULL DEFAULT 'movies';
              ALTER TABLE assets ADD COLUMN remote_path TEXT NOT NULL DEFAULT '/m/a.mp4';
              ALTER TABLE assets ADD COLUMN file_name TEXT NOT NULL DEFAULT 'a.mp4';
              ALTER TABLE assets ADD COLUMN media_type TEXT NOT NULL DEFAULT 'video';

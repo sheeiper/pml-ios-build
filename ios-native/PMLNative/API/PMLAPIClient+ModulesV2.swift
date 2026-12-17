@@ -37,7 +37,6 @@ extension PMLAPIClient {
         name: String,
         remotePath: String,
         remotePaths: [String]? = nil,
-        domain: String? = nil,
         enabled: Bool? = nil,
         sortOrder: Int64? = nil
     ) async throws -> LibraryModuleInfo {
@@ -48,7 +47,6 @@ extension PMLAPIClient {
             "remotePath": remotePath,
         ]
         if let remotePaths { args["remotePaths"] = remotePaths }
-        if let domain { args["domain"] = domain }
         if let enabled { args["enabled"] = enabled }
         if let sortOrder { args["sortOrder"] = sortOrder }
         return try await command("upsert_library_module", arguments: args)
@@ -353,10 +351,6 @@ extension PMLAPIClient {
         try await command("get_offline_download_config")
     }
 
-    func saveOfflineDownloadConfig(inboxPath: String) async throws -> OfflineDownloadConfig {
-        try await command("save_offline_download_config", arguments: ["inboxPath": inboxPath])
-    }
-
     func submitOfflineMagnet(
         magnet: String,
         title: String? = nil,
@@ -402,19 +396,15 @@ extension PMLAPIClient {
         movieDir: String? = nil,
         comicDir: String? = nil,
         galleryDir: String? = nil,
-        creatorPendingDir: String? = nil,
-        galleryPendingDir: String? = nil,
-        comicPendingDir: String? = nil,
-        collectionPendingDir: String? = nil
+        creatorDir: String? = nil,
+        collectionDir: String? = nil
     ) async throws -> OfflineDownloadConfig {
         var args: [String: Any] = ["inboxPath": inboxPath]
         if let movieDir { args["movieDir"] = movieDir }
         if let comicDir { args["comicDir"] = comicDir }
         if let galleryDir { args["galleryDir"] = galleryDir }
-        if let creatorPendingDir { args["creatorPendingDir"] = creatorPendingDir }
-        if let galleryPendingDir { args["galleryPendingDir"] = galleryPendingDir }
-        if let comicPendingDir { args["comicPendingDir"] = comicPendingDir }
-        if let collectionPendingDir { args["collectionPendingDir"] = collectionPendingDir }
+        if let creatorDir { args["creatorDir"] = creatorDir }
+        if let collectionDir { args["collectionDir"] = collectionDir }
         return try await command("save_offline_download_config", arguments: args)
     }
 

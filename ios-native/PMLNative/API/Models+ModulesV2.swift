@@ -1,14 +1,13 @@
 import Foundation
 
-// MARK: - V2 多模块配置与扫描
+// MARK: - V3 多模块配置与扫描
 
 struct LibraryModuleInfo: Decodable, Identifiable, Hashable {
     let id: String
     let kind: String
     let name: String
     let remotePath: String
-    let remotePaths: [String]?
-    let domain: String
+    let remotePaths: [String]
     let enabled: Bool
     let sortOrder: Int64
     let lastScannedAt: Int64?
@@ -16,9 +15,29 @@ struct LibraryModuleInfo: Decodable, Identifiable, Hashable {
     let totalBytes: Int64
     let entityCount: Int64
 
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, name, remotePath, remotePaths, enabled, sortOrder, lastScannedAt
+        case assetCount, totalBytes, entityCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        kind = try c.decode(String.self, forKey: .kind)
+        name = try c.decode(String.self, forKey: .name)
+        let primary = try c.decode(String.self, forKey: .remotePath)
+        remotePath = primary
+        remotePaths = try c.decodeIfPresent([String].self, forKey: .remotePaths) ?? [primary]
+        enabled = try c.decode(Bool.self, forKey: .enabled)
+        sortOrder = try c.decode(Int64.self, forKey: .sortOrder)
+        lastScannedAt = try c.decodeIfPresent(Int64.self, forKey: .lastScannedAt)
+        assetCount = try c.decode(Int64.self, forKey: .assetCount)
+        totalBytes = try c.decode(Int64.self, forKey: .totalBytes)
+        entityCount = try c.decode(Int64.self, forKey: .entityCount)
+    }
+
     var allPaths: [String] {
-        if let list = remotePaths, !list.isEmpty { return list }
-        return remotePath.isEmpty ? [] : [remotePath]
+        (remotePaths.isEmpty ? [remotePath] : remotePaths).filter { !$0.isEmpty }
     }
 
     var kindLabel: String {
@@ -63,21 +82,39 @@ struct ModuleRebuildSummary: Decodable {
     let itemCount: Int64
 }
 
-struct DomainScanSummaryV2: Decodable {
-    let domain: String
+struct ModuleScanSummary: Decodable {
+    let moduleId: String
     let scanId: String
     let scanned: Int64
     let added: Int64
     let updated: Int64
     let missing: Int64
     let deleted: Int64
-    let conflicts: Int64
 }
 
 struct ModuleScanResult: Decodable {
     let moduleId: String
-    let scan: DomainScanSummaryV2
+    let scan: ModuleScanSummary
     let rebuild: ModuleRebuildSummary
+}
+
+struct CurateMoveJobSnapshot: Decodable, Identifiable, Hashable {
+    let id: String
+    let projectPath: String
+    let projectName: String
+    let status: String // "running" | "completed" | "cancelled" | "aborted"
+    let total: Int
+    let processed: Int
+    let successCount: Int
+    let skippedCount: Int
+    let failedCount: Int
+    let currentItem: String?
+    let abortReason: String?
+    let errors: [String]
+    let startedAt: Int64
+    let finishedAt: Int64?
+
+    var isRunning: Bool { status == "running" }
 }
 
 // MARK: - V2 创作者与文件夹层级浏览
@@ -1013,28 +1050,8 @@ struct OfflineDownloadConfig: Decodable {
     let movieDir: String
     let comicDir: String
     let galleryDir: String
-    let creatorPendingDir: String?
-    let galleryPendingDir: String?
-    let comicPendingDir: String?
-    let collectionPendingDir: String?
-
-    private enum CodingKeys: String, CodingKey {
-        case inboxPath, trashPath, movieDir, comicDir, galleryDir
-        case creatorPendingDir, galleryPendingDir, comicPendingDir, collectionPendingDir
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        inboxPath = (try? c.decodeIfPresent(String.self, forKey: .inboxPath)) ?? ""
-        trashPath = (try? c.decodeIfPresent(String.self, forKey: .trashPath)) ?? ""
-        movieDir = (try? c.decodeIfPresent(String.self, forKey: .movieDir)) ?? ""
-        comicDir = (try? c.decodeIfPresent(String.self, forKey: .comicDir)) ?? ""
-        galleryDir = (try? c.decodeIfPresent(String.self, forKey: .galleryDir)) ?? ""
-        creatorPendingDir = try? c.decodeIfPresent(String.self, forKey: .creatorPendingDir)
-        galleryPendingDir = try? c.decodeIfPresent(String.self, forKey: .galleryPendingDir)
-        comicPendingDir = try? c.decodeIfPresent(String.self, forKey: .comicPendingDir)
-        collectionPendingDir = try? c.decodeIfPresent(String.self, forKey: .collectionPendingDir)
-    }
+    let creatorDir: String
+    let collectionDir: String
 }
 
 struct OfflineDownloadTask: Decodable, Identifiable, Hashable {

@@ -7,9 +7,9 @@ extension PMLAPIClient {
         try await command("get_library_overview")
     }
 
-    func libraryAuthors(categoryId: String? = nil, filter: String = "all", authorId: String? = nil) async throws -> [LibraryAuthor] {
+    func libraryAuthors(moduleId: String? = nil, filter: String = "all", authorId: String? = nil) async throws -> [LibraryAuthor] {
         var arguments: [String: Any] = ["filter": filter]
-        if let categoryId { arguments["categoryId"] = categoryId }
+        if let moduleId { arguments["moduleId"] = moduleId }
         if let authorId { arguments["authorId"] = authorId }
         return try await command("list_library_authors", arguments: arguments)
     }
@@ -100,9 +100,9 @@ extension PMLAPIClient {
         try await command("get_favorite_count")
     }
 
-    func startScan(rootId: String? = nil, folderPath: String? = nil) async throws {
+    func startScan(moduleId: String? = nil, folderPath: String? = nil) async throws {
         var arguments: [String: Any] = [:]
-        if let rootId { arguments["rootId"] = rootId }
+        if let moduleId { arguments["moduleId"] = moduleId }
         if let folderPath { arguments["folderPath"] = folderPath }
         try await perform("start_scan", arguments: arguments)
     }

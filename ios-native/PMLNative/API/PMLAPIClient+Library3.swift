@@ -41,13 +41,11 @@ extension PMLAPIClient {
     // MARK: 搜索
 
     func searchRemoteFiles(
-        rootId: String,
         parentPath: String,
         keywords: String,
         cursor: String? = nil
     ) async throws -> RemoteSearchPage {
         var arguments: [String: Any] = [
-            "rootId": rootId,
             "parentPath": parentPath,
             "keywords": keywords,
         ]

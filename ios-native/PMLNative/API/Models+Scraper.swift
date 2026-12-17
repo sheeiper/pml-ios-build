@@ -110,7 +110,13 @@ public struct BatchScrapeProgress: Codable {
 }
 
 public struct BatchScrapeStats: Codable {
-    public let totalWhitelistedVideos: Int
+    private enum CodingKeys: String, CodingKey {
+        case totalVideos = "totalWhitelistedVideos"
+        case distinctNumbers, alreadyScraped, remainingToScrape, newToScrape
+        case failedCount, pendingRevalidation, unrecognizedVideos
+    }
+
+    public let totalVideos: Int
     public let distinctNumbers: Int
     public let alreadyScraped: Int
     public let remainingToScrape: Int

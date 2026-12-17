@@ -4,7 +4,7 @@ struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
 
     private enum OfflineDirectoryField: String, Identifiable {
-        case inboxPath, movieDir, comicDir, creatorPendingDir, galleryPendingDir, collectionPendingDir
+        case inboxPath, movieDir, comicDir, creatorDir, galleryDir, collectionDir
         var id: String { rawValue }
     }
 
@@ -26,12 +26,16 @@ struct SettingsView: View {
     @State private var historyMessage = ""
     @State private var selfCheckMessage = ""
     @State private var checkingServer = false
+    @State private var pendingPath = ""
+    @State private var pendingMessage = ""
+    @State private var savingPendingPath = false
+    @State private var pickingPendingPath = false
     @State private var offlineInboxPath = ""
     @State private var offlineMovieDir = ""
     @State private var offlineComicDir = ""
-    @State private var offlineCreatorPendingDir = ""
-    @State private var offlineGalleryPendingDir = ""
-    @State private var offlineCollectionPendingDir = ""
+    @State private var offlineCreatorDir = ""
+    @State private var offlineGalleryDir = ""
+    @State private var offlineCollectionDir = ""
     @State private var offlineMessage = ""
     @State private var offlineConfigLoaded: OfflineDownloadConfig?
     @State private var offlineFolderField: OfflineDirectoryField?
@@ -81,6 +85,7 @@ struct SettingsView: View {
 
             accelSection
             translateSection
+            pendingSection
             offlineDownloadSection
             cacheSection
             historySection
@@ -216,14 +221,52 @@ struct SettingsView: View {
         }
     }
 
+    private var pendingSection: some View {
+        Section("待收纳整理") {
+            TextField("待收纳目录，留空可清除", text: $pendingPath)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("选择待收纳目录") { pickingPendingPath = true }
+            Button("保存待收纳目录") { Task { await savePendingPath() } }
+            if !pendingMessage.isEmpty {
+                Text(pendingMessage).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .disabled(savingPendingPath)
+        .sheet(isPresented: $pickingPendingPath) {
+            CloudFolderPickerSheet(title: "选择待收纳目录", initialPath: pendingPath.isEmpty ? "/" : pendingPath) {
+                pendingPath = $0
+            }
+            .environmentObject(model)
+        }
+    }
+
+    private func savePendingPath() async {
+        guard let client = model.apiClient, !savingPendingPath else { return }
+        savingPendingPath = true
+        defer { savingPendingPath = false }
+        do {
+            let current = try await client.curatorConfig()
+            let path = pendingPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            try await client.saveCuratorConfig(pendingPath: path, filterWords: current.filterWords)
+            pendingPath = path
+            pendingMessage = path.isEmpty ? "待收纳目录已清除" : "待收纳目录已保存"
+        } catch {
+            pendingMessage = error.localizedDescription
+        }
+    }
+
     private var offlineDownloadSection: some View {
         Section("离线下载位置与归档目录") {
             offlinePathRow("离线下载收件箱", path: offlineInboxPath, field: .inboxPath)
+            if let config = offlineConfigLoaded {
+                LabeledContent("回收站", value: config.trashPath)
+            }
             offlinePathRow("影视归档目录", path: offlineMovieDir, field: .movieDir)
             offlinePathRow("漫画归档目录", path: offlineComicDir, field: .comicDir)
-            offlinePathRow("创作者待整理目录", path: offlineCreatorPendingDir, field: .creatorPendingDir)
-            offlinePathRow("图集待整理目录", path: offlineGalleryPendingDir, field: .galleryPendingDir)
-            offlinePathRow("合集待整理目录", path: offlineCollectionPendingDir, field: .collectionPendingDir)
+            offlinePathRow("创作者归档目录", path: offlineCreatorDir, field: .creatorDir)
+            offlinePathRow("图集归档目录", path: offlineGalleryDir, field: .galleryDir)
+            offlinePathRow("合集归档目录", path: offlineCollectionDir, field: .collectionDir)
             Button("保存离线目录") {
                 Task { await saveOfflineConfig() }
             }
@@ -270,9 +313,9 @@ struct SettingsView: View {
         case .inboxPath: return offlineInboxPath
         case .movieDir: return offlineMovieDir
         case .comicDir: return offlineComicDir
-        case .creatorPendingDir: return offlineCreatorPendingDir
-        case .galleryPendingDir: return offlineGalleryPendingDir
-        case .collectionPendingDir: return offlineCollectionPendingDir
+        case .creatorDir: return offlineCreatorDir
+        case .galleryDir: return offlineGalleryDir
+        case .collectionDir: return offlineCollectionDir
         }
     }
 
@@ -281,9 +324,9 @@ struct SettingsView: View {
         case .inboxPath: offlineInboxPath = path
         case .movieDir: offlineMovieDir = path
         case .comicDir: offlineComicDir = path
-        case .creatorPendingDir: offlineCreatorPendingDir = path
-        case .galleryPendingDir: offlineGalleryPendingDir = path
-        case .collectionPendingDir: offlineCollectionPendingDir = path
+        case .creatorDir: offlineCreatorDir = path
+        case .galleryDir: offlineGalleryDir = path
+        case .collectionDir: offlineCollectionDir = path
         }
     }
 
@@ -339,6 +382,12 @@ struct SettingsView: View {
 
     private func load() async {
         guard let client = model.apiClient else { return }
+        do {
+            let config = try await client.curatorConfig()
+            pendingPath = config.pendingPath ?? ""
+        } catch {
+            pendingMessage = error.localizedDescription
+        }
         cache = try? await client.cacheStats()
         if let value = try? await client.alistAccelConfig() {
             accel = value
@@ -350,10 +399,10 @@ struct SettingsView: View {
             offlineConfigLoaded = config
             offlineInboxPath = config.inboxPath
             offlineMovieDir = config.movieDir
-            offlineComicDir = config.comicPendingDir ?? config.comicDir
-            offlineCreatorPendingDir = config.creatorPendingDir ?? ""
-            offlineGalleryPendingDir = config.galleryPendingDir ?? config.galleryDir
-            offlineCollectionPendingDir = config.collectionPendingDir ?? ""
+            offlineComicDir = config.comicDir
+            offlineCreatorDir = config.creatorDir
+            offlineGalleryDir = config.galleryDir
+            offlineCollectionDir = config.collectionDir
         }
     }
 
@@ -365,19 +414,17 @@ struct SettingsView: View {
                 inboxPath: offlineInboxPath,
                 movieDir: offlineMovieDir,
                 comicDir: offlineComicDir,
-                galleryDir: offlineGalleryPendingDir,
-                creatorPendingDir: offlineCreatorPendingDir,
-                galleryPendingDir: offlineGalleryPendingDir,
-                comicPendingDir: offlineComicDir,
-                collectionPendingDir: offlineCollectionPendingDir
+                galleryDir: offlineGalleryDir,
+                creatorDir: offlineCreatorDir,
+                collectionDir: offlineCollectionDir
             )
             offlineConfigLoaded = config
             offlineInboxPath = config.inboxPath
             offlineMovieDir = config.movieDir
-            offlineComicDir = config.comicPendingDir ?? config.comicDir
-            offlineCreatorPendingDir = config.creatorPendingDir ?? ""
-            offlineGalleryPendingDir = config.galleryPendingDir ?? config.galleryDir
-            offlineCollectionPendingDir = config.collectionPendingDir ?? ""
+            offlineComicDir = config.comicDir
+            offlineCreatorDir = config.creatorDir
+            offlineGalleryDir = config.galleryDir
+            offlineCollectionDir = config.collectionDir
             offlineMessage = previousInbox != nil && previousInbox != config.inboxPath
                 ? "目录已保存，收件箱变更后旧快照已清理"
                 : "离线目录已保存"

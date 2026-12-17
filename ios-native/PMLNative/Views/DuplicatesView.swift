@@ -7,36 +7,12 @@ private enum DupTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private enum DupScope: String, CaseIterable, Identifiable {
-    case all = "全部"
-    case pendingVsVault = "待整理 vs 已入库"
-    case vault = "仅已入库"
-    case creators = "创作者"
-    case collections = "专题合集"
-    case galleries = "写真图集"
-    case comics = "漫画库"
-    case movies = "影视库"
-
-    var id: String { rawValue }
-    var apiValue: String {
-        switch self {
-        case .all: return "all"
-        case .pendingVsVault: return "pending_vs_vault"
-        case .vault: return "vault"
-        case .creators: return "creators"
-        case .collections: return "collections"
-        case .galleries: return "galleries"
-        case .comics: return "comics"
-        case .movies: return "movies"
-        }
-    }
-}
-
 struct DuplicatesView: View {
     @EnvironmentObject private var model: AppModel
 
     @State private var activeTab: DupTab = .folders
-    @State private var scope: DupScope = .all
+    @State private var scope = "all"
+    @State private var modules: [LibraryModuleInfo] = []
     @State private var granularity: String = "leaf"
     @State private var minOverlap: Double = 50
     @State private var includeIgnored = false
@@ -107,8 +83,9 @@ struct DuplicatesView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Menu {
                     Picker("对比范围", selection: $scope) {
-                        ForEach(DupScope.allCases) { s in
-                            Text(s.rawValue).tag(s)
+                        Text("全部").tag("all")
+                        ForEach(modules) { module in
+                            Text(module.name).tag(module.id)
                         }
                     }
                     Picker("目录粒度", selection: $granularity) {
@@ -140,7 +117,12 @@ struct DuplicatesView: View {
             }
         }
         .refreshable { await loadReport() }
-        .task { await loadReport() }
+        .task {
+            if let client = model.apiClient {
+                modules = ((try? await client.listLibraryModules()) ?? []).filter(\.enabled)
+            }
+            await loadReport()
+        }
         .onChange(of: scope) { _, _ in Task { await loadReport() } }
         .onChange(of: granularity) { _, _ in Task { await loadReport() } }
         .onChange(of: minOverlap) { _, _ in Task { await loadReport() } }
@@ -313,7 +295,7 @@ struct DuplicatesView: View {
         defer { loading = false }
         do {
             report = try await client.analyzeFolderDuplicates(
-                scope: scope.apiValue,
+                scope: scope,
                 granularity: granularity,
                 minOverlapPct: minOverlap,
                 includeIgnored: includeIgnored,

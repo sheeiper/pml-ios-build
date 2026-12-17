@@ -5,7 +5,7 @@ use rand::seq::SliceRandom;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::{four_domains, AppHandle};
+use crate::{library_db, AppHandle};
 
 fn now() -> i64 {
     SystemTime::now()
@@ -1231,46 +1231,13 @@ fn pick_smart_cover_page(pages: &[(i64, String, i64)]) -> i64 {
 // Rebuild Comic Library (Folder-Independent Clustering)
 // ============================================================================
 
-fn configured_comic_paths(conn: &Connection) -> Vec<String> {
-    let mut paths = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT remote_path, COALESCE(extra_paths_json, '[]') FROM library_modules WHERE kind = 'comics' AND enabled = 1",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-            for row in rows.flatten() {
-                let p0 = row.0.trim().trim_end_matches('/').to_string();
-                if !p0.is_empty() && !paths.contains(&p0) {
-                    paths.push(p0);
-                }
-                if let Ok(extras) = serde_json::from_str::<Vec<String>>(&row.1) {
-                    for ex in extras {
-                        let clean = ex.trim().trim_end_matches('/').to_string();
-                        if !clean.is_empty() && !paths.contains(&clean) {
-                            paths.push(clean);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if paths.is_empty() {
-        if let Ok(Some(p)) = conn
-            .query_row("SELECT remote_path FROM domain_roots WHERE domain = 'comics'", [], |r| r.get::<_, String>(0))
-            .optional()
-        {
-            let clean = p.trim().trim_end_matches('/').to_string();
-            if !clean.is_empty() {
-                paths.push(clean);
-            }
-        }
-    }
-    paths
+pub(crate) fn configured_comic_paths(conn: &Connection) -> Vec<String> {
+    crate::library_modules::module_paths(conn,true).unwrap_or_default().into_iter()
+        .filter(|m|m.kind=="comics").flat_map(|m|m.paths).collect()
 }
 
 fn path_matches_any(remote_path: &str, roots: &[String]) -> bool {
-    roots.iter().any(|r| {
-        remote_path == r || remote_path.starts_with(&format!("{r}/"))
-    })
+    roots.iter().any(|r|crate::library_modules::path_under(remote_path,r))
 }
 
 struct WorkAccumulator {
@@ -1319,8 +1286,7 @@ fn parse_asset_added_ts(first_seen_at: i64, modified_at: Option<&str>, fallback:
 }
 
 pub fn rebuild_comic_library(app: &AppHandle) -> Result<ComicLibraryStats, String> {
-    four_domains::ensure_v2(app)?;
-    let mut conn = four_domains::open_v2(app)?;
+    let mut conn = library_db::open(app)?;
     rebuild_comic_library_with_conn(&mut conn)
 }
 
@@ -1372,7 +1338,8 @@ pub fn rebuild_comic_library_with_conn(conn: &mut Connection) -> Result<ComicLib
             .prepare(
                 "SELECT id, file_name, remote_path, parent_path, media_type, COALESCE(size_bytes, 0), COALESCE(first_seen_at, 0), modified_at
                  FROM assets
-                 WHERE missing = 0 AND media_type IN ('comicArchive', 'comicPage', 'image')",
+                 WHERE missing = 0 AND module_id IN (SELECT id FROM library_modules WHERE kind='comics' AND enabled=1)
+                   AND media_type IN ('comicArchive', 'comicPage', 'image')",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -1715,8 +1682,7 @@ pub fn rebuild_comic_library_with_conn(conn: &mut Connection) -> Result<ComicLib
 }
 
 pub fn set_comic_work_cover(app: &AppHandle, req: SetComicCoverRequest) -> Result<ComicWorkItem, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_comic_library_schema(&conn)?;
     let page_idx = req.page_index.max(0);
     let ts = now();
@@ -1760,8 +1726,7 @@ pub fn set_comic_translated_title(
     translated_title: Option<&str>,
     engine: &str,
 ) -> Result<Option<String>, String> {
-    four_domains::ensure_v2(app)?;
-    let mut conn = four_domains::open_v2(app)?;
+    let mut conn = library_db::open(app)?;
     ensure_comic_library_schema(&conn)?;
     let translated_title = translated_title.map(str::trim).filter(|title| !title.is_empty());
     let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -1792,8 +1757,7 @@ pub fn set_comic_translated_title(
 }
 
 pub fn get_comic_work_title(app: &AppHandle, work_id: &str) -> Result<(String, Option<String>), String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_comic_library_schema(&conn)?;
     conn.query_row(
         "SELECT title, translated_title FROM comic_works WHERE id = ?1",
@@ -1812,8 +1776,7 @@ pub fn get_comic_works_titles_batch(
     if work_ids.is_empty() {
         return Ok(Vec::new());
     }
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_comic_library_schema(&conn)?;
     let ids_json = serde_json::to_string(work_ids).map_err(|e| e.to_string())?;
     let mut stmt = conn
@@ -1928,8 +1891,7 @@ fn apply_work_progress(item: &mut ComicWorkItem, prog: &(String, String, i64, i6
 }
 
 pub fn save_comic_reading_progress(app: &AppHandle, req: SaveComicProgressRequest) -> Result<(), String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_comic_library_schema(&conn)?;
     let ts = now();
     let vlabel: String = conn
@@ -1979,8 +1941,7 @@ pub fn save_comic_reading_progress(app: &AppHandle, req: SaveComicProgressReques
 }
 
 pub fn list_continue_reading_comics(app: &AppHandle, limit: Option<i64>) -> Result<Vec<ComicWorkItem>, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_comic_library_schema(&conn)?;
     let prog_map = load_work_progress_map(&conn);
     if prog_map.is_empty() {
@@ -2029,8 +1990,7 @@ fn load_work_pages_map(conn: &Connection) -> HashMap<String, i64> {
 }
 
 pub fn get_comic_library_stats(app: &AppHandle) -> Result<ComicLibraryStats, String> {
-    four_domains::ensure_v2(app)?;
-    let mut conn = four_domains::open_v2(app)?;
+    let mut conn = library_db::open(app)?;
     ensure_comic_library_schema(&conn)?;
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM comic_works", [], |r| r.get(0))
@@ -2080,8 +2040,7 @@ fn get_comic_library_stats_with_conn(conn: &Connection) -> Result<ComicLibrarySt
 }
 
 pub fn query_comic_library(app: &AppHandle, req: QueryComicLibraryRequest) -> Result<ComicLibraryPage, String> {
-    four_domains::ensure_v2(app)?;
-    let mut conn = four_domains::open_v2(app)?;
+    let mut conn = library_db::open(app)?;
     ensure_comic_library_schema(&conn)?;
 
     let existing: i64 = conn.query_row("SELECT COUNT(*) FROM comic_works", [], |r| r.get(0)).unwrap_or(0);
@@ -2275,8 +2234,7 @@ pub fn query_comic_library(app: &AppHandle, req: QueryComicLibraryRequest) -> Re
 }
 
 pub fn get_comic_work_detail(app: &AppHandle, work_id: &str) -> Result<ComicWorkDetail, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_comic_library_schema(&conn)?;
 
     let sql = format!("SELECT {WORK_SELECT_COLS} FROM comic_works WHERE id = ?1");
@@ -2371,8 +2329,7 @@ pub fn get_comic_work_detail(app: &AppHandle, work_id: &str) -> Result<ComicWork
 }
 
 pub fn list_comic_authors(app: &AppHandle, query: Option<String>, limit: Option<i64>) -> Result<Vec<ComicAuthorItem>, String> {
-    four_domains::ensure_v2(app)?;
-    let mut conn = four_domains::open_v2(app)?;
+    let mut conn = library_db::open(app)?;
     ensure_comic_library_schema(&conn)?;
     let existing: i64 = conn.query_row("SELECT COUNT(*) FROM comic_works", [], |r| r.get(0)).unwrap_or(0);
     if existing == 0 {
@@ -2417,8 +2374,7 @@ pub fn list_comic_authors(app: &AppHandle, query: Option<String>, limit: Option<
 }
 
 pub fn list_comic_filter_options(app: &AppHandle) -> Result<ComicFilterOptions, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_comic_library_schema(&conn)?;
 
     let mut category_counts: HashMap<String, i64> = HashMap::new();
@@ -2499,25 +2455,8 @@ mod tests {
     }
 
     fn rebuild_test_connection() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE domain_roots (domain TEXT, remote_path TEXT);
-             INSERT INTO domain_roots VALUES ('comics', '/comics');
-             CREATE TABLE assets (
-                id TEXT PRIMARY KEY,
-                file_name TEXT NOT NULL,
-                remote_path TEXT NOT NULL,
-                parent_path TEXT NOT NULL,
-                media_type TEXT NOT NULL,
-                size_bytes INTEGER,
-                first_seen_at INTEGER,
-                modified_at TEXT,
-                missing INTEGER NOT NULL DEFAULT 0
-             );
-             CREATE TABLE comic_archives (asset_id TEXT PRIMARY KEY, page_count INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE comic_pages (archive_asset_id TEXT, page_index INTEGER, entry_name TEXT, uncompressed_size INTEGER);",
-        )
-        .unwrap();
+        let conn = crate::library_db::test_db();
+        conn.execute("UPDATE library_modules SET remote_path='/comics' WHERE id='comics'", []).unwrap();
         conn
     }
 
@@ -2525,17 +2464,17 @@ mod tests {
     fn rebuild_preserves_asset_added_timestamps_for_newest_sort() {
         let mut conn = rebuild_test_connection();
         conn.execute(
-            "INSERT INTO assets VALUES ('a1', 'OldBook.zip', '/comics/OldBook.zip', '/comics', 'comicArchive', 1000, 1700000100, NULL, 0)",
+            "INSERT INTO assets(id,file_name,remote_path,parent_path,media_type,size_bytes,first_seen_at,modified_at,missing,module_id,last_seen_at) VALUES ('a1', 'OldBook.zip', '/comics/OldBook.zip', '/comics', 'comicArchive', 1000, 1700000100, NULL, 0, 'comics', 1)",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO assets VALUES ('a2', 'NewBook.zip', '/comics/NewBook.zip', '/comics', 'comicArchive', 2000, 1700000900, NULL, 0)",
+            "INSERT INTO assets(id,file_name,remote_path,parent_path,media_type,size_bytes,first_seen_at,modified_at,missing,module_id,last_seen_at) VALUES ('a2', 'NewBook.zip', '/comics/NewBook.zip', '/comics', 'comicArchive', 2000, 1700000900, NULL, 0, 'comics', 1)",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO assets VALUES ('a3', 'MidBook.zip', '/comics/MidBook.zip', '/comics', 'comicArchive', 1500, 0, 'Fri, 27 Nov 2026 16:12:12 GMT', 0)",
+            "INSERT INTO assets(id,file_name,remote_path,parent_path,media_type,size_bytes,first_seen_at,modified_at,missing,module_id,last_seen_at) VALUES ('a3', 'MidBook.zip', '/comics/MidBook.zip', '/comics', 'comicArchive', 1500, 0, 'Fri, 27 Nov 2026 16:12:12 GMT', 0, 'comics', 1)",
             [],
         )
         .unwrap();
@@ -2561,7 +2500,7 @@ mod tests {
     fn rebuild_restores_translated_title_from_override() {
         let mut conn = rebuild_test_connection();
         conn.execute(
-            "INSERT INTO assets VALUES ('a1', 'Reef.zip', '/comics/Reef.zip', '/comics', 'comicArchive', 1000, 1700000100, NULL, 0)",
+            "INSERT INTO assets(id,file_name,remote_path,parent_path,media_type,size_bytes,first_seen_at,modified_at,missing,module_id,last_seen_at) VALUES ('a1', 'Reef.zip', '/comics/Reef.zip', '/comics', 'comicArchive', 1000, 1700000100, NULL, 0, 'comics', 1)",
             [],
         )
         .unwrap();

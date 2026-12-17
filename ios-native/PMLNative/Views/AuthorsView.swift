@@ -307,8 +307,8 @@ struct AuthorsView: View {
         errorText = ""
         defer { syncing = false }
         do {
-            let result = try await client.scanLibraryModule(moduleId: "creators", full: false)
-            noticeText = "创作者同步完成：扫描 \(result.scan.scanned) 项，新增 \(result.scan.added)，共索引 \(result.rebuild.entityCount) 位创作者"
+            let result = try await client.scanModules(kind: "creators")
+            noticeText = "创作者同步完成：扫描 \(result.scanned) 项，新增 \(result.added)，共索引 \(result.entityCount) 位创作者"
             await loadAll(refreshSuggestions: true)
         } catch {
             errorText = "同步失败：\(error.localizedDescription)"

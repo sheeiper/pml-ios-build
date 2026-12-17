@@ -1,4 +1,5 @@
-pub mod four_domains;
+pub(crate) mod library_db;
+pub(crate) mod module_scan;
 pub mod folder_duplicates;
 pub mod library_modules;
 pub mod comic_library;

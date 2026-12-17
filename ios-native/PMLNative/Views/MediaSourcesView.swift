@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// CD2（索引） + AList（加速）双配置，以及四个目录槽位。
+/// CD2（索引） + AList（加速）双配置。
 struct MediaSourcesView: View {
     @EnvironmentObject private var model: AppModel
 
@@ -13,7 +13,6 @@ struct MediaSourcesView: View {
         cd2Prefix: "",
         alistPrefix: ""
     )
-    @State private var directories = DirectoryConfigPayload()
     @State private var status: LibraryStatus?
     @State private var busy = false
     @State private var message = ""
@@ -23,7 +22,7 @@ struct MediaSourcesView: View {
     @State private var pickerProvider: DirectoryProvider?
     @State private var pickerTitle = ""
     @State private var pickerPath = "/"
-    @State private var pickerTarget: DirectorySlot?
+    @State private var pickerTarget: MappingField?
 
     enum DirectoryProvider: String, Identifiable {
         case cd2 = "CD2"
@@ -31,26 +30,12 @@ struct MediaSourcesView: View {
         var id: String { rawValue }
     }
 
-    enum DirectorySlot: String, Identifiable {
-        case recent, pending, vault, comics, cd2Prefix, alistPrefix
-        var id: String { rawValue }
-
-        var title: String {
-            switch self {
-            case .recent: return "最近添加"
-            case .pending: return "待整理"
-            case .vault: return "已整理"
-            case .comics: return "漫画"
-            case .cd2Prefix: return "CD2 目录前缀"
-            case .alistPrefix: return "AList 目录前缀"
-            }
-        }
-    }
+    private enum MappingField { case cd2Prefix, alistPrefix }
 
     var body: some View {
         Form {
             cd2Section
-            directoriesSection
+            NavigationLink("管理资料库模块") { LibraryModulesSettingsView() }
             alistSection
             serverModeSection
 
@@ -96,46 +81,8 @@ struct MediaSourcesView: View {
         } header: {
             Label("CD2（文件索引）", systemImage: "externaldrive.connected.to.line.below")
         } footer: {
-            Text("CD2 负责目录索引与 WebDAV 读写；保存成功后才能选择下面四个目录。")
+            Text("CD2 负责目录索引与 WebDAV 读写。")
         }
-    }
-
-    // MARK: - 四个目录
-
-    private var directoriesSection: some View {
-        Section {
-            directoryRow(.recent, path: directories.recentPath)
-            directoryRow(.pending, path: directories.pendingPath)
-            directoryRow(.vault, path: directories.vaultPath)
-            directoryRow(.comics, path: directories.comicsPath)
-
-            Button(busy ? "保存中…" : "保存目录配置") { Task { await saveDirectories() } }
-                .disabled(busy || !(status?.connected ?? false))
-        } header: {
-            Text("四个目录")
-        } footer: {
-            Text("最近添加/待整理不参与扫描；已整理与漫画会生成扫描根目录。")
-        }
-    }
-
-    private func directoryRow(_ slot: DirectorySlot, path: String?) -> some View {
-        Button {
-            pickerTarget = slot
-            pickerProvider = .cd2
-            pickerTitle = "选择\(slot.title)"
-            pickerPath = path?.isEmpty == false ? path! : "/"
-        } label: {
-            HStack {
-                Text(slot.title)
-                Spacer()
-                Text(path?.isEmpty == false ? path! : "未选择")
-                    .foregroundStyle(path?.isEmpty == false ? Color.secondary : Color.red)
-                    .lineLimit(1)
-                    .truncationMode(.head)
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
-            }
-        }
-        .buttonStyle(.plain)
     }
 
     // MARK: - AList
@@ -252,9 +199,6 @@ struct MediaSourcesView: View {
             accel = existing
             accel.enabled = true
         }
-        if let config = try? await client.directoryConfig() {
-            directories = config
-        }
     }
 
     private func saveCD2() async {
@@ -268,21 +212,6 @@ struct MediaSourcesView: View {
             let restored = try await client.restoreConnection()
             status = restored
             message = restored.connected ? "CD2 连接成功" : "已保存，但连接失败：\(restored.message)"
-        } catch {
-            errorText = error.localizedDescription
-        }
-        busy = false
-    }
-
-    private func saveDirectories() async {
-        guard let client = model.apiClient else { return }
-        busy = true
-        errorText = ""
-        do {
-            directoryTargetApplyPending()
-            let saved = try await client.saveDirectoryConfig(directories)
-            directories = saved
-            message = "目录配置已保存"
         } catch {
             errorText = error.localizedDescription
         }
@@ -323,10 +252,6 @@ struct MediaSourcesView: View {
     private func applyPicker(_ path: String) {
         let normalized = path.isEmpty ? "/" : path
         switch pickerTarget {
-        case .recent: directories.recentPath = normalized
-        case .pending: directories.pendingPath = normalized
-        case .vault: directories.vaultPath = normalized
-        case .comics: directories.comicsPath = normalized
         case .cd2Prefix: accel.cd2Prefix = normalized
         case .alistPrefix: accel.alistPrefix = normalized
         case nil: break
@@ -335,7 +260,6 @@ struct MediaSourcesView: View {
         pickerProvider = nil
     }
 
-    private func directoryTargetApplyPending() {}
 }
 
 /// 目录选择器：面包屑 + 上级 + 选择当前目录。

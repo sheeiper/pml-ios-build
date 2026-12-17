@@ -1,7 +1,6 @@
 import SwiftUI
 
 struct RemoteSearchView: View {
-    let root: LibraryRoot
     let parentPath: String
 
     @EnvironmentObject private var model: AppModel
@@ -96,7 +95,6 @@ struct RemoteSearchView: View {
         }
         do {
             let page = try await client.searchRemoteFiles(
-                rootId: root.id,
                 parentPath: parentPath,
                 keywords: keyword,
                 cursor: cursorValue
@@ -114,7 +112,7 @@ struct RemoteSearchView: View {
     }
 
     private func open(_ entry: RemoteBrowserEntry) async {
-        guard let assetId = entry.assetId else { return }
+        let assetId = entry.indexedAssetId
         if entry.isImage {
             let single = RemoteBrowserEntry(
                 path: entry.path,

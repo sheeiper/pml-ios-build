@@ -1117,7 +1117,7 @@ struct ShortVideosView: View {
     @MainActor
     private func openDirectory() async {
         guard let client = model.apiClient, let asset = currentAsset, let rootId = asset.rootId,
-              let roots = try? await client.libraryRoots(),
+              let roots = try? await client.moduleDirectories(),
               let root = roots.first(where: { $0.id == rootId }) else { return }
         directoryTarget = HomeDirectoryTarget(
             root: root,

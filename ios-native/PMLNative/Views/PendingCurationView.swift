@@ -26,7 +26,6 @@ private struct PlayableVideoTarget: Identifiable {
 
 private struct FolderPreviewTarget: Identifiable {
     let id = UUID()
-    let rootId: String
     let path: String
     let name: String
 }
@@ -35,7 +34,6 @@ struct PendingProjectCard: Identifiable, Hashable {
     let id: String
     let name: String
     let path: String
-    let projectId: String?
     var totalCount: Int
     var readyCount: Int
     var isLoose: Bool
@@ -53,13 +51,11 @@ struct PendingCurationView: View {
 
     // 目录与元数据
     @State private var pendingPath = ""
-    @State private var vaultRoot = ""
     @State private var inboxPath = ""
-    @State private var roots: [LibraryRoot] = []
-    @State private var vaultAuthors: [VaultAuthorEntry] = []
-    @State private var categoryTree: [VaultCategoryNode] = []
+    @State private var moduleAuthors: [ModuleAuthorEntry] = []
+    @State private var destinations: [ModuleDestination] = []
     @State private var filterWords: [String] = []
-    @State private var savedAssignments: [String: CuratorItemAssignment?] = [:]
+    @State private var sessionItems: [String: PendingCurationItem] = [:]
     @State private var v2Context = PendingV2Context.empty
     @State private var deckSelectedModule: PendingModuleKind = .creators
     @State private var metaLoaded = false
@@ -142,55 +138,28 @@ struct PendingCurationView: View {
         return runningJob(for: project.path)
     }
 
-    /// 动态作者联合池（Federated Author Registry）：
-    /// 实时聚合存量基础作者 + 服务端后台已移动任务中的新作者 + 服务端草稿作者 + 本地会话已确认归纳作者
-    private var federatedAuthors: [VaultAuthorEntry] {
-        var authorMap: [String: VaultAuthorEntry] = [:]
+    /// 汇总模块创作者与当前项目已确认的作者。
+    private var federatedAuthors: [ModuleAuthorEntry] {
+        var authorMap: [String: ModuleAuthorEntry] = [:]
         let customSet = Set(filterWords.map { $0.lowercased() })
 
         // 1. 存量基础作者
-        for auth in vaultAuthors {
+        for auth in moduleAuthors {
             let key = auth.canonicalName.lowercased()
             authorMap[key] = auth
         }
 
-        // 2. 从服务端已保存草稿中提取已知新作者（支持跨项目热同步）
-        for (_, assignmentOpt) in savedAssignments {
-            guard let assignment = assignmentOpt,
-                  let author = assignment.author?.trimmingCharacters(in: CharacterSet(charactersIn: "【】[] ")),
-                  !author.isEmpty,
-                  let targetPath = assignment.targetVaultPath else { continue }
-            let key = author.lowercased()
-            if authorMap[key] == nil {
-                let catPath: String? = {
-                    if let slash = targetPath.lastIndex(of: "/") {
-                        return String(targetPath[..<slash])
-                    }
-                    return assignment.categoryPath
-                }()
-                let aliases = MediaOrganizer.splitAuthorAliases(author, customWords: customSet)
-                authorMap[key] = VaultAuthorEntry(
-                    id: "dynamic_\(author)",
-                    canonicalName: author,
-                    vaultPath: targetPath,
-                    categoryPath: catPath,
-                    aliases: aliases
-                )
-            }
-        }
-
-        // 3. 从当前已归纳条目中动态合并
         for item in assignedItems {
             guard let author = item.matchedAuthor?.trimmingCharacters(in: CharacterSet(charactersIn: "【】[] ")),
                   !author.isEmpty,
-                  let targetPath = item.targetVaultPath else { continue }
+                  let targetPath = item.targetDirectory else { continue }
             let key = author.lowercased()
             if authorMap[key] == nil {
                 let aliases = MediaOrganizer.splitAuthorAliases(author, customWords: customSet)
-                authorMap[key] = VaultAuthorEntry(
+                authorMap[key] = ModuleAuthorEntry(
                     id: "local_\(author)",
                     canonicalName: author,
-                    vaultPath: targetPath,
+                    directoryPath: targetPath,
                     categoryPath: item.matchedCategoryPath,
                     aliases: aliases
                 )
@@ -206,14 +175,15 @@ struct PendingCurationView: View {
 
         // 1. 若填写了作者名
         if !authorClean.isEmpty {
+            guard PendingV2Context.isComponent(authorClean) else { return nil }
             if !catPath.isEmpty {
                 return "\(catPath)/【\(authorClean)】"
             }
             if let hit = federatedAuthors.first(where: { $0.canonicalName.lowercased() == authorClean.lowercased() }),
-               let vp = hit.vaultPath, !vp.isEmpty {
+               let vp = hit.directoryPath, !vp.isEmpty {
                 return vp
             }
-            return vaultRoot.isEmpty ? nil : "\(vaultRoot)/【\(authorClean)】"
+            return nil
         }
 
         // 2. 若未填写作者名（留空），但选定了分类，直接归入该分类根目录（用户关键诉求：卡片免作者直接收纳）
@@ -224,37 +194,14 @@ struct PendingCurationView: View {
         return nil
     }
 
-    /// 最近使用的多级分类路径列表
     private var recentCategoryPaths: [String] {
         recentCategoriesRaw.split(separator: "|").map(String.init).filter { !$0.isEmpty }
     }
 
-    /// 所有无子节点的叶子分类（最后一级分类，优先推荐）
-    private var leafCategories: [VaultCategoryNode] {
-        MediaOrganizer.extractLeafCategories(categoryTree)
-    }
-
-    /// 解析最近使用的分类节点，用于胶囊展示
-    private var recentCategoryNodes: [VaultCategoryNode] {
-        let allFlat = MediaOrganizer.flattenCategories(categoryTree)
-        var result: [VaultCategoryNode] = []
-        for path in recentCategoryPaths {
-            if let hit = allFlat.first(where: { $0.path == path }) {
-                result.append(hit)
-            } else {
-                let clean = MediaOrganizer.cleanCategoryName(path)
-                result.append(VaultCategoryNode(
-                    id: path,
-                    rawName: path,
-                    cleanName: clean,
-                    fullDisplayName: clean,
-                    path: path,
-                    parentId: nil,
-                    children: []
-                ))
-            }
+    private var recentCategoryNodes: [ModuleDestination] {
+        recentCategoryPaths.prefix(6).compactMap { path in
+            destinations.first { $0.path == path }
         }
-        return Array(result.prefix(6))
     }
 
     private func recordRecentCategory(_ path: String) {
@@ -268,7 +215,7 @@ struct PendingCurationView: View {
         recentCategoriesRaw = list.joined(separator: "|")
     }
 
-    private func applyCategorySelection(_ cat: VaultCategoryNode) {
+    private func applyCategorySelection(_ cat: ModuleDestination) {
         deckCategoryPath = cat.path
         deckCategoryName = cat.fullDisplayName
         stickyCategoryPath = cat.path
@@ -364,6 +311,7 @@ struct PendingCurationView: View {
                         Image(systemName: "plus.rectangle.on.folder")
                     }
                     .accessibilityLabel("打包新项目")
+                    .disabled(inboxPath.isEmpty || pendingPath.isEmpty)
 
                     Menu {
                         Button {
@@ -407,8 +355,7 @@ struct PendingCurationView: View {
         }
         .sheet(isPresented: $showInboxPackSheet) {
             PendingInboxPackSheet(
-                inboxPath: inboxPath,
-                inboxRootId: root(for: inboxPath)?.id
+                inboxPath: inboxPath
             ) {
                 await reloadAll(forceRefresh: true)
                 showHUD("已打包新待整理项目")
@@ -418,9 +365,8 @@ struct PendingCurationView: View {
         .sheet(item: $advancedPickerItem) { item in
             PendingAdvancedPickerSheet(
                 item: item,
-                vaultRoot: vaultRoot,
-                categoryTree: categoryTree,
-                authors: vaultAuthors
+                destinations: destinations,
+                authors: moduleAuthors
             ) { result in
                 applyAdvancedPickerResult(result, for: item)
             }
@@ -430,7 +376,6 @@ struct PendingCurationView: View {
         }
         .sheet(item: $activeFolderPreview) { target in
             PendingFolderPreviewSheet(
-                rootId: target.rootId,
                 folderPath: target.path,
                 folderName: target.name
             )
@@ -555,6 +500,9 @@ struct PendingCurationView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 44)
+                } else if pendingPath.isEmpty {
+                    NavigationLink("前往设置配置待收纳目录") { SettingsView() }
+                        .padding(.vertical, 44)
                 } else if filteredProjects.isEmpty {
                     VStack(spacing: 14) {
                         Image(systemName: "tray")
@@ -562,7 +510,7 @@ struct PendingCurationView: View {
                             .foregroundStyle(.secondary)
                         Text(projectSearchText.isEmpty ? "当前目录下暂无待整理项目" : "未找到匹配项目")
                             .font(.headline)
-                        Text("可点击右上角从云下载打包新项目")
+                        Text(inboxPath.isEmpty ? "如需打包新项目，请先配置离线下载收件箱" : "可点击右上角从云下载打包新项目")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -914,7 +862,7 @@ struct PendingCurationView: View {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .fill(Color(.secondarySystemFill))
 
-                    let thumbId = item.entry.assetId ?? item.entry.coverAssetId ?? folderCoverAssetIds[item.entry.path]
+                    let thumbId = item.entry.previewAssetId ?? folderCoverAssetIds[item.entry.path]
                     if let thumbId {
                         AssetThumbnailView(assetId: thumbId, contentMode: .fill) {
                             fallbackMediaBanner(for: item)
@@ -1032,7 +980,7 @@ struct PendingCurationView: View {
             // 紫色作者槽位：输入框 + 一键粘贴 + 免作者自动直接收纳
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Label("作者槽位", systemImage: "person.fill")
+                    Label("作者", systemImage: "person.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.purple)
                     let cleanAuth = deckAuthorInput.trimmingCharacters(in: CharacterSet(charactersIn: "【】[] "))
@@ -1105,7 +1053,7 @@ struct PendingCurationView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.accentColor)
                         Spacer()
-                        Text(deckSelectedModule == .creators ? "创作者自动套【】" : "直入二级目录")
+                        Text(deckSelectedModule == .creators ? "创作者自动套【】" : "选择模块目录")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -1113,10 +1061,14 @@ struct PendingCurationView: View {
                     // 第一级：5 大模块胶囊
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            ForEach(PendingModuleKind.allCases) { kind in
+                            ForEach(v2Context.availableKinds) { kind in
                                 let active = deckSelectedModule == kind
                                 Button {
                                     deckSelectedModule = kind
+                                    deckCategoryPath = v2Context.rootPath(for: kind)
+                                    deckCategoryName = deckCategoryPath.isEmpty ? "" : kind.label
+                                    stickyCategoryPath = deckCategoryPath
+                                    stickyCategoryName = deckCategoryName
                                     if kind != .creators {
                                         deckAuthorInput = ""
                                     }
@@ -1139,7 +1091,7 @@ struct PendingCurationView: View {
                     }
 
                     // 第二级：当前模块的二级选项（工作室 / 频道 / 模特 / 影片分类 / 漫画分类）
-                    let subs = v2Context.subOptions(for: deckSelectedModule, fallbackVaultRoot: vaultRoot)
+                    let subs = v2Context.subOptions(for: deckSelectedModule)
                     if !subs.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
@@ -1172,10 +1124,9 @@ struct PendingCurationView: View {
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
             }
 
-            // 绿色分类槽位：最近分类推荐 + 库内叶子分类 + 优先最后一级
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Label("分类槽位（优先最后一级叶子）", systemImage: "folder.fill")
+                    Label("模块目标目录", systemImage: "folder.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.green)
                     if !deckCategoryName.isEmpty {
@@ -1232,8 +1183,7 @@ struct PendingCurationView: View {
                             }
                         }
 
-                        // 3. 库中所有叶子分类节点（保证落在最后一级分类）
-                        ForEach(leafCategories.prefix(12)) { cat in
+                        ForEach(destinations.prefix(12)) { cat in
                             let isCurrent = deckCategoryPath == cat.path
                             let inRecent = recentCategoryNodes.contains(where: { $0.path == cat.path })
                             if !isCurrent && !inRecent {
@@ -1446,7 +1396,7 @@ struct PendingCurationView: View {
                                                 .foregroundStyle(.purple)
                                         }
                                     }
-                                    if let dest = item.targetVaultPath {
+                                    if let dest = item.targetDirectory {
                                         Text("→ \(dest)")
                                             .font(.system(.caption2, design: .monospaced))
                                             .foregroundStyle(.secondary)
@@ -1539,7 +1489,7 @@ struct PendingCurationView: View {
                         Text(item.entry.name)
                             .font(.caption.weight(.semibold))
                             .lineLimit(2)
-                        Text("→ \(item.targetVaultPath ?? "")")
+                        Text("→ \(item.targetDirectory ?? "")")
                             .font(.system(.caption2, design: .monospaced))
                             .foregroundStyle(Color.accentColor)
                             .lineLimit(2)
@@ -1622,11 +1572,11 @@ struct PendingCurationView: View {
             deckAuthorInput = ""
         }
 
-        // 2. 同步分类：优先使用条目命中的最深层分类；若无，使用上次记忆分类
-        if let cp = item.matchedCategoryPath, !cp.isEmpty {
+        // 优先使用匹配目录，其次沿用本次会话选中的有效目录。
+        if let cp = item.matchedCategoryPath, PendingV2Context.allows(cp, modules: v2Context.modules) {
             deckCategoryPath = cp
             deckCategoryName = item.matchedCategoryName ?? MediaOrganizer.cleanCategoryName(cp)
-        } else if !stickyCategoryPath.isEmpty {
+        } else if PendingV2Context.allows(stickyCategoryPath, modules: v2Context.modules) {
             deckCategoryPath = stickyCategoryPath
             deckCategoryName = stickyCategoryName
         } else {
@@ -1650,7 +1600,7 @@ struct PendingCurationView: View {
 
         assignItem(
             item,
-            targetVaultPath: dest,
+            targetDirectory: dest,
             author: authorClean,
             categoryPath: catPath,
             categoryName: catName,
@@ -1660,7 +1610,7 @@ struct PendingCurationView: View {
 
     private func applyAdvancedPickerResult(_ result: PendingAdvancedPickerResult, for item: PendingCurationItem) {
         if let newCat = result.newCategoryCreated {
-            categoryTree.append(newCat)
+            if !destinations.contains(where: { $0.path == newCat.path }) { destinations.append(newCat) }
         }
         if let aliasUpdate = result.updatedAliases, let client = model.apiClient {
             Task { try? await client.updateAuthorAliases(authorId: aliasUpdate.authorId, aliases: aliasUpdate.aliases) }
@@ -1672,7 +1622,7 @@ struct PendingCurationView: View {
         }
         assignItem(
             item,
-            targetVaultPath: result.targetVaultPath,
+            targetDirectory: result.targetDirectory,
             author: result.author,
             categoryPath: result.categoryPath,
             categoryName: result.categoryName,
@@ -1692,30 +1642,12 @@ struct PendingCurationView: View {
         await ensureMetaLoaded()
         let activeAuthors = federatedAuthors
         var autoAssignedCount = 0
-        var newAssignments: [String: CuratorItemAssignment?] = [:]
 
         for i in allItems.indices where !allItems[i].isAssigned {
             let analyzed = analyzeEntryWithV2(allItems[i].entry, authors: activeAuthors)
             allItems[i] = analyzed
-            if analyzed.isAssigned, let dest = analyzed.targetVaultPath {
-                autoAssignedCount += 1
-                newAssignments[analyzed.entry.path] = CuratorItemAssignment(
-                    targetVaultPath: dest,
-                    author: analyzed.matchedAuthor,
-                    categoryPath: analyzed.matchedCategoryPath,
-                    categoryName: analyzed.matchedCategoryName
-                )
-            }
-        }
-
-        // 同步持久化到服务端草稿
-        if !newAssignments.isEmpty {
-            for (k, v) in newAssignments {
-                savedAssignments[k] = v
-            }
-            if let client = model.apiClient {
-                Task { try? await client.saveCuratorAssignments(newAssignments) }
-            }
+            sessionItems[analyzed.id] = analyzed
+            if analyzed.isAssigned { autoAssignedCount += 1 }
         }
 
         // 更新项目卡片计数
@@ -1739,34 +1671,28 @@ struct PendingCurationView: View {
         }
     }
 
-    /// 结合 V2 五大模块智能匹配 + 既有候选词与草稿恢复引擎。
-    private func analyzeEntryWithV2(_ entry: RemoteBrowserEntry, authors: [VaultAuthorEntry]) -> PendingCurationItem {
+    private func analyzeEntryWithV2(_ entry: RemoteBrowserEntry, authors: [ModuleAuthorEntry]) -> PendingCurationItem {
         var analyzed = MediaOrganizer.analyzePendingEntry(
             entry,
             authors: authors,
-            categoryTree: categoryTree,
-            vaultRoot: vaultRoot,
-            customFilterWords: filterWords,
-            savedAssignments: savedAssignments
+            customFilterWords: filterWords
         )
-        // 已从服务端草稿恢复的保持不变
-        if analyzed.assignmentSource == .restoredDraft {
-            return analyzed
+        let filteredName = filterWords.reduce(entry.name) { name, word in
+            word.isEmpty ? name : name.replacingOccurrences(of: word, with: " ", options: .caseInsensitive)
         }
         if v2Context.isLoaded,
            let hit = PendingMatcherV2.match(
-               fileName: entry.name,
+               fileName: filteredName,
                isDirectory: entry.isDirectory,
-               context: v2Context,
-               fallbackVaultRoot: vaultRoot
-           ) {
+               context: v2Context
+           ), PendingV2Context.allows(hit.targetPath, modules: v2Context.modules) {
             analyzed.assignmentSource = hit.source
             analyzed.matchedAuthorId = hit.authorId
             analyzed.matchedAuthor = hit.authorName
             analyzed.matchedAlias = hit.matchedAlias
             analyzed.matchedCategoryPath = hit.categoryPath
             analyzed.matchedCategoryName = hit.categoryName
-            analyzed.targetVaultPath = hit.targetPath
+            analyzed.targetDirectory = hit.targetPath
             analyzed.isAnalyzed = true
         }
         return analyzed
@@ -1779,6 +1705,7 @@ struct PendingCurationView: View {
         await MainActor.run {
             if let idx = allItems.firstIndex(where: { $0.id == item.id }) {
                 allItems[idx] = analyzed
+                sessionItems[item.id] = analyzed
                 if currentDeckItem?.id == item.id {
                     syncDeckSlots(for: analyzed)
                 }
@@ -1804,57 +1731,36 @@ struct PendingCurationView: View {
 
     private func assignItem(
         _ item: PendingCurationItem,
-        targetVaultPath: String,
+        targetDirectory: String,
         author: String?,
         categoryPath: String?,
         categoryName: String?,
         source: PendingAssignmentSource
     ) {
-        guard let idx = allItems.firstIndex(where: { $0.id == item.id }) else { return }
-        allItems[idx].targetVaultPath = targetVaultPath
+        guard PendingV2Context.allows(targetDirectory, modules: v2Context.modules),
+              let idx = allItems.firstIndex(where: { $0.id == item.id }) else { return }
+        allItems[idx].targetDirectory = targetDirectory
         allItems[idx].matchedAuthor = author
         allItems[idx].matchedCategoryPath = categoryPath
         allItems[idx].matchedCategoryName = categoryName
         allItems[idx].assignmentSource = source
 
-        var toPersist: [String: CuratorItemAssignment?] = [
-            item.entry.path: CuratorItemAssignment(
-                targetVaultPath: targetVaultPath,
-                author: author,
-                categoryPath: categoryPath,
-                categoryName: categoryName
-            )
-        ]
-
+        sessionItems[item.id] = allItems[idx]
         // 同作者智能传播：自动把本批次其余包含同一作者名的未归纳项一并带入已归纳
         var propagatedCount = 0
         if let author, author.count >= 2 {
             let lowerAuth = author.lowercased()
             for i in allItems.indices where !allItems[i].isAssigned {
                 if allItems[i].entry.name.lowercased().contains(lowerAuth) {
-                    allItems[i].targetVaultPath = targetVaultPath
+                    allItems[i].targetDirectory = targetDirectory
                     allItems[i].matchedAuthor = author
                     allItems[i].matchedCategoryPath = categoryPath
                     allItems[i].matchedCategoryName = categoryName
                     allItems[i].assignmentSource = .propagated
-                    toPersist[allItems[i].entry.path] = CuratorItemAssignment(
-                        targetVaultPath: targetVaultPath,
-                        author: author,
-                        categoryPath: categoryPath,
-                        categoryName: categoryName
-                    )
+                    sessionItems[allItems[i].id] = allItems[i]
                     propagatedCount += 1
                 }
             }
-        }
-
-        // 同步持久化到服务端 curator_config.manualAssignments
-        for (k, v) in toPersist {
-            savedAssignments[k] = v
-        }
-        if let client = model.apiClient {
-            let payload = toPersist
-            Task { try? await client.saveCuratorAssignments(payload) }
         }
 
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -1867,15 +1773,11 @@ struct PendingCurationView: View {
 
     private func revertItemToTriage(_ item: PendingCurationItem) {
         guard let idx = allItems.firstIndex(where: { $0.id == item.id }) else { return }
-        allItems[idx].targetVaultPath = nil
+        allItems[idx].targetDirectory = nil
         allItems[idx].matchedAuthor = nil
         allItems[idx].matchedAlias = nil
         allItems[idx].assignmentSource = .none
-        savedAssignments.removeValue(forKey: item.entry.path)
-        if let client = model.apiClient {
-            let path = item.entry.path
-            Task { try? await client.saveCuratorAssignments([path: nil]) }
-        }
+        sessionItems[item.id] = allItems[idx]
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         showHUD("已退回待归纳")
     }
@@ -1890,13 +1792,12 @@ struct PendingCurationView: View {
 
     private func openItemMediaOrFolder(_ item: PendingCurationItem) {
         if item.entry.isDirectory {
-            guard let rootId = root(for: item.entry.path)?.id else { return }
-            activeFolderPreview = FolderPreviewTarget(rootId: rootId, path: item.entry.path, name: item.entry.name)
+            activeFolderPreview = FolderPreviewTarget(path: item.entry.path, name: item.entry.name)
             return
         }
         if item.entry.isVideo {
             Task {
-                if let source = await model.playbackSource(assetId: item.entry.assetId, remotePath: item.entry.path) {
+                if let source = await model.playbackSource(assetId: item.entry.indexedAssetId, remotePath: item.entry.path) {
                     activeVideoTarget = PlayableVideoTarget(url: source.url, title: item.entry.name, fallbackURL: source.fallbackURL)
                 }
             }
@@ -1911,14 +1812,10 @@ struct PendingCurationView: View {
     private func loadCoverIfNeeded(for item: PendingCurationItem) async {
         guard item.entry.isDirectory,
               folderCoverAssetIds[item.entry.path] == nil,
-              let client = model.apiClient,
-              let rootObj = root(for: item.entry.path) else { return }
-        if let page = try? await client.remoteChildren(rootId: rootObj.id, path: item.entry.path, refresh: false) {
-            if let firstMedia = page.items.first(where: { ($0.assetId != nil || $0.coverAssetId != nil) }) {
-                if let id = firstMedia.coverAssetId ?? firstMedia.assetId {
-                    folderCoverAssetIds[item.entry.path] = id
-                }
-            }
+              let client = model.apiClient else { return }
+        if let page = try? await client.listRemoteChildren(path: item.entry.path),
+           let id = page.items.compactMap(\.previewAssetId).first {
+            folderCoverAssetIds[item.entry.path] = id
         }
     }
 
@@ -1934,6 +1831,13 @@ struct PendingCurationView: View {
         busy = true
         defer { busy = false }
         do {
+            let modules = try await client.listLibraryModules()
+            guard payload.allSatisfy({ PendingV2Context.allows($0.target, modules: modules) }) else {
+                metaLoaded = false
+                showMoveVerifySheet = false
+                errorText = "目标目录已失效，请刷新并重新选择启用的模块目录。"
+                return
+            }
             let job = try await client.startCurateMoveJob(
                 projectPath: project.path,
                 projectName: project.name,
@@ -1970,7 +1874,7 @@ struct PendingCurationView: View {
             let stillRunningPaths = Set(latest.filter(\.isRunning).map(\.projectPath))
             let justFinished = runningProjectPaths.subtracting(stillRunningPaths)
             if hadRunning && !justFinished.isEmpty {
-                // 后台移动结束后自动触发 V2 五大模块索引重建，确保创作者/合集/图集立即更新
+                // 后台移动结束后刷新模块索引。
                 Task { _ = try? await client.rebuildModuleIndexes() }
                 if let selected = selectedProject, justFinished.contains(selected.path) {
                     await loadProjectItems(selected, forceRefresh: true)
@@ -1999,16 +1903,11 @@ struct PendingCurationView: View {
         errorText = ""
         defer { loadingProjects = false }
         do {
-            let config = try await client.directoryConfig()
+            let config = try await client.curatorConfig()
             pendingPath = config.pendingPath ?? ""
-            vaultRoot = config.vaultPath ?? ""
-            inboxPath = config.recentPath ?? ""
-            roots = try await client.libraryRoots()
-
-            if let curator = try? await client.curatorConfig() {
-                filterWords = curator.filterWords ?? []
-                savedAssignments = curator.manualAssignments ?? [:]
-            }
+            filterWords = config.filterWords
+            inboxPath = (try? await client.getOfflineDownloadConfig())?.inboxPath ?? ""
+            metaLoaded = false
 
             await refreshMoveJobs()
             await discoverProjects(forceRefresh: forceRefresh)
@@ -2033,25 +1932,21 @@ struct PendingCurationView: View {
         let loadedChannels = (try? await channelsReq) ?? []
         let loadedModels = (try? await modelsReq) ?? []
 
-        if !loadedModules.isEmpty {
-            let ctx = PendingV2Context(
-                modules: loadedModules,
-                studios: loadedStudios,
-                creators: loadedCreators,
-                channels: loadedChannels,
-                galleryModels: loadedModels
-            )
-            v2Context = ctx
-            categoryTree = PendingMatcherV2.buildCategoryTree(from: ctx, fallbackVaultRoot: vaultRoot)
-            vaultAuthors = PendingMatcherV2.buildAuthorEntries(from: ctx, fallbackVaultRoot: vaultRoot)
-        } else {
-            let customSet = Set(filterWords.map { $0.lowercased() })
-            if let meta = try? await client.domainMeta() {
-                categoryTree = MediaOrganizer.buildCategoryTree(from: meta.categories)
-                vaultAuthors = MediaOrganizer.buildAuthorEntries(from: meta.authors, customWords: customSet)
-            }
+        let ctx = PendingV2Context(
+            modules: loadedModules.filter(\.enabled),
+            studios: loadedStudios,
+            creators: loadedCreators,
+            channels: loadedChannels,
+            galleryModels: loadedModels
+        )
+        v2Context = ctx
+        destinations = PendingMatcherV2.buildDestinations(from: ctx)
+        moduleAuthors = PendingMatcherV2.buildAuthorEntries(from: ctx)
+        if !ctx.availableKinds.contains(deckSelectedModule), let first = ctx.availableKinds.first {
+            deckSelectedModule = first
         }
-        metaLoaded = true
+        metaLoaded = ctx.isLoaded
+        if destinations.isEmpty { errorText = "请在设置中启用模块并配置目标目录。" }
     }
 
     /// 取消 Pending 命名限制：待整理根目录下的任意可见子文件夹均为待整理项目；散装直属文件自动聚合为「散装文件」
@@ -2059,12 +1954,16 @@ struct PendingCurationView: View {
         guard let client = model.apiClient else { return }
         var cardMap: [String: PendingProjectCard] = [:]
 
-        if !pendingPath.isEmpty, let pendingRoot = root(for: pendingPath) {
-            var page = try? await client.remoteChildren(rootId: pendingRoot.id, path: pendingPath, refresh: forceRefresh)
-            if !forceRefresh, (page?.items.isEmpty ?? true) {
-                page = try? await client.remoteChildren(rootId: pendingRoot.id, path: pendingPath, refresh: true)
+        if !pendingPath.isEmpty {
+            let children: [RemoteBrowserEntry]
+            do {
+                children = try await client.allRemoteChildren(path: pendingPath, refresh: forceRefresh)
+            } catch {
+                if !pmlIsCancellation(error) { errorText = error.localizedDescription }
+                projects = []
+                return
             }
-            let visible = (page?.items ?? []).filter {
+            let visible = children.filter {
                 !$0.name.hasPrefix(".") && !$0.name.hasPrefix("@") && $0.name != "desktop.ini" && $0.name != "Thumbs.db"
             }
 
@@ -2076,7 +1975,6 @@ struct PendingCurationView: View {
                     id: entry.path,
                     name: entry.name,
                     path: entry.path,
-                    projectId: nil,
                     totalCount: 0,
                     readyCount: 0,
                     isLoose: false
@@ -2088,28 +1986,10 @@ struct PendingCurationView: View {
                     id: pendingPath,
                     name: "散装文件",
                     path: pendingPath,
-                    projectId: nil,
                     totalCount: looseFiles.count,
                     readyCount: 0,
                     isLoose: true
                 )
-            }
-        }
-
-        // 合并数据库 pending_projects 的统计数（仅用于展示徽章，不再过滤目录名）
-        if let domainProjects = try? await client.pendingProjects() {
-            for dp in domainProjects {
-                if let existing = cardMap[dp.sourcePath] {
-                    cardMap[dp.sourcePath] = PendingProjectCard(
-                        id: existing.id,
-                        name: existing.name,
-                        path: existing.path,
-                        projectId: dp.id,
-                        totalCount: existing.totalCount > 0 ? existing.totalCount : Int(dp.totalCount),
-                        readyCount: Int(dp.readyCount),
-                        isLoose: existing.isLoose || dp.isLoose
-                    )
-                }
             }
         }
 
@@ -2133,21 +2013,11 @@ struct PendingCurationView: View {
         guard let client = model.apiClient else { return }
 
         do {
-            // 按需加载极速元数据（0.01s）与最新过滤词/草稿
+            if forceRefresh { metaLoaded = false }
             await ensureMetaLoaded()
-            if let curator = try? await client.curatorConfig() {
-                filterWords = curator.filterWords ?? []
-                savedAssignments = curator.manualAssignments ?? [:]
-            }
-
-            // 仅探测项目下第一层直接子项（绝不再往下探测）
-            var loadedEntries: [RemoteBrowserEntry] = []
-            if let pendingRoot = root(for: project.path) {
-                var page = try await client.remoteChildren(rootId: pendingRoot.id, path: project.path, refresh: forceRefresh)
-                if !forceRefresh && page.items.isEmpty {
-                    page = try await client.remoteChildren(rootId: pendingRoot.id, path: project.path, refresh: true)
-                }
-                loadedEntries = page.items.filter { entry in
+            let children = try await client.allRemoteChildren(path: project.path, refresh: forceRefresh)
+            guard selectedProject?.id == project.id else { return }
+            let loadedEntries = children.filter { entry in
                     guard !entry.name.hasPrefix("."), !entry.name.hasPrefix("@"),
                           entry.name != "desktop.ini", entry.name != "Thumbs.db" else { return false }
                     // 如果是「散装文件」虚拟项目，只取根目录下的直属文件，不取子项目文件夹
@@ -2157,29 +2027,13 @@ struct PendingCurationView: View {
                     return true
                 }
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            }
 
-            // 两阶段秒开加载：只从服务端恢复已保存草稿，其余子项轻量初始化，进入待整理 0 秒延迟！
             allItems = loadedEntries.map { entry in
-                if let optionalSaved = savedAssignments[entry.path],
-                   let saved = optionalSaved,
-                   let savedTarget = saved.targetVaultPath,
-                   !savedTarget.isEmpty {
-                    return PendingCurationItem(
-                        entry: entry,
-                        assignmentSource: .restoredDraft,
-                        matchedAuthorId: nil,
-                        matchedAuthor: saved.author,
-                        matchedAlias: nil,
-                        matchedCategoryPath: saved.categoryPath,
-                        matchedCategoryName: saved.categoryName,
-                        targetVaultPath: savedTarget,
-                        candidateAuthorChips: [],
-                        isAnalyzed: true
-                    )
-                } else {
-                    return PendingCurationItem(entry: entry, isAnalyzed: false)
+                if let saved = sessionItems[entry.path], saved.entry == entry,
+                   PendingV2Context.allows(saved.targetDirectory ?? "", modules: v2Context.modules) {
+                    return saved
                 }
+                return PendingCurationItem(entry: entry)
             }
 
             if let idx = projects.firstIndex(where: { $0.id == project.id }) {
@@ -2202,7 +2056,13 @@ struct PendingCurationView: View {
 
     private func saveFilterWordsToServer(_ words: [String]) async {
         guard let client = model.apiClient else { return }
-        try? await client.saveCuratorFilterWords(words)
+        do {
+            try await client.saveCuratorConfig(pendingPath: nil, filterWords: words)
+            filterWords = words
+        } catch {
+            errorText = error.localizedDescription
+            return
+        }
         metaLoaded = false
         showHUD("已保存过滤词配置")
         if let selected = selectedProject {
@@ -2219,13 +2079,6 @@ struct PendingCurationView: View {
         } catch {
             errorText = "清理失败：\(error.localizedDescription)"
         }
-    }
-
-    private func root(for path: String) -> LibraryRoot? {
-        roots
-            .filter { path == $0.remotePath || path.hasPrefix($0.remotePath + "/") }
-            .sorted { $0.remotePath.count > $1.remotePath.count }
-            .first
     }
 
     private func showHUD(_ text: String) {

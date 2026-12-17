@@ -4,20 +4,20 @@ import Foundation
 
 enum PendingAssignmentSource: String, Hashable {
     case none
+    case matchedModule
     case matchedAuthor
     case matchedAlias
     case manual
     case propagated
-    case restoredDraft
 
     var badgeText: String {
         switch self {
         case .none: return "未指定"
+        case .matchedModule: return "命中模块"
         case .matchedAuthor: return "✨ 命中作者"
         case .matchedAlias: return "🏷️ 别名命中"
         case .manual: return "✋ 手动指定"
         case .propagated: return "🔗 同作者联动"
-        case .restoredDraft: return "💾 已保存草稿"
         }
     }
 }
@@ -30,9 +30,9 @@ struct PendingCurationItem: Identifiable, Hashable {
     var matchedAlias: String? = nil
     var matchedCategoryPath: String? = nil
     var matchedCategoryName: String? = nil
-    /// 最终物理目标目录（不含当前文件/文件夹名），如 `/115open/文件/{1-国产}/{1-原创}/{1-推特}/【小仙云】`
+    /// 启用模块内的目标目录，不含当前条目名称。
     /// 非空即属于「已归纳」，为空即属于「待归纳」
-    var targetVaultPath: String? = nil
+    var targetDirectory: String? = nil
     /// 从文件名提取的候选作者词（3~5 个，用于待归纳卡片快速点选）
     var candidateAuthorChips: [String] = []
     /// 标记是否已完成深度分析（用于秒开加载与按需即时分析）
@@ -40,35 +40,30 @@ struct PendingCurationItem: Identifiable, Hashable {
 
     var id: String { entry.path }
     var isAssigned: Bool {
-        guard let targetVaultPath else { return false }
-        return !targetVaultPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard let targetDirectory else { return false }
+        return !targetDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var finalMoveTargetPath: String? {
-        guard let dir = targetVaultPath, !dir.isEmpty else { return nil }
+        guard let dir = targetDirectory, !dir.isEmpty else { return nil }
         let trimmedDir = dir.hasSuffix("/") ? String(dir.dropLast()) : dir
         return "\(trimmedDir)/\(entry.name)"
     }
 }
 
-// MARK: - 多级分类树节点
-
-struct VaultCategoryNode: Identifiable, Hashable {
-    let id: String
-    let rawName: String
+struct ModuleDestination: Identifiable, Hashable {
+    var id: String { path }
     let cleanName: String
     let fullDisplayName: String
     let path: String
-    let parentId: String?
-    var children: [VaultCategoryNode] = []
 }
 
 // MARK: - 已整理库作者索引实体
 
-struct VaultAuthorEntry: Identifiable, Hashable {
+struct ModuleAuthorEntry: Identifiable, Hashable {
     let id: String
     let canonicalName: String
-    let vaultPath: String?
+    let directoryPath: String?
     let categoryPath: String?
     let aliases: [String]
 }
@@ -97,26 +92,6 @@ enum MediaOrganizer {
         "顶级", "反差", "母狗", "校花", "学生妹", "嫩妹", "口爆", "内射", "中出",
         // 4. 系统与占位关键字
         "pending", "未分类", "新建文件夹", "新建文件", "download", "inbox", "vault",
-    ]
-
-    /// 常见分类同义词与平台标签映射字典
-    static let categorySynonyms: [String: [String]] = [
-        "推特": ["twitter", "x.com", "推特", "推特网红", "推"],
-        "twitter": ["twitter", "x.com", "推特", "推特网红"],
-        "国产": ["国产", "国模", "自拍", "原创", "国产精品", "国产原创", "内陆", "大陆", "华语", "传媒"],
-        "探花": ["探花", "探花系列", "酒店", "约拍", "同城", "偷拍", "街拍", "大保健"],
-        "偷拍": ["偷拍", "厕拍", "抄底", "街拍"],
-        "自拍": ["自拍", "泄密", "流出", "情侣", "夫妻"],
-        "日韩": ["日韩", "日本", "韩国", "韩剧", "韩美", "jk", "女优", "av", "jav"],
-        "日本": ["日本", "日韩", "女优", "av", "jav"],
-        "欧美": ["欧美", "西方", "外模", "洋妞", "white", "ebony"],
-        "cosplay": ["cosplay", "cos", "角色扮演", "动漫cos", "二次元cos", "写真", "套图"],
-        "动漫": ["动漫", "同人", "二次元", "动画", "漫画", "acg", "番剧", "cg", "anime"],
-        "麻豆": ["麻豆", "麻豆传媒", "md传媒", "madou"],
-        "糖心": ["糖心", "糖心vlog", "txvlog", "糖心原档"],
-        "onlyfans": ["onlyfans", "of", "fansly"],
-        "91": ["91", "91制片厂", "91porn", "91大神"],
-        "fanbox": ["fanbox", "pixiv", "fantia", "patreon", "ci-en", "booth"],
     ]
 
     static func cleanCategoryName(_ raw: String) -> String {
@@ -333,192 +308,13 @@ enum MediaOrganizer {
         return Array(candidates.prefix(18))
     }
 
-    // MARK: - 分类树构建与最深层匹配
-
-    static func buildCategoryTree(from categories: [DomainMetaCategory]) -> [VaultCategoryNode] {
-        var nodeMap: [String: VaultCategoryNode] = [:]
-        for cat in categories {
-            guard let remotePath = cat.remotePath, !remotePath.isEmpty else { continue }
-            let clean = cleanCategoryName(cat.name)
-            let fullDisplay = cat.name
-                .split(separator: "/")
-                .map { cleanCategoryName(String($0)) }
-                .joined(separator: " / ")
-            nodeMap[cat.id] = VaultCategoryNode(
-                id: cat.id,
-                rawName: cat.name,
-                cleanName: clean,
-                fullDisplayName: fullDisplay,
-                path: remotePath,
-                parentId: cat.parentId,
-                children: []
-            )
-        }
-
-        // 递归组装父子层级
-        func attachChildren(for node: VaultCategoryNode) -> VaultCategoryNode {
-            var copy = node
-            let directChildren = nodeMap.values
-                .filter { $0.parentId == node.id }
-                .sorted { $0.rawName.localizedStandardCompare($1.rawName) == .orderedAscending }
-                .map { attachChildren(for: $0) }
-            copy.children = directChildren
-            return copy
-        }
-
-        let roots = nodeMap.values
-            .filter { node in
-                guard let pid = node.parentId, !pid.isEmpty else { return true }
-                return nodeMap[pid] == nil
-            }
-            .sorted { $0.rawName.localizedStandardCompare($1.rawName) == .orderedAscending }
-            .map { attachChildren(for: $0) }
-
-        return roots
-    }
-
-    static func flattenCategories(_ nodes: [VaultCategoryNode]) -> [VaultCategoryNode] {
-        var out: [VaultCategoryNode] = []
-        for node in nodes {
-            out.append(node)
-            out.append(contentsOf: flattenCategories(node.children))
-        }
-        return out
-    }
-
-    private static func isCategoryNameMatched(_ cleanNodeName: String, in lowerText: String) -> Bool {
-        let lowerNode = cleanNodeName.lowercased()
-        if lowerNode.count >= 2 && lowerText.contains(lowerNode) {
-            return true
-        }
-        for (key, synonyms) in categorySynonyms {
-            if lowerNode == key.lowercased() || lowerNode.contains(key.lowercased()) {
-                if synonyms.contains(where: { lowerText.contains($0.lowercased()) }) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    /// 优先命中树中最深层的叶子分类（分类通常落在最后一级叶子分类，叶子分类赋予绝对优先权）
-    static func findDeepestMatchedCategory(
-        for text: String,
-        tree: [VaultCategoryNode],
-        customWords: Set<String>
-    ) -> VaultCategoryNode? {
-        let lower = text.lowercased()
-        var best: (node: VaultCategoryNode, depth: Int, isLeaf: Bool)? = nil
-
-        func dfs(_ nodes: [VaultCategoryNode], depth: Int) {
-            for node in nodes {
-                if isCategoryNameMatched(node.cleanName, in: lower) {
-                    let isLeaf = node.children.isEmpty
-                    if let currentBest = best {
-                        var shouldReplace = false
-                        if isLeaf && !currentBest.isLeaf {
-                            // 叶子节点绝对优先
-                            shouldReplace = true
-                        } else if isLeaf == currentBest.isLeaf {
-                            if depth > currentBest.depth {
-                                shouldReplace = true
-                            } else if depth == currentBest.depth && node.cleanName.count > currentBest.node.cleanName.count {
-                                shouldReplace = true
-                            }
-                        }
-                        if shouldReplace {
-                            best = (node, depth, isLeaf)
-                        }
-                    } else {
-                        best = (node, depth, isLeaf)
-                    }
-                }
-                dfs(node.children, depth: depth + 1)
-            }
-        }
-
-        dfs(tree, depth: 1)
-        return best?.node
-    }
-
-    /// 提取分类树中的所有叶子分类节点（无子节点的最后一级分类）
-    static func extractLeafCategories(_ nodes: [VaultCategoryNode]) -> [VaultCategoryNode] {
-        var leaves: [VaultCategoryNode] = []
-        for node in nodes {
-            if node.children.isEmpty {
-                leaves.append(node)
-            } else {
-                leaves.append(contentsOf: extractLeafCategories(node.children))
-            }
-        }
-        return leaves
-    }
-
-    // MARK: - 作者索引构建（优先已整理库真实目录路径）
-
-    static func buildAuthorEntries(
-        from authors: [DomainMetaAuthor],
-        customWords: Set<String>
-    ) -> [VaultAuthorEntry] {
-        authors.map { a in
-            let explicit = (a.aliases ?? []).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-            let split = splitAuthorAliases(a.name, customWords: customWords)
-            var merged: [String] = []
-            var seen: Set<String> = [a.name.lowercased()]
-            for item in explicit + split {
-                let key = item.lowercased()
-                if !seen.contains(key) {
-                    seen.insert(key)
-                    merged.append(item)
-                }
-            }
-            let catPath: String?
-            if let vp = a.vaultPath, let slash = vp.lastIndex(of: "/") {
-                catPath = String(vp[..<slash])
-            } else {
-                catPath = nil
-            }
-            return VaultAuthorEntry(
-                id: a.id,
-                canonicalName: a.name,
-                vaultPath: a.vaultPath,
-                categoryPath: catPath,
-                aliases: merged
-            )
-        }
-    }
-
-    // MARK: - 核心单项分析器：过滤词 -> 优先匹配作者(进已归纳) -> 未命中进待归纳(自动记分类 + 推荐作者词)
-
     static func analyzePendingEntry(
         _ entry: RemoteBrowserEntry,
-        authors: [VaultAuthorEntry],
-        categoryTree: [VaultCategoryNode],
-        vaultRoot: String,
-        customFilterWords: [String],
-        savedAssignments: [String: CuratorItemAssignment?]
+        authors: [ModuleAuthorEntry],
+        customFilterWords: [String]
     ) -> PendingCurationItem {
         let customSet = Set(customFilterWords.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty })
         let candidates = extractAuthorCandidates(entry.name, customWords: customSet)
-
-        // 0. 优先恢复服务端保存的已归纳草稿
-        if let optionalSaved = savedAssignments[entry.path],
-           let saved = optionalSaved,
-           let savedTarget = saved.targetVaultPath,
-           !savedTarget.isEmpty {
-            return PendingCurationItem(
-                entry: entry,
-                assignmentSource: .restoredDraft,
-                matchedAuthorId: nil,
-                matchedAuthor: saved.author,
-                matchedAlias: nil,
-                matchedCategoryPath: saved.categoryPath,
-                matchedCategoryName: saved.categoryName,
-                targetVaultPath: savedTarget,
-                candidateAuthorChips: candidates,
-                isAnalyzed: true
-            )
-        }
 
         // 先对文件名移除自定义过滤词再匹配
         var cleanedName = entry.name
@@ -527,12 +323,12 @@ enum MediaOrganizer {
         }
 
         // 仅在已整理库存在真实目录路径的作者中优先匹配（避免漫画作者干扰）
-        let vaultAuthors = authors.filter { $0.vaultPath != nil && !($0.vaultPath?.isEmpty ?? true) }
+        let moduleAuthors = authors.filter { $0.directoryPath != nil && !($0.directoryPath?.isEmpty ?? true) }
 
         // 构建快速索引
-        var canonicalMap: [String: VaultAuthorEntry] = [:]
-        var aliasMap: [String: (author: VaultAuthorEntry, alias: String)] = [:]
-        for author in vaultAuthors {
+        var canonicalMap: [String: ModuleAuthorEntry] = [:]
+        var aliasMap: [String: (author: ModuleAuthorEntry, alias: String)] = [:]
+        for author in moduleAuthors {
             let key = author.canonicalName.trimmingCharacters(in: CharacterSet(charactersIn: "【】[]()（）# ")).lowercased()
             if !key.isEmpty { canonicalMap[key] = author }
             for alias in author.aliases {
@@ -547,7 +343,7 @@ enum MediaOrganizer {
         let bracketTokens = extractBracketTokens(cleanedName, customWords: customSet)
         for token in bracketTokens {
             let key = token.lowercased()
-            if let hit = canonicalMap[key], let vp = hit.vaultPath {
+            if let hit = canonicalMap[key], let vp = hit.directoryPath {
                 return PendingCurationItem(
                     entry: entry,
                     assignmentSource: .matchedAuthor,
@@ -556,12 +352,12 @@ enum MediaOrganizer {
                     matchedAlias: nil,
                     matchedCategoryPath: hit.categoryPath,
                     matchedCategoryName: hit.categoryPath.map { cleanCategoryName($0) },
-                    targetVaultPath: vp,
+                    targetDirectory: vp,
                     candidateAuthorChips: candidates,
                     isAnalyzed: true
                 )
             }
-            if let aliasHit = aliasMap[key], let vp = aliasHit.author.vaultPath {
+            if let aliasHit = aliasMap[key], let vp = aliasHit.author.directoryPath {
                 return PendingCurationItem(
                     entry: entry,
                     assignmentSource: .matchedAlias,
@@ -570,7 +366,7 @@ enum MediaOrganizer {
                     matchedAlias: aliasHit.alias,
                     matchedCategoryPath: aliasHit.author.categoryPath,
                     matchedCategoryName: aliasHit.author.categoryPath.map { cleanCategoryName($0) },
-                    targetVaultPath: vp,
+                    targetDirectory: vp,
                     candidateAuthorChips: candidates,
                     isAnalyzed: true
                 )
@@ -579,11 +375,11 @@ enum MediaOrganizer {
 
         // 2. 全文件名包含匹配（按作者名长度降序，避免短名误伤）
         let lowerCleaned = cleanedName.lowercased()
-        for author in vaultAuthors.sorted(by: { $0.canonicalName.count > $1.canonicalName.count }) where author.canonicalName.count >= 2 {
+        for author in moduleAuthors.sorted(by: { $0.canonicalName.count > $1.canonicalName.count }) where author.canonicalName.count >= 2 {
             let cleanAuthor = author.canonicalName.trimmingCharacters(in: CharacterSet(charactersIn: "【】[]()（）# ")).lowercased()
             if !isStopword(cleanAuthor, customWords: customSet),
                lowerCleaned.contains(cleanAuthor),
-               let vp = author.vaultPath {
+               let vp = author.directoryPath {
                 return PendingCurationItem(
                     entry: entry,
                     assignmentSource: .matchedAuthor,
@@ -592,7 +388,7 @@ enum MediaOrganizer {
                     matchedAlias: nil,
                     matchedCategoryPath: author.categoryPath,
                     matchedCategoryName: author.categoryPath.map { cleanCategoryName($0) },
-                    targetVaultPath: vp,
+                    targetDirectory: vp,
                     candidateAuthorChips: candidates,
                     isAnalyzed: true
                 )
@@ -604,7 +400,7 @@ enum MediaOrganizer {
             let lowerAlias = item.alias.lowercased()
             if !isStopword(lowerAlias, customWords: customSet),
                lowerCleaned.contains(lowerAlias),
-               let vp = item.author.vaultPath {
+               let vp = item.author.directoryPath {
                 return PendingCurationItem(
                     entry: entry,
                     assignmentSource: .matchedAlias,
@@ -613,26 +409,13 @@ enum MediaOrganizer {
                     matchedAlias: item.alias,
                     matchedCategoryPath: item.author.categoryPath,
                     matchedCategoryName: item.author.categoryPath.map { cleanCategoryName($0) },
-                    targetVaultPath: vp,
+                    targetDirectory: vp,
                     candidateAuthorChips: candidates,
                     isAnalyzed: true
                 )
             }
         }
 
-        // 3. 未命中作者 -> 进入「待归纳」；同时尝试自动识别最深层分类并预记
-        let matchedCat = findDeepestMatchedCategory(for: cleanedName, tree: categoryTree, customWords: customSet)
-        return PendingCurationItem(
-            entry: entry,
-            assignmentSource: .none,
-            matchedAuthorId: nil,
-            matchedAuthor: nil,
-            matchedAlias: nil,
-            matchedCategoryPath: matchedCat?.path,
-            matchedCategoryName: matchedCat?.fullDisplayName,
-            targetVaultPath: nil,
-            candidateAuthorChips: candidates,
-            isAnalyzed: true
-        )
+        return PendingCurationItem(entry: entry, candidateAuthorChips: candidates, isAnalyzed: true)
     }
 }

@@ -94,7 +94,7 @@ struct ComicFolderReaderView: View {
         var cursor: String?
         do {
             repeat {
-                let page = try await client.remoteChildren(rootId: target.root.id, path: target.path, cursor: cursor)
+                let page = try await client.listRemoteChildren(path: target.path, cursor: cursor)
                 collected.append(contentsOf: page.items.filter { $0.isImage })
                 cursor = page.nextCursor
             } while cursor != nil && collected.count < 800
@@ -106,11 +106,11 @@ struct ComicFolderReaderView: View {
                 if let direct = model.alistDirectURL(remotePath: entry.path) {
                     fallback = direct
                 } else {
-                    fallback = await model.imageSource(assetId: entry.assetId, remotePath: entry.path)?.url
+                    fallback = await model.imageSource(assetId: entry.indexedAssetId, remotePath: entry.path)?.url
                 }
                 guard let fallback else { continue }
                 sources.append(.remoteAsset(
-                    assetId: entry.assetId ?? "",
+                    assetId: entry.indexedAssetId ?? "",
                     remotePath: entry.path,
                     fallbackURL: fallback
                 ))

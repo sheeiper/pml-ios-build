@@ -3,29 +3,8 @@ import Foundation
 extension PMLAPIClient {
     // MARK: 收纳入库
 
-    func curatorConfig() async throws -> CuratorConfigPayload {
+    func curatorConfig() async throws -> CuratorConfig {
         try await command("get_curator_config")
-    }
-
-    func saveCuratorFilterWords(_ filterWords: [String]) async throws {
-        try await perform("save_curator_config", arguments: ["filterWords": filterWords])
-    }
-
-    func saveCuratorAssignments(_ assignments: [String: CuratorItemAssignment?]) async throws {
-        var encoded: [String: Any] = [:]
-        for (path, value) in assignments {
-            if let value {
-                var dict: [String: Any] = [:]
-                dict["targetVaultPath"] = value.targetVaultPath.map { $0 as Any } ?? NSNull()
-                dict["author"] = value.author.map { $0 as Any } ?? NSNull()
-                dict["categoryPath"] = value.categoryPath.map { $0 as Any } ?? NSNull()
-                dict["categoryName"] = value.categoryName.map { $0 as Any } ?? NSNull()
-                encoded[path] = dict
-            } else {
-                encoded[path] = NSNull()
-            }
-        }
-        try await perform("save_curator_config", arguments: ["manualAssignments": encoded])
     }
 
     func startCurateMoveJob(
@@ -60,13 +39,10 @@ extension PMLAPIClient {
         try await command("cancel_curate_move_job", arguments: ["jobId": jobId])
     }
 
-    func saveCuratorConfig(pendingPath: String?, targetVaultRoot: String?) async throws {
-        // Root paths are owned by the canonical V2 directory configuration.
-        // Preserve the other two domains while updating curation destinations.
-        var config = try await directoryConfig()
-        config.pendingPath = pendingPath
-        config.vaultPath = targetVaultRoot
-        _ = try await saveDirectoryConfig(config)
+    func saveCuratorConfig(pendingPath: String?, filterWords: [String]) async throws {
+        var arguments: [String: Any] = ["filterWords": filterWords]
+        if let pendingPath { arguments["pendingPath"] = pendingPath }
+        try await perform("save_curator_config", arguments: arguments)
     }
 
     func curateMoveItem(sourcePath: String, targetPath: String, isDirectory: Bool) async throws -> CurateMoveItemResult {
@@ -94,10 +70,6 @@ extension PMLAPIClient {
         )
     }
 
-    func purgePendingAssets(pendingPath: String) async throws {
-        try await perform("purge_pending_assets", arguments: ["pendingPath": pendingPath])
-    }
-
     func deleteEmptyPendingBatch(batchPath: String) async throws {
         try await perform("delete_empty_pending_batch", arguments: ["batchPath": batchPath])
     }
@@ -115,34 +87,20 @@ extension PMLAPIClient {
         return try resolve(raw)
     }
 
-    // MARK: 分类 / 合集
-
-    func libraryCategories(parentId: String? = nil, filter: String = "all") async throws -> [LibraryCategory] {
-        var arguments: [String: Any] = ["filter": filter]
-        if let parentId { arguments["parentId"] = parentId }
-        return try await command("list_library_categories", arguments: arguments)
-    }
-
-    func libraryCollections(
-        authorId: String? = nil,
-        categoryId: String? = nil
-    ) async throws -> [LibraryCollection] {
-        var arguments: [String: Any] = [:]
-        if let authorId { arguments["authorId"] = authorId }
-        if let categoryId { arguments["categoryId"] = categoryId }
-        return try await command("list_library_collections", arguments: arguments)
-    }
-
     func libraryAssets(
+        moduleId: String? = nil,
         filter: String = "all",
-        categoryId: String? = nil,
+        query: String? = nil,
+        parentPath: String? = nil,
         collectionId: String? = nil,
         authorId: String? = nil,
         limit: Int = 200,
         offset: Int = 0
     ) async throws -> [LibraryAsset] {
         var arguments: [String: Any] = ["filter": filter, "limit": limit, "offset": offset]
-        if let categoryId { arguments["categoryId"] = categoryId }
+        if let moduleId { arguments["moduleId"] = moduleId }
+        if let query { arguments["query"] = query }
+        if let parentPath { arguments["parentPath"] = parentPath }
         if let collectionId { arguments["collectionId"] = collectionId }
         if let authorId { arguments["authorId"] = authorId }
         return try await command("list_library_assets", arguments: arguments)

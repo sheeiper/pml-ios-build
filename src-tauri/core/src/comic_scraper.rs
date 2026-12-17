@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
-use crate::{comic_library, four_domains, media_library, AppHandle, State};
+use crate::{comic_library, library_db, media_library, AppHandle, State};
 
 fn now() -> i64 {
     SystemTime::now()
@@ -704,8 +704,7 @@ pub fn apply_comic_external_source(
     work_id: &str,
     cand: ComicExternalCandidate,
 ) -> Result<comic_library::ComicWorkDetail, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     apply_comic_external_source_with_conn(&conn, work_id, &cand, None)?;
     comic_library::get_comic_work_detail(app, work_id)
 }
@@ -735,7 +734,7 @@ pub fn start_comic_batch_scrape(
 
     tokio::spawn(async move {
         let queue: Vec<(String, String, Option<String>, Option<String>, bool)> = {
-            let conn = match four_domains::open_v2(&app) {
+            let conn = match library_db::open(&app) {
                 Ok(c) => c,
                 Err(e) => {
                     if let Ok(mut g) = comic_batch_cell().lock() {
@@ -834,7 +833,7 @@ pub fn start_comic_batch_scrape(
             let receipt = if let Some(cand) = hit {
                 let tags_added = cand.tags.len();
                 let src = cand.source.clone();
-                let save_res = four_domains::open_v2(&app).and_then(|conn| {
+                let save_res = library_db::open(&app).and_then(|conn| {
                     apply_comic_external_source_with_conn(&conn, &work_id, &cand, computed_sha1.as_deref())
                 });
                 match save_res {

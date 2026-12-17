@@ -39,7 +39,7 @@ struct ScanCenterView: View {
                                 Text("\(mod.entityCount) \(mod.entityUnitLabel) · \(mod.assetCount) 文件 · \(PMLFormatters.bytes(mod.totalBytes))")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                Text(mod.remotePath)
+                                Text(mod.allPaths.joined(separator: " · "))
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
                                     .lineLimit(1)
@@ -59,7 +59,7 @@ struct ScanCenterView: View {
                                 }
                             }
                             .buttonStyle(.bordered)
-                            .disabled(syncingModuleId != nil || rebuilding || busy)
+                            .disabled(!mod.enabled || mod.allPaths.isEmpty || syncingModuleId != nil || rebuilding || busy || progress?.running == true)
                         }
                         .padding(.vertical, 3)
                     }
@@ -100,7 +100,7 @@ struct ScanCenterView: View {
                 Button(busy ? "处理中…" : "全库扫描资料库") {
                     Task { await startScan() }
                 }
-                .disabled(busy || syncingModuleId != nil)
+                .disabled(busy || syncingModuleId != nil || progress?.running == true)
                 Button("重扫失败的目录") {
                     Task { await rescanFailed() }
                 }
@@ -189,52 +189,16 @@ struct ScanCenterView: View {
     private func startScan() async {
         guard let client = model.apiClient else { return }
         busy = true
+        defer { busy = false }
         errorText = ""
+        message = ""
         do {
-            let targets = try await scanTargets(client)
-            guard !targets.isEmpty else {
-                errorText = "请先在「媒体源」配置已整理与漫画目录"
-                busy = false
-                return
-            }
-            for root in targets {
-                try await client.startScan(rootId: root.id)
-                message = "扫描 \(root.remotePath)…"
-                for _ in 0..<1800 {
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    if let latest = try? await client.scanProgress() {
-                        progress = latest
-                        if !latest.running {
-                            if let error = latest.error, !error.isEmpty {
-                                errorText = error
-                            }
-                            break
-                        }
-                    }
-                }
-            }
-            _ = try? await client.rebuildModuleIndexes()
-            await load()
-            message = "全库扫描与模块索引重建完成"
+            try await client.scanLibrary()
+            message = "已启动全部启用模块的扫描"
+            startPolling()
         } catch {
             errorText = error.localizedDescription
         }
-        busy = false
-    }
-
-    private func scanTargets(_ client: PMLAPIClient) async throws -> [LibraryRoot] {
-        let config = try await client.directoryConfig()
-        let roots = try await client.libraryRoots()
-        var targets: [LibraryRoot] = []
-        if let vault = config.vaultPath,
-           let root = roots.first(where: { $0.remotePath == vault && $0.kind == "media" }) {
-            targets.append(root)
-        }
-        if let comics = config.comicsPath,
-           let root = roots.first(where: { $0.remotePath == comics && $0.kind == "comics" }) {
-            targets.append(root)
-        }
-        return targets
     }
 
     private func rescanFailed() async {
@@ -261,6 +225,7 @@ struct ScanCenterView: View {
                 if let latest = try? await client.scanProgress() {
                     progress = latest
                     if !latest.running {
+                        if let updated = try? await client.listLibraryModules() { modules = updated }
                         cache = try? await client.cacheStats()
                         message = latest.error ?? "扫描完成"
                         return

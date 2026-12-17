@@ -1378,10 +1378,16 @@ public struct MovieLibraryView: View {
                 }
             }
 
+            Section {
+                NavigationLink("管理影视模块与刮削目录") {
+                    LibraryModulesSettingsView()
+                }
+            }
+
             // 顶部 5 项 KPI 汇总 + 一键增量入库（与 Web 端布局完全一致）
             Section {
                 HStack(spacing: 0) {
-                    kpiCell(value: "\(batchStats?.totalWhitelistedVideos ?? 0)", label: "库内视频", color: .primary)
+                    kpiCell(value: "\(batchStats?.totalVideos ?? 0)", label: "库内视频", color: .primary)
                     kpiCell(value: "\(batchStats?.alreadyScraped ?? 0)", label: "已入库", color: .green)
                     kpiCell(value: "\(pureNewCount)", label: "待刮新片", color: .purple)
                     kpiCell(value: "\(failedCount)", label: "失败待重试", color: .orange)

@@ -307,8 +307,8 @@ struct CollectionsView: View {
         errorText = ""
         defer { syncing = false }
         do {
-            let result = try await client.scanLibraryModule(moduleId: "collections", full: false)
-            noticeText = "合集同步完成：扫描 \(result.scan.scanned) 项，共索引 \(result.rebuild.entityCount) 个合集"
+            let result = try await client.scanModules(kind: "collections")
+            noticeText = "合集同步完成：扫描 \(result.scanned) 项，共索引 \(result.entityCount) 个合集"
             await loadAll()
         } catch {
             errorText = "同步失败：\(error.localizedDescription)"

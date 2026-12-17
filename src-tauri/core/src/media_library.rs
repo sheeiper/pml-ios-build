@@ -1,3 +1,4 @@
+use crate::{library_modules, module_scan};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
@@ -134,25 +135,6 @@ pub enum LibraryRootKind {
     Comics,
 }
 
-impl LibraryRootKind {
-    fn from_str(value: &str) -> Result<Self, String> {
-        match value {
-            "media" => Ok(Self::Media),
-            "comics" => Ok(Self::Comics),
-            _ => Err("不支持的资料库类型".into()),
-        }
-    }
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryRoot {
-    id: String,
-    kind: LibraryRootKind,
-    remote_path: String,
-    created_at: i64,
-}
-
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderEntry {
@@ -174,20 +156,22 @@ pub struct RemoteDirectoryEntry {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteBrowserEntry {
-    path: String,
-    name: String,
-    is_directory: bool,
-    size_bytes: i64,
-    modified_at: Option<String>,
-    etag: Option<String>,
-    asset_id: Option<String>,
-    media_type: Option<String>,
-    thumbnail_source: Option<String>,
+    pub(crate) path: String,
+    pub(crate) name: String,
+    pub(crate) is_directory: bool,
+    pub(crate) size_bytes: i64,
+    pub(crate) modified_at: Option<String>,
+    pub(crate) etag: Option<String>,
+    pub(crate) asset_id: Option<String>,
+    pub(crate) media_type: Option<String>,
+    pub(crate) thumbnail_source: Option<String>,
     #[serde(skip)]
-    thumbnail_url: Option<Url>,
-    cover_asset_id: Option<String>,
-    duration_seconds: Option<i64>,
-    progress_seconds: Option<f64>,
+    pub(crate) thumbnail_url: Option<Url>,
+    pub(crate) cover_asset_id: Option<String>,
+    pub(crate) duration_seconds: Option<i64>,
+    pub(crate) progress_seconds: Option<f64>,
+    pub(crate) favorite: bool,
+    pub(crate) thumbnail_asset_id: Option<String>,
 }
 
 const BROWSE_PAGE_SIZE: usize = 100;
@@ -257,6 +241,10 @@ pub struct LibraryAsset {
     pub metadata_origin: Option<String>,
     pub content_hash: Option<String>,
     pub thumbnail_asset_id: Option<String>,
+    #[serde(default)]
+    pub progress_seconds: Option<f64>,
+    #[serde(default)]
+    pub favorite: bool,
 }
 
 #[derive(Serialize)]
@@ -311,17 +299,6 @@ pub struct AutomationSettings {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LibraryCategory {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) parent_id: Option<String>,
-    pub(crate) media_count: i64,
-    pub(crate) author_count: i64,
-    pub(crate) collection_count: i64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct LibraryAuthor {
     pub id: String,
     pub name: String,
@@ -331,20 +308,6 @@ pub struct LibraryAuthor {
     pub avatar_asset_id: Option<String>,
     pub cover_asset_id: Option<String>,
     pub banner_asset_id: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryCollection {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) author_id: Option<String>,
-    pub(crate) author_name: Option<String>,
-    pub(crate) root_id: String,
-    pub(crate) media_count: i64,
-    pub(crate) image_count: i64,
-    pub(crate) video_count: i64,
-    pub(crate) comic_count: i64,
 }
 
 #[derive(Serialize)]
@@ -364,6 +327,8 @@ pub struct LibraryOverview {
     pub(crate) missing_thumbnails: i64,
     pub(crate) last_scan_time: Option<i64>,
     pub(crate) duplicate_groups: i64,
+    pub(crate) gallery_sets: i64,
+    pub(crate) movies: i64,
 }
 
 #[derive(Clone, Serialize)]
@@ -764,46 +729,28 @@ fn natural_name_key(name: &str) -> String {
     key
 }
 
-/// Browse exactly one remote directory through AList's native API. SQLite is
-/// used only to register visible playable files
-/// so favorites, progress and the media proxy keep stable asset identifiers.
+/// Browse a module snapshot or list a provider directory live.
 pub async fn list_remote_children(
-    app: AppHandle,
-    state: State<'_, MediaLibraryState>,
-    root_id: String,
-    path: String,
-    cursor: Option<String>,
-    refresh: Option<bool>,
-    sort: Option<String>,
+    app: AppHandle, state: State<'_, MediaLibraryState>, path: String, cursor: Option<String>,
+    refresh: Option<bool>, sort: Option<String>,
 ) -> Result<RemoteBrowserPage, String> {
     let path = normalize_remote_path(&path)?;
     let sort = BrowseSort::parse(sort.as_deref().unwrap_or("name"))?;
     let offset = cursor.as_deref().map(|value| {
-        value.strip_prefix("v2-offset:").and_then(|value|value.parse::<usize>().ok())
-            .ok_or_else(||"目录页码无效，请刷新目录".to_owned())
+        value.strip_prefix("v2-offset:").and_then(|value| value.parse::<usize>().ok())
+            .ok_or("目录页码无效，请刷新目录")
     }).transpose()?.unwrap_or(0);
-    let value = crate::four_domains::compat_remote_children(
-        app,state,&root_id,&path,refresh.unwrap_or(false),sort.as_str(),
-    ).await?;
-    let entries=value.get("items").and_then(|v|v.as_array()).ok_or("V2 目录响应缺少条目")?;
-    let total=entries.len();
-    let items=entries.iter().skip(offset).take(BROWSE_PAGE_SIZE).map(|entry| {
-        let text=|key:&str|entry.get(key).and_then(|v|v.as_str()).map(ToOwned::to_owned);
-        Ok(RemoteBrowserEntry {
-            path:text("path").ok_or("V2 目录条目缺少路径")?,
-            name:text("name").ok_or("V2 目录条目缺少名称")?,
-            is_directory:entry.get("isDirectory").and_then(|v|v.as_bool()).unwrap_or(false),
-            size_bytes:entry.get("sizeBytes").and_then(|v|v.as_i64()).unwrap_or(0),
-            modified_at:text("modifiedAt"),etag:text("etag"),asset_id:text("assetId"),
-            media_type:text("mediaType"),thumbnail_source:text("thumbnailSource"),thumbnail_url:None,
-            cover_asset_id:text("coverAssetId"),
-            duration_seconds:entry.get("durationSeconds").and_then(|v|v.as_i64()),
-            progress_seconds:entry.get("progressSeconds").and_then(|v|v.as_f64()).filter(|n| n.is_finite()),
-        })
-    }).collect::<Result<Vec<_>,String>>()?;
+    let (items, summary, from_cache) =
+        module_scan::list_children(&app, state, &path, refresh.unwrap_or(false), sort.as_str()).await?;
+    let total = items.len();
     Ok(RemoteBrowserPage {
-        items,next_cursor:offset.checked_add(BROWSE_PAGE_SIZE).filter(|next|*next<total).map(|next|format!("v2-offset:{next}")),
-        from_local_cache:value.get("fromLocalCache").and_then(|v|v.as_bool()),sync_summary:None,
+        items: items.into_iter().skip(offset).take(BROWSE_PAGE_SIZE).collect(),
+        next_cursor: offset.checked_add(BROWSE_PAGE_SIZE).filter(|next| *next < total)
+            .map(|next| format!("v2-offset:{next}")),
+        from_local_cache: Some(from_cache),
+        sync_summary: summary.map(|scan| DirectorySyncSummary {
+            added: scan.added as usize, updated: scan.updated as usize, removed: scan.deleted as usize, total,
+        }),
     })
 }
 #[derive(Serialize)]
@@ -819,113 +766,54 @@ pub struct DirectorySyncSummary {
 /// Search the complete remote subtree through AList instead of limiting the
 /// result to the pages currently rendered by the browser.
 pub async fn search_remote_files(
-    app: AppHandle,
-    state: State<'_, MediaLibraryState>,
-    root_id: String,
-    parent_path: String,
-    keywords: String,
-    cursor: Option<String>,
+    app: AppHandle, state: State<'_, MediaLibraryState>, parent_path: String,
+    keywords: String, cursor: Option<String>,
 ) -> Result<RemoteSearchPage, String> {
-    let root_app = app.clone();
-    let lookup_id = root_id.clone();
-    let (domain, root_path) = tokio::task::spawn_blocking(move || {
-        let connection = open_media_database(&root_app)?;
-        connection
-            .query_row(
-                "SELECT domain, remote_path FROM domain_roots WHERE root_id = ?1",
-                params![lookup_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()
-            .map_err(database_error)?
-            .ok_or_else(|| "找不到资料库根目录".to_string())
-    })
-    .await
-    .map_err(|error| error.to_string())??;
-    let root_kind = if domain == "comics" {LibraryRootKind::Comics} else {LibraryRootKind::Media};
-    let root_path = normalize_remote_path(&root_path)?;
     let parent_path = normalize_remote_path(&parent_path)?;
-    let root_prefix = format!("{}/", root_path.trim_end_matches('/'));
-    if parent_path != root_path && !parent_path.starts_with(&root_prefix) {
-        return Err("请求目录不属于当前资料库根目录".into());
-    }
     let keywords = keywords.trim().to_owned();
     if keywords.is_empty() {
-        return Ok(RemoteSearchPage {
-            items: Vec::new(),
-            total: 0,
-            next_cursor: None,
-        });
+        return Ok(RemoteSearchPage { items: vec![], total: 0, next_cursor: None });
     }
-    let page = cursor
-        .as_deref()
-        .map(|value| {
-            value
-                .strip_prefix("search:")
-                .and_then(|value| value.parse::<i64>().ok())
-                .filter(|value| *value > 0)
-                .ok_or_else(|| "搜索页码无效".to_string())
-        })
-        .transpose()?
-        .unwrap_or(1);
+    let page = cursor.as_deref().map(|value| {
+        value.strip_prefix("search:").and_then(|value| value.parse::<i64>().ok())
+            .filter(|value| *value > 0).ok_or("搜索页码无效")
+    }).transpose()?.unwrap_or(1);
+    let offset = (page-1).checked_mul(BROWSE_PAGE_SIZE as i64).ok_or("搜索页码过大")?;
+    {
+        let db = open_media_database(&app)?;
+        let modules = library_modules::module_paths(&db, false).map_err(database_error)?;
+        if let Some(module) = library_modules::resolve_path(&modules, &parent_path) {
+            return module_scan::search_cached(&app, &db, module, &parent_path, &keywords, offset, BROWSE_PAGE_SIZE as i64)
+                .map(|(items,total)| RemoteSearchPage {
+                    items, total, next_cursor: (offset.saturating_add(BROWSE_PAGE_SIZE as i64)<total)
+                        .then(|| format!("search:{}",page+1)),
+                });
+        }
+    }
     let session = require_session(&state).await?;
     if session.provider == ProviderKind::CloudDrive2 {
-        let db_app = app.clone();
-        let db_root_id = root_id.clone();
-        let db_keywords = format!("%{keywords}%");
-        let db_parent_prefix = if parent_path == "/" {"/".to_owned()} else {format!("{}/",parent_path)};
-        let (items, total) = tokio::task::spawn_blocking(move || -> Result<(Vec<RemoteBrowserEntry>, i64), String> {
-            let connection = open_media_database(&db_app)?;
-            let total: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM assets WHERE root_id = ?1 AND file_name LIKE ?2 AND missing = 0 AND substr(remote_path,1,length(?3))=?3",
-                params![db_root_id, db_keywords, db_parent_prefix],
-                |row| row.get(0),
-            ).map_err(database_error)?;
-
-            let offset = (page - 1).checked_mul(BROWSE_PAGE_SIZE as i64).ok_or("搜索页码过大")?;
-            let mut stmt = connection.prepare(
-                "SELECT remote_path, file_name, size_bytes, id, media_type FROM assets
-                 WHERE root_id = ?1 AND file_name LIKE ?2 AND missing = 0 AND substr(remote_path,1,length(?3))=?3
-                 ORDER BY file_name COLLATE NOCASE,remote_path LIMIT ?4 OFFSET ?5"
-            ).map_err(database_error)?;
-            let rows = stmt.query_map(params![db_root_id, db_keywords, db_parent_prefix, BROWSE_PAGE_SIZE as i64, offset], |row| {
-                Ok(RemoteBrowserEntry {
-                    path: row.get(0)?,
-                    name: row.get(1)?,
-                    is_directory: false,
-                    size_bytes: row.get(2)?,
-                    modified_at: None,
-                    etag: None,
-                    asset_id: Some(row.get(3)?),
-                    media_type: Some(row.get(4)?),
-                    thumbnail_source: None,
-                    thumbnail_url: None,
-                    cover_asset_id: None,
-                    duration_seconds: None,
-                    progress_seconds: None,
-                })
-            }).map_err(database_error)?;
-            let mut result = Vec::new();
-            for r in rows {
-                if let Ok(entry) = r {
-                    result.push(entry);
+        let mut directories = std::collections::VecDeque::from([parent_path.clone()]);
+        let mut visited = HashSet::new();
+        let mut matches = Vec::new();
+        let needle = keywords.to_lowercase();
+        while let Some(directory) = directories.pop_front() {
+            if !visited.insert(directory.clone()) { continue; }
+            let entries = list_provider_entries(state.clone(), directory.clone()).await?;
+            for entry in entries {
+                if self::parent_path(&entry.path) != directory { continue; }
+                if entry.is_directory { directories.push_back(entry.path.clone()); }
+                if entry.name.to_lowercase().contains(&needle) {
+                    matches.push(module_scan::live_entry(entry, ""));
                 }
             }
-            Ok((result, total))
-        }).await.map_err(|error| error.to_string())??;
-
-        let next_cursor = if page.saturating_mul(BROWSE_PAGE_SIZE as i64) < total {
-            Some(format!("search:{}", page + 1))
-        } else {
-            None
-        };
+        }
+        matches.sort_by_cached_key(|entry| (!entry.is_directory, natural_name_key(&entry.name), entry.path.clone()));
+        let total = matches.len() as i64;
         return Ok(RemoteSearchPage {
-            items,
-            total,
-            next_cursor,
+            items: matches.into_iter().skip(offset as usize).take(BROWSE_PAGE_SIZE).collect(),
+            total, next_cursor: (offset.saturating_add(BROWSE_PAGE_SIZE as i64)<total).then(|| format!("search:{}",page+1)),
         });
     }
-
     let url = alist_api_url(&session.endpoint, "fs/search")?;
     let response = session
         .client
@@ -975,7 +863,6 @@ pub async fn search_remote_files(
         .or_else(|| data.get("filtered_total").and_then(|value| value.as_i64()))
         .unwrap_or(0);
     let entries = api_directory_entries(data).ok_or("AList API 未返回有效搜索列表")?;
-    let timestamp = now();
     let mut result = entries
         .into_iter()
         .filter_map(|entry| {
@@ -990,7 +877,7 @@ pub async fn search_remote_files(
                 format!("{parent}/{name}")
             };
             let remote_path = normalize_remote_path(&child).ok()?;
-            if !remote_path.starts_with(&root_prefix) || !(parent_path == "/" || remote_path.starts_with(&format!("{}/",parent_path.trim_end_matches('/')))) { return None; }
+            if !library_modules::path_under(&remote_path, &parent_path) || remote_path == parent_path { return None; }
             let is_directory = entry
                 .get("is_dir")
                 .or_else(|| entry.get("isDirectory"))
@@ -1027,15 +914,9 @@ pub async fn search_remote_files(
                 .and_then(|value| value.as_str())
                 .map(ToOwned::to_owned);
             let media_type = (!is_directory)
-                .then(|| media_type_for(root_kind, &remote_path))
+                .then(|| module_scan::media_type_for_kind("", &remote_path))
                 .flatten()
                 .map(ToOwned::to_owned);
-            let asset_id = media_type.as_ref().map(|_| {
-                format!(
-                    "asset-{:016x}",
-                    stable_hash(&format!("{domain}|{remote_path}"))
-                )
-            });
             Some(RemoteBrowserEntry {
                 path: remote_path,
                 name,
@@ -1043,13 +924,15 @@ pub async fn search_remote_files(
                 size_bytes,
                 modified_at,
                 etag,
-                asset_id,
+                asset_id: None,
                 media_type,
                 thumbnail_source: None,
                 thumbnail_url,
                 cover_asset_id: None,
                 duration_seconds: None,
                 progress_seconds: None,
+                favorite: false,
+                thumbnail_asset_id: None,
             })
         })
         .collect::<Vec<_>>();
@@ -1063,22 +946,6 @@ pub async fn search_remote_files(
         }
     }
     result.sort_by_cached_key(|entry| (!entry.is_directory, entry.name.to_lowercase()));
-    let playable = result
-        .iter()
-        .filter(|entry| entry.asset_id.is_some() && entry.media_type.is_some())
-        .cloned()
-        .collect::<Vec<_>>();
-    if !playable.is_empty() {
-        let registered = tokio::task::spawn_blocking(move || -> Result<HashMap<String,String>, String> {
-            let mut connection = open_media_database(&app)?;
-            register_search_assets_v2(&mut connection, &domain, &root_id, playable, timestamp)
-        })
-        .await
-        .map_err(|error| error.to_string())??;
-        for entry in &mut result {
-            if let Some(id) = registered.get(&entry.path) { entry.asset_id = Some(id.clone()); }
-        }
-    }
     let has_more = result.len() >= BROWSE_PAGE_SIZE
         && (total <= 0 || page.saturating_mul(BROWSE_PAGE_SIZE as i64) < total);
     Ok(RemoteSearchPage {
@@ -1088,127 +955,36 @@ pub async fn search_remote_files(
     })
 }
 
-fn register_search_assets_v2(
-    connection: &mut Connection,
-    domain: &str,
-    root_id: &str,
-    entries: Vec<RemoteBrowserEntry>,
-    timestamp: i64,
-) -> Result<HashMap<String,String>,String> {
-    let tx=connection.transaction().map_err(database_error)?;
-    let mut registered=HashMap::new();
-    for entry in entries {
-        let Some(id)=entry.asset_id else {continue};
-        let Some(media_type)=entry.media_type else {continue};
-        tx.execute(
-            "INSERT INTO assets(id,domain,root_id,remote_path,file_name,parent_path,media_type,size_bytes,etag,modified_at,missing,first_seen_at,last_seen_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11,?11)
-             ON CONFLICT(domain,remote_path) DO UPDATE SET root_id=excluded.root_id,file_name=excluded.file_name,parent_path=excluded.parent_path,
-             media_type=excluded.media_type,content_hash=CASE WHEN assets.size_bytes=excluded.size_bytes AND assets.etag IS excluded.etag THEN assets.content_hash ELSE NULL END,
-             size_bytes=excluded.size_bytes,etag=excluded.etag,modified_at=excluded.modified_at,missing=0,missing_since=NULL,missing_scan_count=0,last_seen_at=excluded.last_seen_at",
-            params![id,domain,root_id,entry.path,entry.name,parent_path(&entry.path),media_type,entry.size_bytes,entry.etag,entry.modified_at,timestamp],
-        ).map_err(database_error)?;
-        let actual_id:String=tx.query_row("SELECT id FROM assets WHERE domain=?1 AND remote_path=?2",params![domain,entry.path],|r|r.get(0)).map_err(database_error)?;
-        match domain {
-            "vault"=>{tx.execute("INSERT INTO vault_items(asset_id,updated_at) VALUES(?1,?2) ON CONFLICT(asset_id) DO NOTHING",params![actual_id,timestamp]).map_err(database_error)?;}
-            "comics" if media_type=="comicArchive"=>{tx.execute("INSERT INTO comic_archives(asset_id,updated_at) VALUES(?1,?2) ON CONFLICT(asset_id) DO NOTHING",params![actual_id,timestamp]).map_err(database_error)?;}
-            _=>{}
-        }
-        registered.insert(entry.path,actual_id);
-    }
-    tx.commit().map_err(database_error)?;
-    Ok(registered)
-}
-
-
-pub fn list_library_roots(app: AppHandle) -> Result<Vec<LibraryRoot>, String> {
-    let connection = crate::v2_config::open(&app)?;
-    let mut statement = connection.prepare(
-        "SELECT d.root_id,CASE WHEN d.domain='comics' THEN 'comics' ELSE 'media' END,
-                d.remote_path,COALESCE(r.created_at,d.updated_at)
-         FROM domain_roots d LEFT JOIN library_roots r ON r.id=d.root_id
-         ORDER BY d.domain,d.remote_path")
-        .map_err(database_error)?;
-    let rows = statement
-        .query_map([], |row| {
-            let kind: String = row.get(1)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                kind,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(database_error)?;
-    rows.map(|row| {
-        let (id, kind, remote_path, created_at) = row.map_err(database_error)?;
-        Ok(LibraryRoot {
-            id,
-            kind: LibraryRootKind::from_str(&kind)?,
-            remote_path,
-            created_at,
-        })
-    })
-    .collect()
-}
-
-pub async fn add_library_root(
-    app: AppHandle,
-    state: State<'_, MediaLibraryState>,
-    kind: LibraryRootKind,
-    remote_path: String,
-) -> Result<LibraryRoot, String> {
-    let _ = (app, state, kind, remote_path);
-    Err("V2 使用固定四域根目录，请通过目录配置指定域和路径".into())
-}
-
-pub fn remove_library_root(app: AppHandle, root_id: String) -> Result<(), String> {
-    let _ = (app, root_id);
-    Err("V2 不支持直接删除根目录，请通过目录配置清除对应域路径".into())
-}
-
 pub async fn scan_library(
     app: AppHandle,
     state: State<'_, MediaLibraryState>,
     root_id: Option<String>,
     folder_path: Option<String>,
 ) -> Result<ScanResult, String> {
-    let connection = crate::v2_config::open(&app)?;
-    let mut statement = connection.prepare(
-        "SELECT domain,root_id,remote_path FROM domain_roots ORDER BY domain"
-    ).map_err(database_error)?;
-    let configured = statement.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))
-        .map_err(database_error)?.collect::<Result<Vec<_>,_>>().map_err(database_error)?;
-    let mut roots = Vec::new();
-    let mut targets = HashMap::new();
-    if root_id.is_none() && folder_path.is_some() {
-        return Err("指定扫描目录时必须同时指定域根目录".into());
-    }
-    for (domain,id,path) in configured {
-        if let Some(wanted) = root_id.as_ref() {
-            if wanted != &id { continue; }
-        }
-        if let Some(folder) = folder_path.as_ref() {
-            let folder = normalize_remote_path(folder)?;
-            if folder != path && !folder.starts_with(&(path.trim_end_matches('/').to_owned()+"/")) {
-                return Err("扫描目录不在指定域根目录下".into());
+    let roots = library_modules::list_modules(&app)?.into_iter()
+        .filter(|module| module.enabled && root_id.as_ref().is_none_or(|id| id == &module.id))
+        .collect::<Vec<_>>();
+    let targets = match folder_path {
+        Some(path) => {
+            let id = root_id.ok_or("指定目录时需要 moduleId")?;
+            let path = normalize_remote_path(&path)?;
+            if !roots.iter().any(|m| m.id == id && m.remote_paths.iter().any(|root| library_modules::path_under(&path,root))) {
+                return Err("扫描目录不在指定模块内".into());
             }
-            targets.insert(id.clone(),vec![folder]);
+            Some(HashMap::from([(id, vec![path])]))
         }
-        roots.push(LibraryRoot { id,kind:if domain=="comics" {LibraryRootKind::Comics} else {LibraryRootKind::Media},remote_path:path,created_at:0 });
-    }
-    drop(statement);
-    drop(connection);
-    launch_scan(app,roots,state.scan_progress.clone(),if targets.is_empty(){None}else{Some(targets)})
+        None => None,
+    };
+    launch_scan(app, roots, state.scan_progress.clone(), targets)
 }
 
 fn launch_scan(
     app: AppHandle,
-    roots: Vec<LibraryRoot>,
+    roots: Vec<library_modules::LibraryModuleInfo>,
     progress: Arc<StdMutex<ScanProgress>>,
     targets: Option<HashMap<String, Vec<String>>>,
 ) -> Result<ScanResult, String> {
-    if roots.is_empty() { return Err("没有可扫描的域根目录".into()); }
+    if roots.is_empty() { return Err("没有可扫描的模块".into()); }
     {
         let mut current = progress.lock().unwrap_or_else(|e|e.into_inner());
         if current.running {
@@ -1219,7 +995,7 @@ fn launch_scan(
         current.phase="scanning".into();
         current.roots_total=roots.len();
         current.current_root=roots.first().map(|r|r.remote_path.clone());
-        current.message=format!("正在扫描 {} 个域根目录",roots.len());
+        current.message=format!("正在扫描 {} 个模块",roots.len());
     }
     crate::rt::spawn(async move {run_scan_library(app,roots,progress,targets).await;});
     Ok(ScanResult {roots_scanned:0,files_indexed:0,message:"扫描任务已在后台启动，可查看实时进度".into()})
@@ -1321,10 +1097,10 @@ pub async fn rescan_failed_directories(
             message: "当前没有待重扫的错误目录".into(),
         });
     }
-    let roots = list_library_roots(app.clone())?;
+    let roots = library_modules::list_modules(&app)?;
     let selected = roots
         .into_iter()
-        .filter(|root| targets.contains_key(&root.id))
+        .filter(|root| root.enabled && targets.contains_key(&root.id))
         .collect::<Vec<_>>();
     launch_scan(app, selected, state.scan_progress.clone(), Some(targets))
 }
@@ -1363,7 +1139,7 @@ fn update_scan_progress(
 
 async fn run_scan_library(
     app: AppHandle,
-    roots: Vec<LibraryRoot>,
+    roots: Vec<library_modules::LibraryModuleInfo>,
     progress: Arc<StdMutex<ScanProgress>>,
     targets: Option<HashMap<String, Vec<String>>>,
 ) {
@@ -1373,27 +1149,18 @@ async fn run_scan_library(
         let mut total=0usize;
         let mut errors=Vec::new();
         for (index,root) in roots.iter().enumerate() {
-            let domain:String = {
-                let connection=crate::v2_config::open(&app)?;
-                connection.query_row("SELECT domain FROM domain_roots WHERE root_id=?1",params![root.id],|r|r.get(0))
-                    .map_err(database_error)?
-            };
             let paths=targets.as_ref().and_then(|t|t.get(&root.id)).cloned();
-            let jobs=paths.clone().unwrap_or_else(||vec![root.remote_path.clone()]);
+            let jobs=paths.unwrap_or_else(||root.remote_paths.clone());
             let mut root_failed=Vec::new();
             for path in jobs {
                 update_scan_progress(&progress,|p| {
                     p.current_root=Some(root.remote_path.clone());p.current_directory=Some(path.clone());
-                    p.message=format!("正在增量扫描域 {}/{}：{}",index+1,roots.len(),path);
+                    p.message=format!("正在扫描模块 {}/{}：{}",index+1,roots.len(),path);
                 });
                 let state=app.state::<MediaLibraryState>();
-                let outcome=if paths.is_some() {
-                    crate::four_domains::scan_domain_subtree(app.clone(),state,&domain,&path).await
-                } else {
-                    crate::four_domains::scan_domain(app.clone(),state,&domain).await
-                };
+                let outcome = library_modules::scan_module_paths(app.clone(), state, &root.id, true, Some(&path)).await;
                 match outcome {
-                    Ok(summary)=>{total+=summary.scanned.max(0) as usize;}
+                    Ok(summary)=>{total+=summary.scan.scanned.max(0) as usize;}
                     Err(error)=>{root_failed.push(path.clone());errors.push(format!("{path}: {error}"));}
                 }
                 tokio::task::yield_now().await;
@@ -1411,13 +1178,13 @@ async fn run_scan_library(
         let connection=crate::v2_config::open(&app)?;
         pml_set_setting(&connection,SETTING_LAST_SCAN_TIME,Some(&now().to_string()))?;
         pml_set_setting(&connection,SETTING_LAST_SCAN_DURATION,Some(&started.elapsed().as_secs().to_string()))?;
-        Ok(ScanResult {roots_scanned:roots.len(),files_indexed:total,message:format!("已完成 {} 个域的 V2 索引",roots.len())})
+        Ok(ScanResult {roots_scanned:roots.len(),files_indexed:total,message:format!("已完成 {} 个模块的索引",roots.len())})
     }.await;
     update_scan_progress(&progress,|p| {
         p.running=false;p.percent=100.0;p.current_root=None;p.current_directory=None;
         match result {
             Ok(result)=>{p.phase="completed".into();p.message=result.message;p.files_found=result.files_indexed;p.roots_completed=result.roots_scanned;}
-            Err(error)=>{p.phase="failed".into();p.message="扫描失败；未完成域的原索引已保留，可重试错误目录".into();p.error=Some(error);}
+            Err(error)=>{p.phase="failed".into();p.message="扫描失败；未完成模块的原索引已保留，可重试错误目录".into();p.error=Some(error);}
         }
     });
 }
@@ -1431,12 +1198,12 @@ pub fn list_library_assets(
     query: Option<String>,
     author_id: Option<String>,
     collection_id: Option<String>,
-    category_id: Option<String>,
+    module_id: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
     parent_path: Option<String>,
 ) -> Result<Vec<LibraryAsset>, String> {
-    crate::v2_catalog::list_library_assets(app, filter, query, author_id, collection_id, category_id, limit, offset, parent_path)
+    crate::v2_catalog::list_library_assets(app, filter, query, author_id, collection_id, module_id, limit, offset, parent_path)
 }
 
 /// Returns a true-random, non-repeating shuffle of eligible short videos.
@@ -1489,7 +1256,7 @@ pub fn list_comic_folders(
         .prepare(
             "SELECT id, parent_path, media_type
              FROM assets
-             WHERE root_id = ?1 AND missing = 0
+             WHERE module_id = ?1 AND missing = 0
                AND remote_path >= ?2 AND remote_path < ?3
              ORDER BY
                CASE WHEN lower(file_name) GLOB 'cover.*' OR lower(file_name) GLOB 'poster.*' OR lower(file_name) GLOB 'folder.*' THEN 0
@@ -1547,7 +1314,7 @@ pub fn list_comic_folders(
             folder.cover_asset_id = Some(asset_id);
         }
     }
-    if let Ok(mut stmt) = connection.prepare("SELECT remote_path, cover_asset_id FROM directory_sync_state WHERE root_id = ?1 AND cover_asset_id IS NOT NULL") {
+    if let Ok(mut stmt) = connection.prepare("SELECT remote_path, cover_asset_id FROM directory_sync_state WHERE module_id = ?1 AND cover_asset_id IS NOT NULL") {
         if let Ok(rows) = stmt.query_map(params![root_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
             let mut custom_map = HashMap::new();
             for (p, cid) in rows.filter_map(Result::ok) {
@@ -1565,98 +1332,13 @@ pub fn list_comic_folders(
     Ok(result)
 }
 
-pub fn list_library_categories(
-    app: AppHandle,
-    filter: Option<String>,
-    parent_id: Option<String>,
-) -> Result<Vec<LibraryCategory>, String> {
-    crate::v2_catalog::list_library_categories(app, filter, parent_id)
-}
-
 pub fn list_library_authors(
     app: AppHandle,
-    category_id: Option<String>,
+    module_id: Option<String>,
     filter: Option<String>,
     author_id: Option<String>,
 ) -> Result<Vec<LibraryAuthor>, String> {
-    crate::v2_catalog::list_library_authors(app, category_id, filter, author_id)
-}
-
-pub fn list_library_collections(
-    app: AppHandle,
-    author_id: Option<String>,
-    parent_id: Option<String>,
-    category_id: Option<String>,
-) -> Result<Vec<LibraryCollection>, String> {
-    crate::v2_catalog::list_library_collections(app, author_id, parent_id, category_id)
-}
-
-pub fn assign_asset_metadata(
-    app: AppHandle,
-    asset_id: String,
-    author_name: Option<String>,
-    collection_name: Option<String>,
-) -> Result<(), String> {
-    let mut connection = open_media_database(&app)?;
-    let connection = connection.transaction().map_err(database_error)?;
-    let (root_id, domain, category_id): (String, String, Option<String>) = connection.query_row(
-        "SELECT asset.root_id, asset.domain, metadata.category_id FROM assets asset
-         LEFT JOIN vault_items metadata ON metadata.asset_id = asset.id WHERE asset.id = ?1 AND asset.missing = 0",
-        params![asset_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).map_err(|_| "找不到要归属的媒体文件".to_string())?;
-    if domain != "vault" && domain != "pending" {
-        return Err("仅媒体库和待整理域支持手动媒体归属".into());
-    }
-    if domain == "pending" && collection_name.as_ref().is_some_and(|name| !name.trim().is_empty()) {
-        return Err("待整理项目暂不支持手动合集，请移入媒体库后设置".into());
-    }
-    let author_name = author_name
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
-    let author_id = author_name
-        .as_ref()
-        .map(|name| ensure_author(&connection, name, "user"))
-        .transpose()?;
-    let collection_id = match collection_name
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-    {
-        Some(name) => Some(ensure_collection(
-            &connection,
-            &root_id,
-            author_id.as_deref(),
-            &name,
-            "user",
-        )?),
-        None => None,
-    };
-    if domain == "pending" {
-        let updated = connection.execute(
-            "UPDATE pending_items SET manual_author_id = ?2,
-             assignment_status = CASE WHEN ?2 IS NOT NULL AND COALESCE(manual_category_id,recommended_category_id) IS NOT NULL THEN 'ready' ELSE 'triage' END,
-             conflict_reason = NULL, updated_at = ?3 WHERE asset_id = ?1",
-            params![asset_id, author_id, now()],
-        ).map_err(database_error)?;
-        if updated == 0 {
-            return Err("待整理媒体缺少项目记录，请先刷新待整理目录".into());
-        }
-        connection.execute(
-            "UPDATE pending_projects SET
-             triage_count=(SELECT COUNT(*) FROM pending_items WHERE project_id=pending_projects.id AND assignment_status='triage'),
-             ready_count=(SELECT COUNT(*) FROM pending_items WHERE project_id=pending_projects.id AND assignment_status='ready' AND conflict_reason IS NULL),
-             updated_at=?2 WHERE id=(SELECT project_id FROM pending_items WHERE asset_id=?1)",
-            params![asset_id, now()],
-        ).map_err(database_error)?;
-    } else {
-        connection.execute(
-            "INSERT INTO vault_items (asset_id, category_id, author_id, collection_id, source, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'user', ?5)
-             ON CONFLICT(asset_id) DO UPDATE SET author_id = excluded.author_id, collection_id = excluded.collection_id, source = 'user', updated_at = excluded.updated_at",
-            params![asset_id, category_id, author_id, collection_id, now()],
-        ).map_err(database_error)?;
-    }
-    connection.commit().map_err(database_error)
+    crate::v2_catalog::list_library_authors(app, module_id, filter, author_id)
 }
 
 pub fn set_asset_duration(
@@ -1743,7 +1425,7 @@ pub fn get_cache_stats(app: AppHandle) -> Result<CacheStats, String> {
             .query_row("SELECT COUNT(*) FROM assets WHERE missing = 0", [], |row| row.get(0))
             .unwrap_or(0);
         let dirs: i64 = conn
-            .query_row("SELECT COUNT(*) FROM (SELECT domain,remote_path FROM provider_directory_entries WHERE is_directory=1 UNION SELECT domain,parent_path FROM assets WHERE missing=0)", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM (SELECT module_id,remote_path FROM provider_directory_entries WHERE is_directory=1 UNION SELECT module_id,parent_path FROM assets WHERE missing=0)", [], |row| row.get(0))
             .unwrap_or(0);
         (history, files, dirs)
     };
@@ -2917,9 +2599,9 @@ pub fn set_directory_cover(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     connection.execute(
-        "INSERT INTO directory_sync_state (root_id, remote_path, scanned_at, revision, cover_asset_id)
+        "INSERT INTO directory_sync_state (module_id, remote_path, scanned_at, revision, cover_asset_id)
          VALUES (?1, ?2, ?3, '', ?4)
-         ON CONFLICT(root_id, remote_path) DO UPDATE SET cover_asset_id = ?4",
+         ON CONFLICT(module_id, remote_path) DO UPDATE SET cover_asset_id = ?4",
         params![root_id, remote_path, now, cover_asset_id],
     ).map_err(database_error)?;
     let path = asset_thumbnail_path(&app, &cover_asset_id)?;
@@ -2976,9 +2658,9 @@ pub async fn upload_custom_cover(
         let saved_path = persist_thumbnail_jpeg_bytes(&app, &virtual_asset_id, &jpeg_bytes, None)?;
 
         connection.execute(
-            "INSERT INTO directory_sync_state (root_id, remote_path, scanned_at, revision, cover_asset_id)
+            "INSERT INTO directory_sync_state (module_id, remote_path, scanned_at, revision, cover_asset_id)
              VALUES (?1, ?2, ?3, '', ?4)
-             ON CONFLICT(root_id, remote_path) DO UPDATE SET cover_asset_id = ?4",
+             ON CONFLICT(module_id, remote_path) DO UPDATE SET cover_asset_id = ?4",
             params![root, remote_path, now, virtual_asset_id],
         ).map_err(database_error)?;
 
@@ -3012,18 +2694,14 @@ fn upsert_directory_cover_asset(
     size_bytes: i64,
     timestamp: i64,
 ) -> Result<(), String> {
-    let domain: String = connection.query_row(
-        "SELECT domain FROM domain_roots WHERE root_id = ?1",
-        params![root_id], |row| row.get(0),
-    ).map_err(|_| "找不到目录封面对应的 V2 媒体根目录".to_string())?;
     connection.execute(
-        "INSERT INTO assets (id, domain, root_id, remote_path, file_name, parent_path,
+        "INSERT INTO assets (id, module_id, remote_path, file_name, parent_path,
                              media_type, size_bytes, missing, first_seen_at, last_seen_at)
-         VALUES (?1, ?2, ?3, ?4, '.cover.jpg', '__pml_dir_covers__', 'image', ?5, 0, ?6, ?6)
-         ON CONFLICT(domain, remote_path) DO UPDATE SET
+         VALUES (?1, ?2, ?3, '.cover.jpg', '__pml_dir_covers__', 'image', ?4, 0, ?5, ?5)
+         ON CONFLICT(module_id, remote_path) DO UPDATE SET
              missing = 0, missing_since = NULL, missing_scan_count = 0,
-             size_bytes = ?5, last_seen_at = ?6",
-        params![asset_id, domain, root_id, remote_path, size_bytes, timestamp],
+             size_bytes = ?4, last_seen_at = ?5",
+        params![asset_id, root_id, remote_path, size_bytes, timestamp],
     ).map_err(database_error)?;
     Ok(())
 }
@@ -4906,26 +4584,10 @@ fn now() -> i64 {
 }
 
 
-// Media ids are canonical V2 ids. Never probe V1 before resolving playback or cache metadata.
+// All media IDs are resolved through the module database.
 fn open_media_database(app: &AppHandle) -> Result<Connection, String> {
-    crate::four_domains::ensure_v2(app)?;
-    let connection = crate::four_domains::open_v2(app)?;
-    ensure_media_cover_metadata(&connection)?;
-    Ok(connection)
+    crate::library_db::open(app)
 }
-
-fn ensure_media_cover_metadata(connection: &Connection) -> Result<(), String> {
-    // Custom covers are provider-directory metadata, not scan completion records.
-    connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS directory_sync_state (
-            root_id TEXT NOT NULL, remote_path TEXT NOT NULL,
-            scanned_at INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '',
-            cover_asset_id TEXT,
-            PRIMARY KEY(root_id, remote_path)
-        );",
-    ).map_err(database_error)
-}
-
 
 fn database_error(error: rusqlite::Error) -> String {
     format!("本地媒体库数据库错误：{error}")
@@ -5076,7 +4738,7 @@ fn library_provider_configuration(app: Option<&AppHandle>) -> Result<(ProviderKi
     Ok((ProviderKind::Alist, endpoint, token))
 }
 
-fn normalize_remote_path(value: &str) -> Result<String, String> {
+pub(crate) fn normalize_remote_path(value: &str) -> Result<String, String> {
     let trimmed = value.trim().replace('\\', "/");
     if trimmed.contains('\0') {
         return Err("目录路径无效".into());
@@ -5795,87 +5457,6 @@ fn summarize_api_error(message: &str) -> String {
     }
 }
 
-fn media_type_for(kind: LibraryRootKind, path: &str) -> Option<&'static str> {
-    let extension = extension(path);
-    match kind {
-        LibraryRootKind::Media
-            if matches!(
-                extension.as_str(),
-                "jpg"
-                    | "jpeg"
-                    | "png"
-                    | "webp"
-                    | "gif"
-                    | "heic"
-                    | "heif"
-                    | "avif"
-                    | "bmp"
-                    | "tif"
-                    | "tiff"
-                    | "jxl"
-                    | "svg"
-            ) =>
-        {
-            Some("image")
-        }
-        LibraryRootKind::Media
-            if matches!(
-                extension.as_str(),
-                "mp4"
-                    | "mkv"
-                    | "mov"
-                    | "avi"
-                    | "webm"
-                    | "m4v"
-                    | "ts"
-                    | "m2ts"
-                    | "mts"
-                    | "m4s"
-                    | "flv"
-                    | "mpeg"
-                    | "mpg"
-                    | "3gp"
-                    | "wmv"
-                    | "asf"
-                    | "rm"
-                    | "rmvb"
-                    | "ogv"
-                    | "f4v"
-                    | "vob"
-            ) =>
-        {
-            Some("video")
-        }
-        LibraryRootKind::Comics if matches!(extension.as_str(), "cbz" | "zip" | "epub" | "rar" | "cbr") => {
-            Some("comicArchive")
-        }
-        LibraryRootKind::Comics if extension == "pdf" => Some("pdf"),
-        LibraryRootKind::Comics
-            if matches!(
-                extension.as_str(),
-                "jpg"
-                    | "jpeg"
-                    | "png"
-                    | "webp"
-                    | "gif"
-                    | "avif"
-                    | "bmp"
-                    | "tif"
-                    | "tiff"
-                    | "jxl"
-                    | "svg"
-            ) =>
-        {
-            Some("comicPage")
-        }
-        _ => None,
-    }
-}
-
-
-
-
-
 // 借鉴 czkawka 极速分块哈希算法思想：
 // 针对网盘/NAS 场景，如果对几十 GB 的视频全量计算 SHA-256，会消耗巨大带宽和时间；
 // 采用 Range 请求仅读取文件前 64KB (Head) + 尾 64KB (Tail) 并附带 size_bytes 进行哈希，
@@ -5924,12 +5505,12 @@ struct DuplicateCandidate {
 
 fn load_duplicate_candidates(app: &AppHandle, root_id: Option<&str>) -> Result<Vec<DuplicateCandidate>, String> {
     let connection = open_media_database(app)?;
-    let sql = "SELECT id, root_id, remote_path, file_name, size_bytes, etag, modified_at, content_hash
+    let sql = "SELECT id, module_id, remote_path, file_name, size_bytes, etag, modified_at, content_hash
                FROM assets
-               WHERE missing = 0 AND size_bytes > 0 AND (?1 IS NULL OR root_id = ?1)
+               WHERE missing = 0 AND size_bytes > 0 AND (?1 IS NULL OR module_id = ?1)
                  AND size_bytes IN (
                    SELECT size_bytes FROM assets
-                   WHERE missing = 0 AND size_bytes > 0 AND (?1 IS NULL OR root_id = ?1)
+                   WHERE missing = 0 AND size_bytes > 0 AND (?1 IS NULL OR module_id = ?1)
                    GROUP BY size_bytes HAVING COUNT(*) > 1
                  )
                ORDER BY size_bytes DESC, file_name COLLATE NOCASE, id";
@@ -5944,9 +5525,9 @@ fn load_duplicate_candidates(app: &AppHandle, root_id: Option<&str>) -> Result<V
 }
 
 fn duplicate_groups_from_connection(connection: &Connection, root_id: Option<&str>) -> Result<Vec<DuplicateGroup>, String> {
-    let sql = "SELECT content_hash, id, root_id, file_name, remote_path, parent_path, media_type, size_bytes, modified_at
+    let sql = "SELECT content_hash, id, module_id, file_name, remote_path, parent_path, media_type, size_bytes, modified_at
                FROM assets
-               WHERE missing = 0 AND content_hash IS NOT NULL AND (?1 IS NULL OR root_id = ?1)
+               WHERE missing = 0 AND content_hash IS NOT NULL AND (?1 IS NULL OR module_id = ?1)
                ORDER BY size_bytes DESC, content_hash, file_name COLLATE NOCASE, id";
     let rows = connection.prepare(sql).map_err(database_error)?.query_map(params![root_id], |row| {
         Ok((
@@ -6032,7 +5613,7 @@ async fn duplicate_scan_worker(
             };
             if let Ok(content_hash) = hash_remote_asset(&source).await {
                 let written=open_media_database(&app).and_then(|connection| {
-                    connection.execute("UPDATE assets SET content_hash = ?1 WHERE id = ?2 AND root_id = ?3 AND remote_path = ?4 AND missing = 0 AND size_bytes = ?5 AND etag IS ?6 AND modified_at IS ?7 AND content_hash IS NULL",
+                    connection.execute("UPDATE assets SET content_hash = ?1 WHERE id = ?2 AND module_id = ?3 AND remote_path = ?4 AND missing = 0 AND size_bytes = ?5 AND etag IS ?6 AND modified_at IS ?7 AND content_hash IS NULL",
                         params![content_hash,candidate.id,candidate.root_id,candidate.remote_path,candidate.size_bytes,candidate.etag,candidate.modified_at]).map_err(database_error)
                 });
                 if let Err(error)=written {
@@ -6066,135 +5647,6 @@ async fn duplicate_scan_worker(
 pub fn list_duplicate_groups(app: AppHandle, root_id: Option<String>) -> Result<Vec<DuplicateGroup>, String> {
     let connection = open_media_database(&app)?;
     duplicate_groups_from_connection(&connection, root_id.as_deref())
-}
-
-/// 解析资产路径：分类（{xxx} / ｛xxx｝ 多级）、作者（【xxx】）、合集（其余段，多级）。
-/// P/V/图片/视频 等类型分隔段被跳过，从而自动合并到父合集。
-#[cfg(test)]
-struct ParsedPath {
-    categories: Vec<String>,
-    author: Option<String>,
-    collections: Vec<String>,
-}
-
-#[cfg(test)]
-fn parse_asset_path(root: &str, remote_path: &str) -> ParsedPath {
-    let root_depth = path_segments(root).len();
-    let parent = path_segments(&parent_path(remote_path));
-    let mut categories = Vec::new();
-    let mut author = None;
-    let mut collections = Vec::new();
-    for segment in parent.into_iter().skip(root_depth) {
-        if let Some(name) = category_marker(&segment) {
-            categories.push(name);
-        } else if let Some(name) = author_marker(&segment) {
-            if author.is_none() {
-                author = Some(name);
-            }
-        } else if is_type_marker(&segment) {
-            // 图片/视频分隔目录，跳过以便自动合并到父合集
-        } else {
-            collections.push(segment);
-        }
-    }
-    ParsedPath {
-        categories,
-        author,
-        collections,
-    }
-}
-
-#[cfg(test)]
-fn category_marker(segment: &str) -> Option<String> {
-    let trimmed = segment.trim();
-    // AList paths can contain either ASCII or full-width braces. Treat both
-    // forms as category markers so the same directory is classified after a
-    // full scan regardless of how it was named.
-    let name = if let Some(name) = trimmed.strip_prefix('{') {
-        name.strip_suffix('}')?
-    } else if let Some(name) = trimmed.strip_prefix('｛') {
-        name.strip_suffix('｝')?
-    } else {
-        return None;
-    }
-    .trim();
-    (!name.is_empty() && !name.contains(['{', '}', '｛', '｝'])).then(|| name.to_owned())
-}
-
-#[cfg(test)]
-fn author_marker(segment: &str) -> Option<String> {
-    let trimmed = segment.trim();
-    let name = trimmed.strip_prefix('【')?.strip_suffix('】')?.trim();
-    (!name.is_empty()).then(|| name.to_owned())
-}
-
-#[cfg(test)]
-fn is_type_marker(segment: &str) -> bool {
-    matches!(
-        normalize_name(segment).as_str(),
-        "p" | "v"
-            | "pic"
-            | "pics"
-            | "picture"
-            | "pictures"
-            | "image"
-            | "images"
-            | "photo"
-            | "photos"
-            | "video"
-            | "videos"
-            | "图片"
-            | "视频"
-            | "图像"
-            | "相册"
-    )
-}
-
-fn ensure_author(connection: &Connection, name: &str, origin: &str) -> Result<String, String> {
-    let normalized = name.trim();
-    if normalized.is_empty() {
-        return Err("作者名称不能为空".into());
-    }
-    if let Some(id) = connection
-        .query_row(
-            "SELECT id FROM authors WHERE name = ?1 COLLATE NOCASE",
-            params![normalized],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(database_error)?
-    {
-        return Ok(id);
-    }
-    let id = format!("author-{:016x}", stable_hash(&normalize_name(normalized)));
-    connection.execute("INSERT OR IGNORE INTO authors (id, name, aliases_json, origin, created_at) VALUES (?1, ?2, '[]', ?3, ?4)", params![id, normalized, origin, now()]).map_err(database_error)?;
-    Ok(id)
-}
-
-fn ensure_collection(
-    connection: &Connection,
-    root_id: &str,
-    author_id: Option<&str>,
-    name: &str,
-    origin: &str,
-) -> Result<String, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("合集名称不能为空".into());
-    }
-    let id = match author_id {
-        Some(author_id) => connection.query_row("SELECT id FROM collections WHERE root_id = ?1 AND author_id = ?2 AND name = ?3 COLLATE NOCASE AND parent_id IS NULL", params![root_id, author_id, name], |row| row.get::<_, String>(0)).optional().map_err(database_error)?,
-        None => connection.query_row("SELECT id FROM collections WHERE root_id = ?1 AND author_id IS NULL AND name = ?2 COLLATE NOCASE AND parent_id IS NULL", params![root_id, name], |row| row.get::<_, String>(0)).optional().map_err(database_error)?,
-    };
-    if let Some(id) = id {
-        return Ok(id);
-    }
-    let id = format!(
-        "collection-{:016x}",
-        stable_hash(&format!("{root_id}|{}|{name}", author_id.unwrap_or("")))
-    );
-    connection.execute("INSERT OR IGNORE INTO collections (id, root_id, author_id, name, parent_id, anchor_path, origin, created_at) VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6)", params![id, root_id, author_id, name, origin, now()]).map_err(database_error)?;
-    Ok(id)
 }
 
 fn path_segments(path: &str) -> Vec<String> {
@@ -6254,20 +5706,6 @@ fn thumbnail_key(file_name: &str, media_type: &str) -> Option<String> {
     Some(stem.to_lowercase())
 }
 
-fn normalize_name(value: &str) -> String {
-    value
-        .trim()
-        .to_lowercase()
-        .chars()
-        .filter(|value| {
-            !value.is_whitespace()
-                && !matches!(
-                    value,
-                    '[' | ']' | '【' | '】' | '(' | ')' | '（' | '）' | '_' | '-' | '.'
-                )
-        })
-        .collect()
-}
 fn stable_hash(value: &str) -> u64 {
     stable_hash_seeded(0, value)
 }
@@ -8434,21 +7872,10 @@ const SETTING_CURATOR_CONFIG: &str = "curator_config";
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct CuratorItemAssignment {
-    pub target_vault_path: Option<String>,
-    pub author: Option<String>,
-    pub category_path: Option<String>,
-    pub category_name: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default)]
 pub struct CuratorConfig {
     pub filter_words: Vec<String>,
     pub pending_path: Option<String>,
-    pub target_vault_root: Option<String>,
-    #[serde(default)]
-    pub manual_assignments: std::collections::HashMap<String, Option<CuratorItemAssignment>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -8456,8 +7883,6 @@ pub struct CuratorConfig {
 pub struct CuratorConfigUpdate {
     pub filter_words: Option<Vec<String>>,
     pub pending_path: Option<String>,
-    pub target_vault_root: Option<String>,
-    pub manual_assignments: Option<std::collections::HashMap<String, Option<CuratorItemAssignment>>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -8507,16 +7932,9 @@ pub fn get_curator_config_internal(app: &AppHandle) -> Result<CuratorConfig, Str
         .optional()
         .map_err(database_error)?;
 
-    let mut config: CuratorConfig = match val {
-        Some(json_str) => serde_json::from_str(&json_str)
-            .map_err(|e| format!("解析收纳过滤词配置失败: {e}"))?,
-        None => CuratorConfig::default(),
-    };
-    // Root paths have a single owner. Stale compatibility JSON must not
-    // resurrect a removed domain or silently redirect physical curation moves.
-    config.pending_path = canonical_domain_path(&connection, "pending")?;
-    config.target_vault_root = canonical_domain_path(&connection, "vault")?;
-    Ok(config)
+    val.map_or_else(|| Ok(CuratorConfig::default()), |value| {
+        serde_json::from_str(&value).map_err(|e| format!("解析收纳配置失败：{e}"))
+    })
 }
 
 pub fn get_curator_config(app: AppHandle) -> Result<CuratorConfig, String> {
@@ -8530,22 +7948,11 @@ pub fn save_curator_config(app: AppHandle, config: CuratorConfigUpdate) -> Resul
         current.filter_words = words;
     }
     if let Some(path) = config.pending_path {
-        current.pending_path = Some(path);
-    }
-    if let Some(root) = config.target_vault_root {
-        current.target_vault_root = Some(root);
-    }
-    if let Some(assignments) = config.manual_assignments {
-        for (path, item) in assignments {
-            match item {
-                Some(assigned) => {
-                    current.manual_assignments.insert(path, Some(assigned));
-                }
-                None => {
-                    current.manual_assignments.remove(&path);
-                }
-            }
-        }
+        current.pending_path = if path.trim().is_empty() { None } else {
+            let path = normalize_remote_path(&path)?;
+            if path == "/" { return Err("待收纳路径不能为云盘根目录".into()); }
+            Some(path)
+        };
     }
     let json_str = serde_json::to_string(&current)
         .map_err(|e| format!("序列化收纳配置失败: {e}"))?;
@@ -8693,19 +8100,10 @@ async fn webdav_move_item(
     }
 }
 
-fn sync_db_after_move(
-    app: &AppHandle,
-    source_path: &str,
-    target_path: &str,
-    _is_directory: bool,
-) -> Result<(), String> {
-    crate::v2_moves::reconcile(app, source_path, target_path)
-}
-
 fn moved_index_message(result: Result<(), String>) -> String {
     match result {
         Ok(()) => "物理移动成功，已同步库索引".into(),
-        Err(error) => format!("物理移动已成功，但 V2 库索引同步失败：{error}。请刷新索引；请勿重试物理移动。"),
+        Err(error) => format!("物理移动已成功，但模块索引同步失败：{error}。请刷新索引；请勿重试物理移动。"),
     }
 }
 
@@ -8717,6 +8115,9 @@ pub async fn curate_move_item(
     let source_path = normalize_remote_path(&request.source_path)?;
     let target_path = normalize_remote_path(&request.target_path)?;
 
+    if source_path == "/" || target_path == "/" || target_path.starts_with(&format!("{source_path}/")) {
+        return Err("禁止移动根目录或将目录移至其子目录".into());
+    }
     if source_path == target_path {
         return Ok(CurateMoveItemResult {
             success: false,
@@ -8739,12 +8140,7 @@ pub async fn curate_move_item(
     let move_res = webdav_move_item(&session, &source_path, &target_path, is_dir).await;
     match move_res {
         Ok(()) => {
-            let message = moved_index_message(sync_db_after_move(&app, &source_path, &target_path, is_dir));
-            // 移动成功后清理持久化指定记录
-            let _ = save_curator_config(app.clone(), CuratorConfigUpdate {
-                manual_assignments: Some([(source_path.clone(), None)].into_iter().collect()),
-                ..Default::default()
-            });
+            let message = moved_index_message(crate::v2_moves::reconcile(&app, &source_path, &target_path).await);
             Ok(CurateMoveItemResult {
                 success: true,
                 status: "MOVED".into(),
@@ -8771,7 +8167,7 @@ pub async fn curate_move_item(
             // 建目完成后再次执行移动
             match webdav_move_item(&session, &source_path, &target_path, is_dir).await {
                 Ok(()) => {
-                    let message = moved_index_message(sync_db_after_move(&app, &source_path, &target_path, is_dir));
+                    let message = moved_index_message(crate::v2_moves::reconcile(&app, &source_path, &target_path).await);
                     Ok(CurateMoveItemResult {
                         success: true,
                         status: "MOVED".into(),
@@ -9048,7 +8444,6 @@ pub async fn start_curate_move_job(
                 .next()
                 .unwrap_or(&item.source_path)
                 .to_owned();
-            let source_path_for_cleanup = item.source_path.clone();
 
             if let Ok(mut store) = curate_job_store().lock() {
                 if let Some(rec) = store.jobs.iter_mut().find(|r| r.snapshot.id == bg_job_id) {
@@ -9063,20 +8458,6 @@ pub async fn start_curate_move_job(
             match move_res {
                 Ok(res) => {
                     consecutive_failures = 0;
-                    let moved_or_skipped =
-                        res.status == "MOVED" || res.status == "SKIPPED_EXIST";
-                    if moved_or_skipped {
-                        // 自动清理该项在 curator_config 中的已归纳草稿记录
-                        let mut remove_map = std::collections::HashMap::new();
-                        remove_map.insert(source_path_for_cleanup, None);
-                        let _ = save_curator_config(
-                            app.clone(),
-                            CuratorConfigUpdate {
-                                manual_assignments: Some(remove_map),
-                                ..Default::default()
-                            },
-                        );
-                    }
                     if let Ok(mut store) = curate_job_store().lock() {
                         if let Some(rec) =
                             store.jobs.iter_mut().find(|r| r.snapshot.id == bg_job_id)
@@ -9214,22 +8595,24 @@ pub async fn delete_empty_pending_batch(
         return Err("禁止删除根目录".into());
     }
     {
-        let connection=open_media_database(&app)?;
-        validate_pending_subtree(&connection,&normalized)?;
+        let root = get_curator_config_internal(&app)?.pending_path.ok_or("请先配置待收纳目录")?;
+        if normalized == root || !library_modules::path_under(&normalized, &root) {
+            return Err("仅允许删除待收纳目录下的空批次".into());
+        }
     }
     let session = require_session(&state).await?;
 
     let entries = match list_directory(&session, &normalized).await {
         Ok(list) => list,
         Err(list_error) => match webdav_check_exists(&session, &normalized).await {
-            Ok(false) => { purge_pending_assets(app,normalized)?; return Ok(true); }
+            Ok(false) => { crate::v2_moves::purge(&app,&normalized)?; return Ok(true); }
             Ok(true) => return Err(format!("无法确认目录为空，已阻止删除：{list_error}")),
             Err(check_error) => return Err(format!("无法确认目录状态，已阻止删除：{list_error}; {check_error}")),
         }
     };
 
     // Hidden files are still content: deleting them would not be an empty-directory operation.
-    let non_hidden = entries;
+    let non_hidden = entries.into_iter().filter(|entry| entry.remote_path != normalized).collect::<Vec<_>>();
 
     if !non_hidden.is_empty() {
         return Err(format!(
@@ -9253,7 +8636,7 @@ pub async fn delete_empty_pending_batch(
         .map_err(|e| format!("删除网络请求失败: {e}"))?;
     let status = res.status();
     if status == StatusCode::NO_CONTENT || status == StatusCode::OK || status == StatusCode::NOT_FOUND {
-        purge_pending_assets(app,normalized)?;
+        crate::v2_moves::purge(&app,&normalized)?;
         Ok(true)
     } else {
         Err(format!("删除空目录失败: HTTP {status}"))
@@ -9266,6 +8649,9 @@ pub async fn curate_delete_file(
     file_path: String,
 ) -> Result<bool, String> {
     let normalized = normalize_remote_path(&file_path)?;
+    if normalized.split('/').filter(|s| !s.is_empty()).count() < 2 {
+        return Err("禁止删除云盘根目录及挂载点".into());
+    }
     let session = require_session(&state).await?;
     let delete_url = remote_url(&session.endpoint, &normalized)?;
     let method = Method::from_bytes(b"DELETE").map_err(|e| e.to_string())?;
@@ -9282,7 +8668,8 @@ pub async fn curate_delete_file(
         .map_err(|e| format!("删除网络请求失败: {e}"))?;
     let status = res.status();
     if status == StatusCode::NO_CONTENT || status == StatusCode::OK || status == StatusCode::NOT_FOUND {
-        let _ = purge_pending_assets(app, normalized);
+        crate::v2_moves::purge(&app, &normalized)
+            .map_err(|e|format!("云盘文件已删除，模块索引清理失败：{e}"))?;
         Ok(true)
     } else {
         Err(format!("删除文件失败: HTTP {status}"))
@@ -9327,7 +8714,7 @@ pub async fn pack_inbox_to_pending_batch(
         let dst = format!("{target_batch_path}/{name}");
         let move_res = webdav_move_item(&session, &src, &dst, false).await;
         if move_res.is_ok() {
-            let _ = sync_db_after_move(&app, &src, &dst, false);
+            let _ = crate::v2_moves::reconcile(&app, &src, &dst).await;
             moved_count += 1;
         }
     }
@@ -9336,36 +8723,6 @@ pub async fn pack_inbox_to_pending_batch(
         moved_count,
         target_batch_path,
     })
-}
-
-pub fn purge_pending_assets(app: AppHandle, pending_path: String) -> Result<usize, String> {
-    let mut connection = open_media_database(&app)?;
-    let normalized = normalize_remote_path(&pending_path)?;
-    let root_id=validate_pending_subtree(&connection,&normalized)?;
-    let prefix=format!("{}/",normalized.trim_end_matches('/'));
-    let parent=parent_path(&normalized);
-    let tx=connection.transaction().map_err(database_error)?;
-    let count=tx.execute("DELETE FROM assets WHERE domain='pending' AND (remote_path=?1 OR substr(remote_path,1,length(?2))=?2)",params![normalized,prefix]).map_err(database_error)?;
-    tx.execute("DELETE FROM provider_directory_entries WHERE domain='pending' AND (remote_path=?1 OR substr(remote_path,1,length(?2))=?2 OR parent_path=?3)",params![normalized,prefix,parent]).map_err(database_error)?;
-    tx.execute("DELETE FROM provider_directory_snapshots WHERE domain='pending' AND (parent_path=?1 OR substr(parent_path,1,length(?2))=?2 OR parent_path=?3)",params![normalized,prefix,parent]).map_err(database_error)?;
-    tx.execute("DELETE FROM directory_sync_state WHERE root_id=?1 AND (remote_path=?2 OR substr(remote_path,1,length(?3))=?3 OR remote_path=?4)",params![root_id,normalized,prefix,parent]).map_err(database_error)?;
-    tx.execute("UPDATE pending_projects SET
-        total_count=(SELECT COUNT(*) FROM pending_items WHERE project_id=pending_projects.id),
-        triage_count=(SELECT COUNT(*) FROM pending_items WHERE project_id=pending_projects.id AND assignment_status='triage'),
-        ready_count=(SELECT COUNT(*) FROM pending_items WHERE project_id=pending_projects.id AND assignment_status='ready' AND conflict_reason IS NULL),
-        updated_at=strftime('%s','now') WHERE root_id=?1",params![root_id]).map_err(database_error)?;
-    tx.execute("DELETE FROM pending_projects WHERE root_id=?1 AND total_count=0 AND (source_path=?2 OR substr(source_path,1,length(?3))=?3)",params![root_id,normalized,prefix]).map_err(database_error)?;
-    tx.commit().map_err(database_error)?;
-    Ok(count)
-}
-
-fn validate_pending_subtree(connection:&Connection,path:&str)->Result<String,String> {
-    let (root_id,root):(String,String)=connection.query_row("SELECT root_id,remote_path FROM domain_roots WHERE domain='pending'",[],|r|Ok((r.get(0)?,r.get(1)?))).map_err(database_error)?;
-    let root=normalize_remote_path(&root)?;
-    if path==root || !path.starts_with(&format!("{}/",root.trim_end_matches('/'))) {
-        return Err("仅允许清理待收纳域内的批次子目录，禁止清理域根目录或其他域".into());
-    }
-    Ok(root_id)
 }
 
 pub fn set_author_avatar(
@@ -9537,33 +8894,97 @@ fn build_asset_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryAsse
         metadata_origin: None,
         content_hash: None,
         thumbnail_asset_id: row.get(8)?,
+        progress_seconds: None,
+        favorite: false,
     })
 }
 
-pub fn ensure_preview_file_asset(connection: &Connection, root_id: &str, path: &str) -> Result<LibraryAsset, String> {
-    let clean_path=normalize_remote_path(path)?;
-    let (domain,root):(String,String)=connection.query_row("SELECT domain,remote_path FROM domain_roots WHERE root_id=?1",params![root_id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(database_error)?;
-    let root=normalize_remote_path(&root)?;
-    if clean_path==root || !clean_path.starts_with(&format!("{}/",root.trim_end_matches('/'))) {
-        return Err("预览文件不在指定域根目录内".into());
-    }
-    let root_kind=if domain=="comics" {LibraryRootKind::Comics} else {LibraryRootKind::Media};
-    let media_type=media_type_for(root_kind,&clean_path)
-        .or_else(||media_type_for(LibraryRootKind::Comics,&clean_path))
-        .ok_or("不支持预览此文件类型")?;
-    let id=format!("asset-{:016x}",stable_hash(&format!("{domain}|{clean_path}")));
-    connection.execute("INSERT INTO assets(id,domain,root_id,remote_path,file_name,parent_path,media_type,size_bytes,missing,first_seen_at,last_seen_at)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,0,0,?8,?8)
-        ON CONFLICT(domain,remote_path) DO UPDATE SET root_id=excluded.root_id,missing=0,missing_since=NULL,missing_scan_count=0,last_seen_at=excluded.last_seen_at",
-        params![id,domain,root_id,clean_path,file_name(&clean_path),parent_path(&clean_path),media_type,now()]).map_err(database_error)?;
-    let mut asset=connection.query_row("SELECT id,root_id,remote_path,file_name,parent_path,media_type,size_bytes,duration_seconds,thumbnail_asset_id FROM assets WHERE domain=?1 AND remote_path=?2 AND missing=0",params![domain,clean_path],build_asset_from_row).map_err(database_error)?;
-    asset.root_kind=root_kind;
+fn ensure_preview_file_asset(connection: &Connection, module: &library_modules::ModulePaths, path: &str) -> Result<LibraryAsset, String> {
+    let media_type = module_scan::media_type_for_kind(&module.kind, path).ok_or("不支持预览此文件类型")?;
+    let id = format!("asset-{:016x}", stable_hash(&format!("{}|{path}", module.id)));
+    connection.execute(
+        "INSERT INTO assets(id,module_id,remote_path,file_name,parent_path,media_type,first_seen_at,last_seen_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?7) ON CONFLICT(module_id,remote_path) DO NOTHING",
+        params![id,module.id,path,file_name(path),parent_path(path),media_type,now()],
+    ).map_err(database_error)?;
+    let mut asset = connection.query_row(
+        "SELECT id,module_id,remote_path,file_name,parent_path,media_type,size_bytes,duration_seconds,thumbnail_asset_id
+         FROM assets WHERE module_id=?1 AND remote_path=?2", params![module.id,path], build_asset_from_row,
+    ).map_err(database_error)?;
+    if module.kind == "comics" { asset.root_kind = LibraryRootKind::Comics; }
     Ok(asset)
+}
+
+fn build_raw_preview_asset(remote_path: &str, size_bytes: i64) -> Option<LibraryAsset> {
+    let media_type = module_scan::media_type_for_kind("media", remote_path)?;
+    Some(LibraryAsset {
+        id: format!("raw:{:016x}", stable_hash(remote_path)),
+        root_id: "staging".into(),
+        root_kind: LibraryRootKind::Media,
+        remote_path: remote_path.to_owned(),
+        file_name: file_name(remote_path),
+        parent_path: parent_path(remote_path),
+        media_type: media_type.to_owned(),
+        size_bytes,
+        duration_seconds: None,
+        category_id: None,
+        category_name: None,
+        author_id: None,
+        author_name: None,
+        collection_id: None,
+        collection_name: None,
+        metadata_origin: None,
+        content_hash: None,
+        thumbnail_asset_id: None,
+        progress_seconds: None,
+        favorite: false,
+    })
+}
+
+fn build_curation_preview_payload(mut assets: Vec<LibraryAsset>) -> Result<CurationPreviewPayload, String> {
+    if assets.is_empty() {
+        return Err("目录没有可预览媒体".into());
+    }
+    let first_video = assets.iter().find(|a| a.media_type == "video").cloned();
+    let first_comic = assets
+        .iter()
+        .find(|a| a.media_type == "comicArchive" || a.media_type == "comicPage" || a.media_type == "pdf")
+        .cloned();
+    let first_image = assets.iter().find(|a| a.media_type == "image").cloned();
+
+    if let Some(video) = first_video {
+        let video_list: Vec<LibraryAsset> = assets.into_iter().filter(|a| a.media_type == "video").collect();
+        Ok(CurationPreviewPayload {
+            asset: video,
+            comic_pages: Vec::new(),
+            playlist_items: video_list,
+        })
+    } else if let Some(comic) = first_comic {
+        Ok(CurationPreviewPayload {
+            asset: comic,
+            comic_pages: Vec::new(),
+            playlist_items: assets,
+        })
+    } else if let Some(image) = first_image {
+        let image_list: Vec<LibraryAsset> = assets.into_iter().filter(|a| a.media_type == "image").collect();
+        Ok(CurationPreviewPayload {
+            asset: image,
+            comic_pages: image_list.clone(),
+            playlist_items: image_list,
+        })
+    } else {
+        let first = assets.remove(0);
+        Ok(CurationPreviewPayload {
+            asset: first.clone(),
+            comic_pages: Vec::new(),
+            playlist_items: vec![first],
+        })
+    }
 }
 
 pub async fn prepare_curation_preview(
     app: AppHandle,
-    _state: State<'_, MediaLibraryState>,
+    state: State<'_, MediaLibraryState>,
     path: String,
     is_directory: bool,
 ) -> Result<CurationPreviewPayload, String> {
@@ -9571,83 +8992,58 @@ pub async fn prepare_curation_preview(
     let app_handle = app.clone();
     let path_clone = clean_path.clone();
 
-    tokio::task::spawn_blocking(move || {
+    let in_module = tokio::task::spawn_blocking(move || -> Result<Option<CurationPreviewPayload>, String> {
         let connection = open_media_database(&app_handle)?;
-        let root_id = {
-            let mut stmt = connection.prepare("SELECT root_id, remote_path FROM domain_roots").map_err(database_error)?;
-            let roots = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(database_error)?;
-            let mut best = String::new();
-            let mut longest = 0;
-            for r in roots {
-                if let Ok((rid, rpath)) = r {
-                    if (path_clone == rpath || path_clone.starts_with(&format!("{}/", rpath.trim_end_matches('/')))) && rpath.len() >= longest {
-                        longest = rpath.len();
-                        best = rid;
-                    }
-                }
-            }
-            if best.is_empty() {
-                return Err("预览路径不属于任何已配置域根目录".into());
-            } else {
-                best
-            }
+        let modules = library_modules::module_paths(&connection, false).map_err(database_error)?;
+        let Some(module) = library_modules::resolve_path(&modules, &path_clone) else {
+            return Ok(None);
         };
-
         if !is_directory {
-            let asset = ensure_preview_file_asset(&connection, &root_id, &path_clone)?;
-            Ok(CurationPreviewPayload {
+            let asset = ensure_preview_file_asset(&connection, module, &path_clone)?;
+            Ok(Some(CurationPreviewPayload {
                 asset: asset.clone(),
                 comic_pages: Vec::new(),
                 playlist_items: vec![asset],
-            })
+            }))
         } else {
             let mut stmt = connection.prepare(
-                "SELECT id, root_id, remote_path, file_name, parent_path, media_type, size_bytes, duration_seconds, thumbnail_asset_id
-                 FROM assets WHERE parent_path = ?1 AND root_id=?2 AND missing = 0 ORDER BY file_name COLLATE NOCASE,remote_path LIMIT 200"
+                "SELECT id, module_id, remote_path, file_name, parent_path, media_type, size_bytes, duration_seconds, thumbnail_asset_id
+                 FROM assets WHERE parent_path = ?1 AND module_id=?2 AND missing = 0 ORDER BY file_name COLLATE NOCASE,remote_path LIMIT 200"
             ).map_err(database_error)?;
-            let children = stmt.query_map(params![path_clone,root_id], build_asset_from_row).map_err(database_error)?;
+            let children = stmt.query_map(params![path_clone,module.id], build_asset_from_row).map_err(database_error)?;
             let mut assets = children.collect::<Result<Vec<_>,_>>().map_err(database_error)?;
-            let domain:String=connection.query_row("SELECT domain FROM domain_roots WHERE root_id=?1",params![root_id],|r|r.get(0)).map_err(database_error)?;
-            if domain=="comics" { for asset in &mut assets { asset.root_kind=LibraryRootKind::Comics; } }
-
-            if assets.is_empty() {
-                return Err("目录没有已索引的可预览媒体，请先刷新目录".into());
-            }
-
-            let first_video = assets.iter().find(|a| a.media_type == "video").cloned();
-            let first_comic = assets.iter().find(|a| a.media_type == "comicArchive" || a.media_type == "comicPage" || a.media_type == "pdf").cloned();
-            let first_image = assets.iter().find(|a| a.media_type == "image").cloned();
-
-            if let Some(video) = first_video {
-                let video_list: Vec<LibraryAsset> = assets.iter().filter(|a| a.media_type == "video").cloned().collect();
-                Ok(CurationPreviewPayload {
-                    asset: video,
-                    comic_pages: Vec::new(),
-                    playlist_items: video_list,
-                })
-            } else if let Some(comic) = first_comic {
-                Ok(CurationPreviewPayload {
-                    asset: comic,
-                    comic_pages: Vec::new(),
-                    playlist_items: assets,
-                })
-            } else if let Some(image) = first_image {
-                let image_list: Vec<LibraryAsset> = assets.iter().filter(|a| a.media_type == "image").cloned().collect();
-                Ok(CurationPreviewPayload {
-                    asset: image,
-                    comic_pages: image_list.clone(),
-                    playlist_items: image_list,
-                })
-            } else {
-                let first = assets.remove(0);
-                Ok(CurationPreviewPayload {
-                    asset: first.clone(),
-                    comic_pages: Vec::new(),
-                    playlist_items: vec![first],
-                })
-            }
+            if module.kind=="comics" { for asset in &mut assets { asset.root_kind=LibraryRootKind::Comics; } }
+            Ok(Some(build_curation_preview_payload(assets)?))
         }
-    }).await.map_err(|e| e.to_string())?
+    }).await.map_err(|e| e.to_string())??;
+
+    if let Some(payload) = in_module {
+        return Ok(payload);
+    }
+
+    // Outside library_modules (e.g. pending staging directory): synthesize raw preview directly from cloud FS.
+    if !is_directory {
+        let asset = build_raw_preview_asset(&clean_path, 0).ok_or("不支持预览此文件类型")?;
+        return Ok(CurationPreviewPayload {
+            asset: asset.clone(),
+            comic_pages: Vec::new(),
+            playlist_items: vec![asset],
+        });
+    }
+    let session = require_session(&state).await?;
+    let mut entries = list_directory(&session, &clean_path).await?;
+    entries.sort_by(|a, b| {
+        file_name(&a.remote_path)
+            .to_lowercase()
+            .cmp(&file_name(&b.remote_path).to_lowercase())
+    });
+    let assets: Vec<LibraryAsset> = entries
+        .into_iter()
+        .filter(|e| !e.is_collection && e.remote_path != clean_path)
+        .filter_map(|e| build_raw_preview_asset(&e.remote_path, e.size_bytes))
+        .take(200)
+        .collect();
+    build_curation_preview_payload(assets)
 }
 
 #[cfg(test)]
@@ -9671,79 +9067,9 @@ mod tests {
         assert_ne!(value["fingerprint"], "100|other|2026-11-10");
     }
 
-    #[test]
-    fn directory_config_uses_only_canonical_roots_and_preserves_clear() {
-        let c=Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE domain_roots(domain TEXT PRIMARY KEY,remote_path TEXT);
-            CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
-            INSERT INTO settings VALUES('dir.pending','/stale'),('curator_config','{\"pendingPath\":\"/stale\"}');
-            INSERT INTO domain_roots VALUES('pending','/canonical');").unwrap();
-        assert_eq!(directory_config_from_connection(&c).unwrap().pending_path.as_deref(),Some("/canonical"));
-        c.execute("DELETE FROM domain_roots",[]).unwrap();
-        assert!(directory_config_from_connection(&c).unwrap().pending_path.is_none());
-        assert!(canonical_domain_path(&c,"vault").unwrap().is_none());
-    }
 
-    #[test]
-    fn v2_preview_preserves_identity_and_enforces_root_boundary() {
-        let c=Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE domain_roots(domain TEXT,root_id TEXT,remote_path TEXT);
-            INSERT INTO domain_roots VALUES('vault','root','/vault');
-            CREATE TABLE assets(id TEXT PRIMARY KEY,domain TEXT,root_id TEXT,remote_path TEXT,file_name TEXT,parent_path TEXT,media_type TEXT,size_bytes INTEGER,missing INTEGER,first_seen_at INTEGER,last_seen_at INTEGER,missing_since INTEGER,missing_scan_count INTEGER DEFAULT 0,duration_seconds INTEGER,thumbnail_asset_id TEXT,UNIQUE(domain,remote_path));
-            INSERT INTO assets(id,domain,root_id,remote_path,file_name,parent_path,media_type,size_bytes,missing,first_seen_at) VALUES('imported','vault','root','/vault/a.mp4','a.mp4','/vault','video',77,1,5);").unwrap();
-        let asset=ensure_preview_file_asset(&c,"root","/vault/a.mp4").unwrap();
-        assert_eq!(asset.id,"imported");assert_eq!(asset.size_bytes,77);
-        assert_eq!(c.query_row("SELECT first_seen_at FROM assets",[],|r|r.get::<_,i64>(0)).unwrap(),5);
-        assert!(ensure_preview_file_asset(&c,"root","/vault-other/a.mp4").is_err());
-        assert!(ensure_preview_file_asset(&c,"root","/vault").is_err());
-        assert!(ensure_preview_file_asset(&c,"root","/vault/unsupported.txt").is_err());
-    }
 
-    #[test]
-    fn v2_search_registration_preserves_existing_identity() {
-        let mut connection=Connection::open_in_memory().unwrap();
-        connection.execute_batch("CREATE TABLE assets(id TEXT PRIMARY KEY,domain TEXT,root_id TEXT,remote_path TEXT,file_name TEXT,parent_path TEXT,media_type TEXT,size_bytes INTEGER,etag TEXT,modified_at TEXT,content_hash TEXT,missing INTEGER,missing_since INTEGER,missing_scan_count INTEGER DEFAULT 0,first_seen_at INTEGER,last_seen_at INTEGER,UNIQUE(domain,remote_path));
-            CREATE TABLE vault_items(asset_id TEXT PRIMARY KEY,updated_at INTEGER);
-            INSERT INTO assets(id,domain,root_id,remote_path,file_name,parent_path,media_type,size_bytes,missing,first_seen_at,last_seen_at) VALUES('imported','vault','root','/vault/nested/a.mp4','a.mp4','/vault/nested','video',1,1,5,5);").unwrap();
-        let entry=RemoteBrowserEntry {path:"/vault/nested/a.mp4".into(),name:"a.mp4".into(),is_directory:false,size_bytes:2,modified_at:None,etag:None,asset_id:Some("generated".into()),media_type:Some("video".into()),thumbnail_source:None,thumbnail_url:None,cover_asset_id:None,duration_seconds:None,progress_seconds:None};
-        let ids=register_search_assets_v2(&mut connection,"vault","root",vec![entry],10).unwrap();
-        assert_eq!(ids.get("/vault/nested/a.mp4").map(String::as_str),Some("imported"));
-        let row:(String,i64,i64,i64)=connection.query_row("SELECT parent_path,first_seen_at,last_seen_at,missing FROM assets",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
-        assert_eq!(row,("/vault/nested".into(),5,10,0));
-        assert_eq!(connection.query_row("SELECT asset_id FROM vault_items",[],|r|r.get::<_,String>(0)).unwrap(),"imported");
-    }
 
-    #[test]
-    fn v2_directory_cover_assets_keep_domain_and_first_seen() {
-        let connection = Connection::open_in_memory().unwrap();
-        connection.execute_batch(
-            "CREATE TABLE domain_roots(domain TEXT PRIMARY KEY, root_id TEXT);
-             INSERT INTO domain_roots VALUES('vault', 'vault-root');
-             CREATE TABLE assets(
-                 id TEXT PRIMARY KEY, domain TEXT NOT NULL, root_id TEXT NOT NULL,
-                 remote_path TEXT NOT NULL, file_name TEXT NOT NULL, parent_path TEXT NOT NULL,
-                 media_type TEXT NOT NULL, size_bytes INTEGER NOT NULL, missing INTEGER NOT NULL,
-                 first_seen_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL,
-                 missing_since INTEGER, missing_scan_count INTEGER NOT NULL DEFAULT 0,
-                 UNIQUE(domain, remote_path)
-             );",
-        ).unwrap();
-        ensure_media_cover_metadata(&connection).unwrap();
-        ensure_media_cover_metadata(&connection).unwrap();
-        upsert_directory_cover_asset(&connection, "dir_cover_test", "vault-root", "/vault/book/__custom_dir_cover__.jpg", 100, 10).unwrap();
-        connection.execute("UPDATE assets SET missing=1,missing_since=11,missing_scan_count=2", []).unwrap();
-        upsert_directory_cover_asset(&connection, "dir_cover_test", "vault-root", "/vault/book/__custom_dir_cover__.jpg", 200, 20).unwrap();
-        let row: (String, i64, i64, i64, i64, Option<i64>, i64) = connection.query_row(
-            "SELECT domain,size_bytes,first_seen_at,last_seen_at,missing,missing_since,missing_scan_count FROM assets",
-            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)),
-        ).unwrap();
-        assert_eq!(row, ("vault".into(), 200, 10, 20, 0, None, 0));
-        assert!(upsert_directory_cover_asset(&connection, "bad", "unknown-root", "/bad.jpg", 1, 30).is_err());
-        connection.execute(
-            "INSERT INTO directory_sync_state(root_id,remote_path,scanned_at,cover_asset_id) VALUES('vault-root','/vault/book',20,'dir_cover_test')", [],
-        ).unwrap();
-        assert_eq!(connection.query_row("SELECT cover_asset_id FROM directory_sync_state", [], |r| r.get::<_, String>(0)).unwrap(), "dir_cover_test");
-    }
 
     #[test]
     fn malformed_or_denied_webdav_listing_is_not_an_empty_directory() {
@@ -9762,25 +9088,7 @@ mod tests {
         assert_eq!(legacy_archive_path("/漫画/作品.zip").as_deref(), None);
     }
 
-    #[test]
-    fn recognizes_the_first_braced_directory_as_a_category() {
-        let parsed = parse_asset_path("/115/文件", "/115/文件/{国产}/{推特}/【作者】/合集/01.jpg");
-        assert_eq!(parsed.categories.first().map(String::as_str), Some("国产"));
-        assert_eq!(category_marker("{  韩国  }").as_deref(), Some("韩国"));
-        assert_eq!(category_marker("{分类"), None);
-    }
 
-    #[test]
-    fn recognizes_full_width_braced_directories_as_categories() {
-        let parsed = parse_asset_path(
-            "/115/文件",
-            "/115/文件/{国产}/｛1-推特｝/【作者】/合集/01.jpg",
-        );
-        assert_eq!(parsed.categories, vec!["国产", "1-推特"]);
-        assert_eq!(category_marker("｛  韩国  ｝").as_deref(), Some("韩国"));
-        assert_eq!(category_marker("｛分类"), None);
-        assert_eq!(category_marker("{分类｝"), None);
-    }
 
     #[test]
     fn directory_fingerprints_are_order_independent() {
@@ -9844,13 +9152,6 @@ mod tests {
         assert!(directory_has_reusable_fingerprint("/root", &marked_nested));
     }
 
-    #[test]
-    fn category_markers_do_not_become_author_or_collection_names() {
-        let parsed = parse_asset_path("/文件", "/文件/{国产}/【果果】/#果果 50V/01.jpg");
-        assert_eq!(parsed.categories, vec!["国产"]);
-        assert_eq!(parsed.author.as_deref(), Some("果果"));
-        assert_eq!(parsed.collections, vec!["#果果 50V"]);
-    }
 
     #[test]
     fn uses_a_browser_compatible_type_for_proxy_urls() {
@@ -9862,11 +9163,11 @@ mod tests {
     #[test]
     fn recognizes_common_media_extensions_that_are_not_browser_defaults() {
         assert_eq!(
-            media_type_for(LibraryRootKind::Media, "/照片/扫描件.tiff"),
+            crate::module_scan::media_type_for_kind("creators", "/照片/扫描件.tiff"),
             Some("image")
         );
         assert_eq!(
-            media_type_for(LibraryRootKind::Media, "/视频/片段.m2ts"),
+            crate::module_scan::media_type_for_kind("creators", "/视频/片段.m2ts"),
             Some("video")
         );
         assert!(is_comic_image_name("page.tiff"));
@@ -10117,20 +9418,6 @@ mod tests {
 
 // ===== 目录槽位与媒体源浏览（P4） =====
 
-const DIR_RECENT_KEY: &str = "dir_recent";
-const DIR_PENDING_KEY: &str = "dir_pending";
-const DIR_VAULT_KEY: &str = "dir_vault";
-const DIR_COMICS_KEY: &str = "dir_comics";
-
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct DirectoryConfig {
-    pub recent_path: Option<String>,
-    pub pending_path: Option<String>,
-    pub vault_path: Option<String>,
-    pub comics_path: Option<String>,
-}
-
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceDirectoryListing {
@@ -10173,101 +9460,6 @@ fn pml_basename(path: &str) -> String {
         .next()
         .unwrap_or_default()
         .to_string()
-}
-
-pub fn get_directory_config(app: AppHandle) -> Result<DirectoryConfig, String> {
-    let connection = crate::v2_config::open(&app)?;
-    directory_config_from_connection(&connection)
-}
-
-fn canonical_domain_path(connection: &Connection, domain: &str) -> Result<Option<String>, String> {
-    connection.query_row("SELECT remote_path FROM domain_roots WHERE domain=?1", [domain], |row| row.get(0))
-        .optional().map_err(database_error)
-}
-
-fn directory_config_from_connection(connection: &Connection) -> Result<DirectoryConfig, String> {
-    Ok(DirectoryConfig {
-        recent_path: canonical_domain_path(connection, "recent")?,
-        pending_path: canonical_domain_path(connection, "pending")?,
-        vault_path: canonical_domain_path(connection, "vault")?,
-        comics_path: canonical_domain_path(connection, "comics")?,
-    })
-}
-
-pub fn save_directory_config(app: AppHandle, config: DirectoryConfig) -> Result<DirectoryConfig, String> {
-    let normalize = |value: Option<String>| -> Result<Option<String>, String> {
-        match value {
-            Some(path) if !path.trim().is_empty() => Ok(Some(normalize_remote_path(&path)?)),
-            _ => Ok(None),
-        }
-    };
-    let config = DirectoryConfig {
-        recent_path: normalize(config.recent_path)?,
-        pending_path: normalize(config.pending_path)?,
-        vault_path: normalize(config.vault_path)?,
-        comics_path: normalize(config.comics_path)?,
-    };
-
-    let mut configured_paths = HashSet::new();
-    for path in [&config.recent_path, &config.pending_path, &config.vault_path, &config.comics_path].into_iter().flatten() {
-        if !configured_paths.insert(path.as_str()) {
-            return Err("四个媒体域不能使用同一个根目录".into());
-        }
-    }
-    {
-        let mut connection = crate::v2_config::open(&app)?;
-        let tx = connection.transaction().map_err(database_error)?;
-        for (domain, key, path) in [
-            ("recent", DIR_RECENT_KEY, config.recent_path.as_deref()),
-            ("pending", DIR_PENDING_KEY, config.pending_path.as_deref()),
-            ("vault", DIR_VAULT_KEY, config.vault_path.as_deref()),
-            ("comics", DIR_COMICS_KEY, config.comics_path.as_deref()),
-        ] {
-            pml_set_setting(&tx, key, path)?;
-            let old: Option<(String, String)> = tx.query_row(
-                "SELECT root_id,remote_path FROM domain_roots WHERE domain=?1",
-                params![domain], |r| Ok((r.get(0)?, r.get(1)?)),
-            ).optional().map_err(database_error)?;
-            if old.as_ref().map(|(_, old_path)| old_path.as_str()) == path {
-                continue;
-            }
-            if let Some((root_id, _)) = old.as_ref() {
-                tx.execute("DELETE FROM library_roots WHERE id=?1", params![root_id]).map_err(database_error)?;
-            }
-            // Keep state/history, but never show old-root assets under a newly configured root.
-            tx.execute("UPDATE assets SET missing=1,missing_since=COALESCE(missing_since,?2) WHERE domain=?1", params![domain,now()]).map_err(database_error)?;
-            tx.execute("DELETE FROM provider_directory_entries WHERE domain=?1", params![domain]).map_err(database_error)?;
-            tx.execute("DELETE FROM provider_directory_snapshots WHERE domain=?1", params![domain]).map_err(database_error)?;
-            match path {
-                Some(path) => {
-                    let root_id = format!("root-{:016x}",stable_hash(path));
-                    tx.execute(
-                        "INSERT INTO library_roots(id,kind,remote_path,created_at) VALUES(?1,?2,?3,?4)
-                         ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,remote_path=excluded.remote_path",
-                        params![root_id,if domain=="comics" {"comics"} else {"media"},path,now()],
-                    ).map_err(database_error)?;
-                    tx.execute(
-                        "INSERT INTO domain_roots(domain,root_id,remote_path,updated_at) VALUES(?1,?2,?3,?4)
-                         ON CONFLICT(domain) DO UPDATE SET root_id=excluded.root_id,remote_path=excluded.remote_path,updated_at=excluded.updated_at",
-                        params![domain,root_id,path,now()],
-                    ).map_err(database_error)?;
-                }
-                None => { tx.execute("DELETE FROM domain_roots WHERE domain=?1",params![domain]).map_err(database_error)?; }
-            }
-        }
-        tx.commit().map_err(database_error)?;
-    }
-    // 兼容旧版：待整理/收纳目标同步到 curator 配置。
-    let _ = save_curator_config(
-        app.clone(),
-        CuratorConfigUpdate {
-            pending_path: config.pending_path.clone(),
-            target_vault_root: config.vault_path.clone(),
-            ..Default::default()
-        },
-    );
-
-    Ok(config)
 }
 
 pub async fn list_media_source_directories(
@@ -10448,7 +9640,7 @@ pub async fn find_asset_subtitles(
     asset_id: String,
 ) -> Result<Vec<SubtitleTrack>, String> {
     let mut tracks: Vec<SubtitleTrack> = Vec::new();
-    if let Ok(v2_conn) = crate::four_domains::open_v2(&app) {
+    if let Ok(v2_conn) = crate::library_db::open(&app) {
         if let Ok(saved) = crate::jav_scraper::list_subtitles_for_asset_with_context(&v2_conn, &asset_id) {
             for resolved in saved {
                 tracks.push(SubtitleTrack {
@@ -10540,7 +9732,7 @@ pub fn list_sibling_videos(app: AppHandle, asset_id: String) -> Result<Vec<Sibli
     let connection = open_media_database(&app)?;
     let (root_id, parent_path, media_type): (String, String, String) = connection
         .query_row(
-            "SELECT root_id, parent_path, media_type FROM assets WHERE id = ?1",
+            "SELECT module_id, parent_path, media_type FROM assets WHERE id = ?1",
             params![asset_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -10553,7 +9745,7 @@ pub fn list_sibling_videos(app: AppHandle, asset_id: String) -> Result<Vec<Sibli
     let mut statement = connection
         .prepare(
             "SELECT id, file_name, remote_path FROM assets
-             WHERE root_id = ?1 AND parent_path = ?2 AND media_type = 'video' AND missing = 0
+             WHERE module_id = ?1 AND parent_path = ?2 AND media_type = 'video' AND missing = 0
              ORDER BY file_name ASC",
         )
         .map_err(database_error)?;

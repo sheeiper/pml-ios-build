@@ -4,7 +4,6 @@ use crate::offline_download::{
 };
 use crate::AppHandle;
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
-use rusqlite::params;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -68,52 +67,20 @@ fn creds(app: &AppHandle) -> Result<(String, String, String), String> {
 }
 
 fn invalidate_dir_cache(app: &AppHandle, dir_path: &str) {
-    let clean = clean_path(dir_path);
-    if let Ok(conn) = crate::v2_config::open(app) {
-        let _ = conn.execute(
-            "DELETE FROM provider_directory_entries WHERE path = ?1 OR parent_path = ?1",
-            params![clean],
-        );
+    if let Ok(conn) = crate::library_db::open(app) {
+        let _ = crate::v2_moves::invalidate(&conn, &clean_path(dir_path));
     }
 }
 
-fn update_assets_after_rename_or_move(app: &AppHandle, old_path: &str, new_path: &str) {
-    let old = clean_path(old_path);
-    let new = clean_path(new_path);
-    let new_parent = parent_dir_of(&new);
-    let new_name = base_name_of(&new);
-    let old_prefix = format!("{old}/");
-    if let Ok(conn) = crate::v2_config::open(app) {
-        let _ = conn.execute(
-            "UPDATE assets
-             SET remote_path = CASE
-                     WHEN remote_path = ?1 THEN ?2
-                     ELSE ?2 || substr(remote_path, length(?1) + 1)
-                 END,
-                 parent_path = CASE
-                     WHEN remote_path = ?1 THEN ?3
-                     WHEN parent_path = ?1 THEN ?2
-                     WHEN substr(parent_path, 1, length(?5)) = ?5 THEN ?2 || substr(parent_path, length(?1) + 1)
-                     ELSE parent_path
-                 END,
-                 file_name = CASE
-                     WHEN remote_path = ?1 THEN ?4
-                     ELSE file_name
-                 END
-             WHERE remote_path = ?1 OR substr(remote_path, 1, length(?5)) = ?5",
-            params![old, new, new_parent, new_name, old_prefix],
-        );
+async fn update_assets_after_rename_or_move(app: &AppHandle, old_path: &str, new_path: &str) {
+    if let Err(error) = crate::v2_moves::reconcile(app, old_path, new_path).await {
+        eprintln!("Cloud move index reconciliation failed: {error}");
     }
 }
 
 fn purge_assets_after_delete(app: &AppHandle, deleted_path: &str) {
-    let clean = clean_path(deleted_path);
-    let prefix = format!("{clean}/");
-    if let Ok(conn) = crate::v2_config::open(app) {
-        let _ = conn.execute(
-            "DELETE FROM assets WHERE remote_path = ?1 OR substr(remote_path, 1, length(?2)) = ?2",
-            params![clean, prefix],
-        );
+    if let Err(error) = crate::v2_moves::purge(app, deleted_path) {
+        eprintln!("Cloud delete index reconciliation failed: {error}");
     }
 }
 
@@ -245,7 +212,7 @@ pub fn fs_rename(app: &AppHandle, path: &str, new_name: &str) -> Result<Value, S
         if res.grpc_status != 0 {
             return Err(format!("重命名失败：{}", res.grpc_message));
         }
-        update_assets_after_rename_or_move(&app_clone, &old, &new);
+        update_assets_after_rename_or_move(&app_clone, &old, &new).await;
         invalidate_dir_cache(&app_clone, &parent);
         invalidate_dir_cache(&app_clone, &old);
         Ok(json!({
@@ -302,7 +269,7 @@ pub fn fs_move(app: &AppHandle, paths: Vec<String>, target_dir: &str) -> Result<
                     let src_parent = parent_dir_of(&src);
                     touched_dirs.insert(src_parent);
                     let dest_path = format!("{}/{}", target.trim_end_matches('/'), base_name_of(&src));
-                    update_assets_after_rename_or_move(&app_clone, &src, &dest_path);
+                    update_assets_after_rename_or_move(&app_clone, &src, &dest_path).await;
                 }
                 Ok(res) => errors.push(format!("{src}: {}", res.grpc_message)),
                 Err(e) => errors.push(format!("{src}: {e}")),

@@ -16,10 +16,8 @@ pub struct OfflineDownloadConfig {
     pub movie_dir: String,
     pub comic_dir: String,
     pub gallery_dir: String,
-    pub creator_pending_dir: String,
-    pub gallery_pending_dir: String,
-    pub comic_pending_dir: String,
-    pub collection_pending_dir: String,
+    pub creator_dir: String,
+    pub collection_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,8 +294,6 @@ pub fn get_online_comic_cbz_default_dir(app: &AppHandle) -> Result<String, Strin
     let cfg = get_offline_download_config(app)?;
     Ok(if !cfg.comic_dir.trim().is_empty() {
         cfg.comic_dir
-    } else if !cfg.comic_pending_dir.trim().is_empty() {
-        cfg.comic_pending_dir
     } else {
         "/115open/漫画".into()
     })
@@ -643,23 +639,19 @@ pub fn get_offline_download_config(app: &AppHandle) -> Result<OfflineDownloadCon
     ensure_schema(&conn)?;
     let inbox_path = configured_inbox_path(&conn);
     let trash_path = join_cloud_path(&inbox_path, "_Trash");
-    let movie_dir = get_setting(&conn, "offline_movie_dir").unwrap_or_default();
-    let comic_dir = get_setting(&conn, "offline_comic_dir").unwrap_or_default();
-    let gallery_dir = get_setting(&conn, "offline_gallery_dir").unwrap_or_default();
-    let creator_pending_dir = get_setting(&conn, "offline_creator_pending_dir").unwrap_or_default();
-    let gallery_pending_dir = get_setting(&conn, "offline_gallery_pending_dir").unwrap_or_else(|| gallery_dir.clone());
-    let comic_pending_dir = get_setting(&conn, "offline_comic_pending_dir").unwrap_or_else(|| comic_dir.clone());
-    let collection_pending_dir = get_setting(&conn, "offline_collection_pending_dir").unwrap_or_default();
+    let modules = crate::library_modules::module_paths(&conn, true).map_err(|error| error.to_string())?;
+    let target = |kind: &str, key: &str| {
+        get_setting(&conn, key).filter(|value| !value.trim().is_empty())
+            .or_else(|| modules.iter().find(|module| module.kind == kind).and_then(|m| m.paths.first()).cloned())
+            .unwrap_or_default()
+    };
     Ok(OfflineDownloadConfig {
-        inbox_path,
-        trash_path,
-        movie_dir,
-        comic_dir,
-        gallery_dir,
-        creator_pending_dir,
-        gallery_pending_dir,
-        comic_pending_dir,
-        collection_pending_dir,
+        inbox_path, trash_path,
+        movie_dir: target("movies", "offline_movie_dir"),
+        comic_dir: target("comics", "offline_comic_dir"),
+        gallery_dir: target("galleries", "offline_gallery_dir"),
+        creator_dir: target("creators", "offline_creator_dir"),
+        collection_dir: target("collections", "offline_collection_dir"),
     })
 }
 
@@ -669,10 +661,8 @@ pub fn save_offline_download_config(
     movie_dir: Option<&str>,
     comic_dir: Option<&str>,
     gallery_dir: Option<&str>,
-    creator_pending_dir: Option<&str>,
-    gallery_pending_dir: Option<&str>,
-    comic_pending_dir: Option<&str>,
-    collection_pending_dir: Option<&str>,
+    creator_dir: Option<&str>,
+    collection_dir: Option<&str>,
 ) -> Result<OfflineDownloadConfig, String> {
     let mut conn = crate::v2_config::open(app)?;
     ensure_organize_schema(&conn)?;
@@ -693,20 +683,11 @@ pub fn save_offline_download_config(
     if let Some(g) = gallery_dir {
         set_setting(&tx, "offline_gallery_dir", g.trim())?;
     }
-    if let Some(v) = creator_pending_dir {
-        set_setting(&tx, "offline_creator_pending_dir", v.trim())?;
+    if let Some(v) = creator_dir {
+        set_setting(&tx, "offline_creator_dir", v.trim())?;
     }
-    if let Some(v) = gallery_pending_dir {
-        set_setting(&tx, "offline_gallery_pending_dir", v.trim())?;
-        if gallery_dir.is_none() {
-            set_setting(&tx, "offline_gallery_dir", v.trim())?;
-        }
-    }
-    if let Some(v) = comic_pending_dir {
-        set_setting(&tx, "offline_comic_pending_dir", v.trim())?;
-    }
-    if let Some(v) = collection_pending_dir {
-        set_setting(&tx, "offline_collection_pending_dir", v.trim())?;
+    if let Some(v) = collection_dir {
+        set_setting(&tx, "offline_collection_dir", v.trim())?;
     }
     tx.commit().map_err(|err| err.to_string())?;
     get_offline_download_config(app)
@@ -1043,7 +1024,7 @@ pub fn submit_offline_magnet(
         .filter(|s| !s.is_empty())
         .unwrap_or("auto")
         .to_string();
-    let target_dir = offline_submit_target(&cfg.inbox_path, req.target_dir.as_deref(), &category);
+    let target_dir = offline_submit_target(&cfg.inbox_path, req.target_dir.as_deref().filter(|v| !v.trim().is_empty()).or_else(|| module_target(&cfg, &category)), &category);
     let title = req
         .title
         .as_deref()
@@ -1583,7 +1564,7 @@ pub fn submit_offline_magnets_batch(
 ) -> Result<BatchOfflineSubmitResponse, String> {
     let cfg = get_offline_download_config(app)?;
     let category = category.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("auto");
-    let clean_target = offline_submit_target(&cfg.inbox_path, target_dir, category);
+    let clean_target = offline_submit_target(&cfg.inbox_path, target_dir.filter(|v| !v.trim().is_empty()).or_else(|| module_target(&cfg, category)), category);
 
     let mut lines: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -3190,43 +3171,25 @@ fn is_valid_cloud_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['/', '\\']) && !matches!(name, "." | "..")
 }
 
-fn comic_library_archive_dir(app: &AppHandle) -> Option<String> {
-    let conn = crate::v2_config::open(app).ok()?;
-    // The current module schema stores its primary root in remote_path.
-    [
-        "SELECT root_path FROM library_modules WHERE id = 'comics'",
-        "SELECT remote_path FROM library_modules WHERE id = 'comics'",
-    ].into_iter().find_map(|sql| {
-        conn.query_row(sql, [], |row| row.get::<_, String>(0)).ok()
-            .filter(|path| !path.trim().is_empty())
-    })
+fn module_target<'a>(cfg: &'a OfflineDownloadConfig, category: &str) -> Option<&'a str> {
+    let path = match category {
+        "movie" | "movies" => &cfg.movie_dir,
+        "comic" | "comics" => &cfg.comic_dir,
+        "creator" | "creators" => &cfg.creator_dir,
+        "gallery" | "galleries" => &cfg.gallery_dir,
+        "collection" | "collections" => &cfg.collection_dir,
+        _ => return None,
+    };
+    (!path.trim().is_empty()).then_some(path.as_str())
 }
 
 fn clean_archive_target(
-    app: &AppHandle,
     cfg: &OfflineDownloadConfig,
     category: &str,
     explicit: Option<&str>,
 ) -> Option<String> {
-    if let Some(path) = explicit.filter(|path| !path.trim().is_empty()) {
-        return Some(normalize_cloud_path(path, ""));
-    }
-    let path = match category {
-        "movie" => &cfg.movie_dir,
-        "comic" if !cfg.comic_dir.trim().is_empty() => &cfg.comic_dir,
-        "comic" => {
-            if let Some(path) = comic_library_archive_dir(app) {
-                return Some(normalize_cloud_path(&path, ""));
-            }
-            &cfg.comic_pending_dir
-        }
-        "creator" => &cfg.creator_pending_dir,
-        "gallery" if !cfg.gallery_pending_dir.trim().is_empty() => &cfg.gallery_pending_dir,
-        "gallery" => &cfg.gallery_dir,
-        "collection" => &cfg.collection_pending_dir,
-        _ => return None,
-    };
-    (!path.trim().is_empty()).then(|| normalize_cloud_path(path, ""))
+    explicit.filter(|path| !path.trim().is_empty()).or_else(|| module_target(cfg, category))
+        .map(|path| normalize_cloud_path(path, ""))
 }
 
 async fn move_inbox_item_to_archive(
@@ -3324,7 +3287,7 @@ async fn run_single_inbox_clean_async(
         .unwrap_or("auto");
     let wants_archive = req.archive_after_clean == Some(true);
     let archive_target = wants_archive
-        .then(|| clean_archive_target(app, cfg, category, req.archive_target_dir.as_deref()))
+        .then(|| clean_archive_target(cfg, category, req.archive_target_dir.as_deref()))
         .flatten();
     let flatten_all = category != "comic" && req.flatten_all_to_root;
     let wrapper = req.flatten_source_dir.as_deref().zip(req.flatten_wrapper_dir.as_deref());
@@ -3619,9 +3582,11 @@ async fn run_single_inbox_clean_async(
     };
     match archive_result {
         Some(Ok(archived_path)) => {
+            let refresh = crate::v2_moves::reconcile(app,&final_path,&archived_path).await;
             final_path = archived_path;
             remove_archived_item_from_snapshot(app, &item_path)?;
             message = format!("已清洗并归档至 {}", archive_target.as_deref().unwrap_or_default());
+            if let Err(e)=refresh { message.push_str(&format!("，索引刷新失败：{e}")); }
         }
         result if !trashed_item => {
             apply_cleaned_item_to_snapshot(
@@ -3868,10 +3833,10 @@ pub fn archive_inbox_item(
         .map(str::to_string)
         .unwrap_or_else(|| match req.category.as_str() {
             "movie" => cfg.movie_dir.clone(),
-            "creator" => cfg.creator_pending_dir.clone(),
-            "gallery" => cfg.gallery_pending_dir.clone(),
-            "comic" => cfg.comic_pending_dir.clone(),
-            "collection" => cfg.collection_pending_dir.clone(),
+            "creator" => cfg.creator_dir.clone(),
+            "gallery" => cfg.gallery_dir.clone(),
+            "comic" => cfg.comic_dir.clone(),
+            "collection" => cfg.collection_dir.clone(),
             _ => String::new(),
         });
 
@@ -3889,12 +3854,16 @@ pub fn archive_inbox_item(
             .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
 
         let token = cd2_login(&client, &origin, &user, &pass).await?;
-        move_inbox_item_to_archive(&client, &origin, &token, &item_path, &dest_dir).await?;
+        let archived = move_inbox_item_to_archive(&client, &origin, &token, &item_path, &dest_dir).await?;
+        let mut message = format!("已归档至 {dest_dir}");
+        if let Err(e)=crate::v2_moves::reconcile(app,&item_path,&archived).await {
+            message.push_str(&format!("，索引刷新失败：{e}"));
+        }
 
         Ok::<_, String>(ArchiveInboxItemResponse {
             ok: true,
             dest_dir: dest_dir.clone(),
-            message: format!("已归档至 {dest_dir}"),
+            message,
         })
     })?;
     remove_archived_item_from_snapshot(app, &item_path_for_snap)?;

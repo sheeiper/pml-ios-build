@@ -148,6 +148,7 @@ final class AppModel: ObservableObject {
     /// 缓存 AList `/d` 302 后的真实 115 CDN 直链并复用连接池，提升拖动与切集速度。
     func playbackSource(assetId: String?, remotePath: String?) async -> PlaybackSource? {
         playbackError = nil
+        let assetId: String? = assetId.flatMap { $0.isEmpty || $0.hasPrefix("raw:") ? nil : $0 }
         guard let client = apiClient else {
             playbackError = "尚未配置服务器连接，请先在设置中填写服务器地址与密码"
             return nil
@@ -232,8 +233,16 @@ final class AppModel: ObservableObject {
 
     /// 图片/漫画走已鉴权的服务器图片通道；只有视频严格走 AList 直链。
     func imageSource(assetId: String?, remotePath: String?) async -> PlaybackSource? {
-        guard let client = apiClient, let assetId,
-              let url = try? await client.mediaSourceURL(assetId: assetId) else { return nil }
+        guard let client = apiClient else { return nil }
+        let source: URL?
+        if let assetId, !assetId.isEmpty, !assetId.hasPrefix("raw:") {
+            source = try? await client.mediaSourceURL(assetId: assetId)
+        } else if let remotePath, !remotePath.isEmpty {
+            source = try? await client.rawMediaURL(remotePath: remotePath)
+        } else {
+            return nil
+        }
+        guard let url = source else { return nil }
         return PlaybackSource(url: url, fallbackURL: nil, label: "服务器图片")
     }
 

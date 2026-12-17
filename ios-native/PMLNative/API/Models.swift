@@ -24,14 +24,16 @@ struct LibraryStatus: Decodable {
 
 // MARK: - 资料库
 
-struct LibraryRoot: Decodable, Identifiable, Hashable {
+struct LibraryRoot: Hashable {
     let id: String
     let kind: String
     let remotePath: String
-    let createdAt: Int64
+}
 
-    var kindLabel: String { kind == "comics" ? "漫画" : "媒体" }
-    var symbol: String { kind == "comics" ? "book.closed.fill" : "photo.stack.fill" }
+extension LibraryModuleInfo {
+    var directories: [LibraryRoot] {
+        allPaths.map { LibraryRoot(id: id, kind: kind, remotePath: $0) }
+    }
 }
 
 struct RemoteBrowserEntry: Decodable, Identifiable, Hashable {
@@ -47,6 +49,15 @@ struct RemoteBrowserEntry: Decodable, Identifiable, Hashable {
     let coverAssetId: String?
     var durationSeconds: Int64? = nil
     var progressSeconds: Double? = nil
+    var favorite: Bool? = nil
+    var thumbnailAssetId: String? = nil
+
+    var indexedAssetId: String? {
+        guard let assetId, !assetId.isEmpty, !assetId.hasPrefix("raw:") else { return nil }
+        return assetId
+    }
+
+    var previewAssetId: String? { thumbnailAssetId ?? coverAssetId ?? indexedAssetId }
 
     var id: String { path }
 
@@ -76,6 +87,14 @@ struct RemoteBrowserPage: Decodable {
     let items: [RemoteBrowserEntry]
     let nextCursor: String?
     let fromLocalCache: Bool?
+    let syncSummary: DirectorySyncSummary?
+}
+
+struct DirectorySyncSummary: Decodable {
+    let added: Int
+    let updated: Int
+    let removed: Int
+    let total: Int
 }
 
 struct AssetThumbnail: Decodable {

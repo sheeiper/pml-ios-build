@@ -344,7 +344,7 @@ struct HomeView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "tray")
                         .foregroundStyle(.secondary)
-                    Text(inboxPath.isEmpty ? "尚未配置新增文件夹路径（请在媒体源中设置）" : "新增文件夹暂无新入库文件")
+                    Text(inboxPath.isEmpty ? "尚未配置新增文件夹路径（请在离线下载设置中配置）" : "新增文件夹暂无新入库文件")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -371,7 +371,7 @@ struct HomeView: View {
     private func inboxCard(_ entry: RemoteBrowserEntry) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topLeading) {
-                if let coverId = entry.coverAssetId ?? entry.assetId {
+                if let coverId = entry.coverAssetId ?? entry.indexedAssetId {
                     CachedImageView(
                         url: model.apiClient?.v2CoverURL(assetId: coverId, isArchive: entry.isComicArchive),
                         contentMode: .fill,
@@ -802,7 +802,7 @@ struct HomeView: View {
         noticeText = ""
         defer { checking = false }
         do {
-            let outcomes = try await client.checkDomainRootsForUpdates()
+            let outcomes = try await client.checkLibraryModulesForUpdates()
             noticeText = outcomes.refreshNotice
             await refresh()
         } catch {
@@ -820,16 +820,15 @@ struct HomeView: View {
         }
 
         async let modulesReq = client.listLibraryModules()
-        async let configReq = client.directoryConfig()
-        async let rootsReq = client.libraryRoots()
+        async let configReq = client.getOfflineDownloadConfig()
         async let moviesReq = client.getRandomFeaturedMovies(limit: 12)
         async let creatorsReq = client.listCreatorsV2(sort: "count")
         async let collectionsReq = client.listCollectionAlbums(sort: "recent", limit: 12, offset: 0)
         async let galleriesReq = client.listGallerySets(sort: "recent", limit: 12, offset: 0)
         async let comicsReq = client.libraryAssets(filter: "comics", limit: 16)
 
-        modules = (try? await modulesReq) ?? []
-        roots = (try? await rootsReq) ?? []
+        modules = ((try? await modulesReq) ?? []).filter(\.enabled)
+        roots = modules.flatMap(\.directories)
         featuredMovies = (try? await moviesReq) ?? []
         await EntityFavoritesStore.shared.ensureLoaded(client: client)
         let loadedCreators = (try? await creatorsReq) ?? []
@@ -844,9 +843,9 @@ struct HomeView: View {
         comics = (try? await comicsReq) ?? []
 
         if let config = try? await configReq {
-            let configuredInbox = config.recentPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let configuredInbox = config.inboxPath.trimmingCharacters(in: .whitespacesAndNewlines)
             inboxPath = configuredInbox
-            inboxRoot = roots.first { configuredInbox == $0.remotePath || configuredInbox.hasPrefix($0.remotePath + "/") }
+            inboxRoot = configuredInbox.isEmpty ? nil : LibraryRoot(id: "", kind: "inbox", remotePath: configuredInbox)
             if let root = inboxRoot, !configuredInbox.isEmpty {
                 await loadInboxEntries(root: root, path: configuredInbox, forceRefresh: false)
             } else {
@@ -866,7 +865,7 @@ struct HomeView: View {
 
     private func loadInboxEntries(root: LibraryRoot, path: String, forceRefresh: Bool) async {
         guard let client = model.apiClient else { return }
-        if let page = try? await client.remoteChildren(rootId: root.id, path: path, refresh: forceRefresh, sort: "newest") {
+        if let page = try? await client.listRemoteChildren(path: path, refresh: forceRefresh, sort: "newest") {
             inboxEntries = page.items
                 .filter { !$0.name.hasPrefix(".") && !$0.name.hasPrefix("@") }
                 .prefix(24)
@@ -889,8 +888,8 @@ struct HomeView: View {
             return
         }
         if entry.isVideo {
-            await playVideo(assetId: entry.assetId ?? "", title: entry.name, remotePath: entry.path)
-        } else if entry.isComicArchive, let assetId = entry.assetId {
+            await playVideo(assetId: entry.indexedAssetId ?? "", title: entry.name, remotePath: entry.path)
+        } else if entry.isComicArchive, let assetId = entry.indexedAssetId {
             archiveComic = ComicArchiveTarget(id: assetId, title: entry.name)
         } else if entry.isImage {
             let images = inboxEntries.filter(\.isImage)

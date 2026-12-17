@@ -1,3 +1,4 @@
+use crate::module_scan;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -5,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::{four_domains, media_library, AppHandle, State};
+use crate::{library_db, media_library, AppHandle, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,7 +16,6 @@ pub struct LibraryModuleInfo {
     pub name: String,
     pub remote_path: String,
     pub remote_paths: Vec<String>,
-    pub domain: String,
     pub enabled: bool,
     pub sort_order: i64,
     pub last_scanned_at: Option<i64>,
@@ -38,7 +38,7 @@ pub struct ModuleRebuildSummary {
 #[serde(rename_all = "camelCase")]
 pub struct ModuleScanResult {
     pub module_id: String,
-    pub scan: four_domains::ScanSummary,
+    pub scan: module_scan::ScanSummary,
     pub rebuild: ModuleRebuildSummary,
 }
 
@@ -255,18 +255,6 @@ fn stable_id(prefix: &str, key: &str) -> String {
 pub(crate) fn ensure_module_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         r#"
-        CREATE TABLE IF NOT EXISTS library_modules (
-            id TEXT PRIMARY KEY,
-            kind TEXT NOT NULL,
-            name TEXT NOT NULL,
-            remote_path TEXT NOT NULL,
-            domain TEXT NOT NULL DEFAULT 'vault',
-            enabled INTEGER NOT NULL DEFAULT 1,
-            sort_order INTEGER NOT NULL DEFAULT 0,
-            last_scanned_at INTEGER,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        );
 
         CREATE TABLE IF NOT EXISTS author_assets (
             asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
@@ -331,8 +319,7 @@ pub(crate) fn ensure_module_schema(conn: &Connection) -> Result<(), String> {
             cover_asset_id TEXT,
             item_count INTEGER NOT NULL DEFAULT 0,
             total_bytes INTEGER NOT NULL DEFAULT 0,
-            updated_at INTEGER NOT NULL,
-            UNIQUE(model_name, album_name)
+            updated_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_gallery_sets_model
             ON gallery_sets(model_name, item_count DESC);
@@ -372,10 +359,6 @@ pub(crate) fn ensure_module_schema(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("初始化多模块表结构失败：{e}"))?;
 
-    if !has_column(conn, "assets", "module_id")? {
-        conn.execute("ALTER TABLE assets ADD COLUMN module_id TEXT", [])
-            .map_err(|e| format!("为 assets 添加 module_id 列失败：{e}"))?;
-    }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS assets_module_missing ON assets(module_id, missing)",
         [],
@@ -394,14 +377,6 @@ pub(crate) fn ensure_module_schema(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("为 authors 添加 social_links_json 列失败：{e}"))?;
     }
 
-    if !has_column(conn, "library_modules", "extra_paths_json")? {
-        conn.execute(
-            "ALTER TABLE library_modules ADD COLUMN extra_paths_json TEXT NOT NULL DEFAULT '[]'",
-            [],
-        )
-        .map_err(|e| format!("为 library_modules 添加 extra_paths_json 列失败：{e}"))?;
-    }
-
     if !has_column(conn, "gallery_sets", "cover_page_index")? {
         conn.execute(
             "ALTER TABLE gallery_sets ADD COLUMN cover_page_index INTEGER NOT NULL DEFAULT 0",
@@ -412,7 +387,7 @@ pub(crate) fn ensure_module_schema(conn: &Connection) -> Result<(), String> {
 
     let sets_migrated = conn
         .query_row(
-            "SELECT 1 FROM schema_meta WHERE key = 'gallery_sets_no_unique_v1'",
+            "SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM pragma_index_list('gallery_sets') WHERE origin='u')",
             [],
             |_| Ok(true),
         )
@@ -422,7 +397,6 @@ pub(crate) fn ensure_module_schema(conn: &Connection) -> Result<(), String> {
     if !sets_migrated {
         conn.execute_batch(
             r#"
-            PRAGMA foreign_keys = OFF;
             CREATE TABLE IF NOT EXISTS gallery_sets_v2 (
                 id TEXT PRIMARY KEY,
                 model_name TEXT NOT NULL,
@@ -443,28 +417,29 @@ pub(crate) fn ensure_module_schema(conn: &Connection) -> Result<(), String> {
             ALTER TABLE gallery_sets_v2 RENAME TO gallery_sets;
             CREATE INDEX IF NOT EXISTS idx_gallery_sets_model
                 ON gallery_sets(model_name, item_count DESC);
-            INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('gallery_sets_no_unique_v1', '1');
-            PRAGMA foreign_keys = ON;
             "#,
         )
         .map_err(|e| format!("迁移 gallery_sets 约束失败：{e}"))?;
     }
 
-    seed_default_modules(conn)?;
-    sync_legacy_directory_configs(conn)?;
     Ok(())
 }
 
-fn parse_module_paths(primary: &str, extra_json: Option<&str>) -> Vec<String> {
+fn clean_module_root(value:&str)->String {
+    let path=value.trim();
+    if path=="/" { "/".into() } else { path.trim_end_matches('/').to_owned() }
+}
+
+pub(crate) fn parse_module_paths(primary: &str, extra_json: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
-    let p0 = primary.trim().trim_end_matches('/').to_string();
+    let p0 = clean_module_root(primary);
     if !p0.is_empty() {
         out.push(p0);
     }
     if let Some(raw) = extra_json {
         if let Ok(extras) = serde_json::from_str::<Vec<String>>(raw) {
             for item in extras {
-                let clean = item.trim().trim_end_matches('/').to_string();
+                let clean = clean_module_root(&item);
                 if !clean.is_empty() && !out.contains(&clean) {
                     out.push(clean);
                 }
@@ -478,14 +453,14 @@ fn normalize_module_paths(primary: &str, remote_paths: Option<Vec<String>>) -> (
     let mut all = Vec::new();
     if let Some(list) = remote_paths {
         for item in list {
-            let clean = item.trim().trim_end_matches('/').to_string();
+            let clean = clean_module_root(&item);
             if !clean.is_empty() && !all.contains(&clean) {
                 all.push(clean);
             }
         }
     }
     if all.is_empty() {
-        let p0 = primary.trim().trim_end_matches('/').to_string();
+        let p0 = clean_module_root(primary);
         if !p0.is_empty() {
             all.push(p0);
         }
@@ -496,105 +471,60 @@ fn normalize_module_paths(primary: &str, remote_paths: Option<Vec<String>>) -> (
     (first, extra_json, all)
 }
 
-/// One-time migration: unify legacy `scrape_whitelist` into `library_modules(movies)`
-/// so all module paths live in one single source of truth.
-fn sync_legacy_directory_configs(conn: &Connection) -> Result<(), String> {
-    let done = conn
-        .query_row(
-            "SELECT 1 FROM schema_meta WHERE key = 'modules_unified_paths_v1'",
-            [],
-            |_| Ok(true),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .unwrap_or(false);
-    if done {
+pub(crate) fn seed_default_modules(conn: &Connection) -> rusqlite::Result<()> {
+    if conn.query_row("SELECT EXISTS(SELECT 1 FROM library_modules)", [], |r| r.get::<_, bool>(0))? {
         return Ok(());
     }
-
-    let mut wl_paths = Vec::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT path FROM scrape_whitelist WHERE enabled = 1 ORDER BY created_at ASC, path ASC") {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-            for r in rows.flatten() {
-                let clean = r.trim().trim_end_matches('/').to_string();
-                if !clean.is_empty() && !wl_paths.contains(&clean) {
-                    wl_paths.push(clean);
-                }
-            }
-        }
+    for (kind, name, order) in [
+        ("movies", "媒体库", 10), ("creators", "创作者", 20),
+        ("collections", "合集", 30), ("galleries", "图集", 40), ("comics", "漫画", 50),
+    ] {
+        conn.execute(
+            "INSERT INTO library_modules(id,kind,name,remote_path,sort_order,created_at,updated_at)
+             VALUES (?1,?1,?2,?3,?4,?5,?5)",
+            params![kind, name, format!("/115open/文件/{name}"), order, now()],
+        )?;
     }
-    if !wl_paths.is_empty() {
-        let (first, extra_json, _) = normalize_module_paths(&wl_paths[0], Some(wl_paths.clone()));
-        let _ = conn.execute(
-            "UPDATE library_modules SET remote_path = ?1, extra_paths_json = ?2, updated_at = ?3 WHERE kind = 'movies'",
-            params![first, extra_json, now()],
-        );
-    }
-
-    let _ = conn.execute(
-        "INSERT OR IGNORE INTO schema_meta(key, value) VALUES('modules_unified_paths_v1', '1')",
-        [],
-    );
     Ok(())
 }
 
-fn seed_default_modules(conn: &Connection) -> Result<(), String> {
-    let existing: i64 = conn
-        .query_row("SELECT COUNT(*) FROM library_modules", [], |r| r.get(0))
-        .unwrap_or(0);
-    if existing > 0 {
-        return Ok(());
-    }
+#[derive(Clone)]
+pub(crate) struct ModulePaths {
+    pub id: String,
+    pub kind: String,
+    pub paths: Vec<String>,
+}
 
-    let vault_root: String = conn
-        .query_row(
-            "SELECT remote_path FROM domain_roots WHERE domain='vault'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .unwrap_or_else(|| "/115open/文件".to_string());
-    let vault_base = vault_root.trim_end_matches('/');
+pub(crate) fn module_paths(conn: &Connection, enabled_only: bool) -> rusqlite::Result<Vec<ModulePaths>> {
+    let mut statement = conn.prepare(
+        "SELECT id,kind,remote_path,extra_paths_json FROM library_modules
+         WHERE NOT ?1 OR enabled=1 ORDER BY sort_order,id",
+    )?;
+    let modules = statement.query_map([enabled_only], |row| {
+        let path: String = row.get(2)?;
+        let extra: String = row.get(3)?;
+        Ok(ModulePaths { id: row.get(0)?, kind: row.get(1)?, paths: parse_module_paths(&path, Some(&extra)) })
+    })?.collect();
+    modules
+}
 
-    let comics_root: String = conn
-        .query_row(
-            "SELECT remote_path FROM domain_roots WHERE domain='comics'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .unwrap_or_else(|| format!("{vault_base}/漫画"));
-    let comics_base = comics_root.trim_end_matches('/');
+pub(crate) fn path_under(path: &str, root: &str) -> bool {
+    path == root || root == "/" || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+}
 
-    let ts = now();
-    let defaults = [
-        ("movies", "movies", "媒体库", format!("{vault_base}/媒体库"), "vault", 10i64),
-        ("creators", "creators", "创作者", format!("{vault_base}/创作者"), "vault", 20),
-        ("collections", "collections", "合集", format!("{vault_base}/合集"), "vault", 30),
-        ("galleries", "galleries", "图集", format!("{vault_base}/图集"), "vault", 40),
-        ("comics", "comics", "漫画", comics_base.to_string(), "comics", 50),
-    ];
-
-    for (id, kind, name, path, domain, order) in defaults {
-        conn.execute(
-            "INSERT OR IGNORE INTO library_modules
-             (id, kind, name, remote_path, domain, enabled, sort_order, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?7)",
-            params![id, kind, name, path, domain, order, ts],
-        )
-        .map_err(|e| format!("初始化默认模块 {id} 失败：{e}"))?;
-    }
-    Ok(())
+pub(crate) fn resolve_path<'a>(modules: &'a [ModulePaths], path: &str) -> Option<&'a ModulePaths> {
+    modules.iter().flat_map(|module| module.paths.iter().map(move |root| (module,root)))
+        .filter(|(_,root)| path_under(path,root))
+        .fold(None, |best: Option<(&ModulePaths, usize)>, (module,root)| {
+            if best.is_none_or(|(_,length)| root.len()>length) { Some((module,root.len())) } else { best }
+        }).map(|(module,_)| module)
 }
 
 pub fn list_modules(app: &AppHandle) -> Result<Vec<LibraryModuleInfo>, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, kind, name, remote_path, COALESCE(extra_paths_json, '[]'), domain, enabled, sort_order, last_scanned_at
+            "SELECT id, kind, name, remote_path, COALESCE(extra_paths_json, '[]'), enabled, sort_order, last_scanned_at
              FROM library_modules
              ORDER BY sort_order ASC, id ASC",
         )
@@ -607,17 +537,16 @@ pub fn list_modules(app: &AppHandle) -> Result<Vec<LibraryModuleInfo>, String> {
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, i64>(6)? != 0,
-                row.get::<_, i64>(7)?,
-                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, i64>(5)? != 0,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<i64>>(7)?,
             ))
         })
         .map_err(|e| e.to_string())?;
 
     let mut modules = Vec::new();
     for row in rows {
-        let (id, kind, name, remote_path, extra_paths_json, domain, enabled, sort_order, last_scanned_at) =
+        let (id, kind, name, remote_path, extra_paths_json, enabled, sort_order, last_scanned_at) =
             row.map_err(|e| e.to_string())?;
         let remote_paths = parse_module_paths(&remote_path, Some(&extra_paths_json));
 
@@ -631,32 +560,18 @@ pub fn list_modules(app: &AppHandle) -> Result<Vec<LibraryModuleInfo>, String> {
             )
             .unwrap_or((0, 0));
 
-        let entity_count: i64 = match kind.as_str() {
-            "creators" => conn
-                .query_row(
-                    "SELECT COUNT(DISTINCT author_id) FROM author_assets",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0),
-            "collections" => conn
-                .query_row("SELECT COUNT(*) FROM collection_albums", [], |r| r.get(0))
-                .unwrap_or(0),
-            "galleries" => conn
-                .query_row("SELECT COUNT(*) FROM gallery_sets", [], |r| r.get(0))
-                .unwrap_or(0),
-            "movies" => conn
-                .query_row("SELECT COUNT(*) FROM movie_metadata", [], |r| r.get(0))
-                .unwrap_or(0),
-            "comics" => conn
-                .query_row(
-                    "SELECT COUNT(*) FROM assets WHERE module_id = ?1 AND missing = 0",
-                    params![&id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0),
-            _ => asset_count,
+        let business = match kind.as_str() {
+            "creators" => Some(("author_assets","author_id")),
+            "collections" => Some(("collection_items","album_id")),
+            "galleries" => Some(("gallery_items","set_id")),
+            "movies" => Some(("movie_asset_bindings","number")),
+            "comics" => Some(("comic_volumes","work_id")),
+            _ => None,
         };
+        let entity_count = if let Some((table,column))=business {
+            conn.query_row(&format!("SELECT COUNT(DISTINCT b.{column}) FROM {table} b
+                JOIN assets a ON a.id=b.asset_id WHERE a.module_id=?1 AND a.missing=0"),[&id],|r|r.get(0)).unwrap_or(0)
+        } else { asset_count };
 
         modules.push(LibraryModuleInfo {
             id,
@@ -664,7 +579,6 @@ pub fn list_modules(app: &AppHandle) -> Result<Vec<LibraryModuleInfo>, String> {
             name,
             remote_path,
             remote_paths,
-            domain,
             enabled,
             sort_order,
             last_scanned_at,
@@ -685,7 +599,6 @@ pub struct UpsertModuleRequest {
     pub remote_path: String,
     #[serde(default)]
     pub remote_paths: Option<Vec<String>>,
-    pub domain: Option<String>,
     pub enabled: Option<bool>,
     pub sort_order: Option<i64>,
 }
@@ -694,73 +607,68 @@ pub fn upsert_module(
     app: &AppHandle,
     req: UpsertModuleRequest,
 ) -> Result<LibraryModuleInfo, String> {
-    four_domains::ensure_v2(app)?;
     let id = req.id.trim().to_string();
     let kind = req.kind.trim().to_string();
     let name = req.name.trim().to_string();
-    let (remote_path, extra_paths_json, all_paths) =
+    let (remote_path, extra_paths_json, paths) =
         normalize_module_paths(&req.remote_path, req.remote_paths);
     if id.is_empty() || kind.is_empty() || name.is_empty() || remote_path.is_empty() {
         return Err("模块 id、kind、name、remotePath 均不能为空".into());
     }
-    let domain = req
-        .domain
-        .unwrap_or_else(|| if kind == "comics" { "comics".into() } else { "vault".into() });
     let enabled = if req.enabled.unwrap_or(true) { 1i64 } else { 0i64 };
     let sort_order = req.sort_order.unwrap_or(100);
     let ts = now();
 
-    let mut conn = four_domains::open_v2(app)?;
+    let mut db = library_db::open(app)?;
+    let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+    let prior = module_paths(&conn,false).map_err(|e|e.to_string())?.into_iter().find(|m|m.id==id);
     conn.execute(
         "INSERT INTO library_modules
-         (id, kind, name, remote_path, extra_paths_json, domain, enabled, sort_order, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+         (id, kind, name, remote_path, extra_paths_json, enabled, sort_order, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
          ON CONFLICT(id) DO UPDATE SET
            kind = excluded.kind,
            name = excluded.name,
            remote_path = excluded.remote_path,
            extra_paths_json = excluded.extra_paths_json,
-           domain = excluded.domain,
            enabled = excluded.enabled,
            sort_order = excluded.sort_order,
            updated_at = excluded.updated_at",
-        params![&id, &kind, &name, &remote_path, &extra_paths_json, &domain, enabled, sort_order, ts],
+        params![&id, &kind, &name, &remote_path, &extra_paths_json, enabled, sort_order, ts],
     )
     .map_err(|e| e.to_string())?;
 
-    // Keep legacy tables strictly in sync so there is only ONE source of truth.
-    if kind == "movies" {
-        let _ = conn.execute("DELETE FROM scrape_whitelist", []);
-        for p in &all_paths {
-            let _ = conn.execute(
-                "INSERT OR IGNORE INTO scrape_whitelist (path, enabled, created_at) VALUES (?1, 1, ?2)",
-                params![p, ts],
-            );
+    let paths_changed = prior.as_ref().is_some_and(|m|m.paths!=paths || m.kind!=kind);
+    if paths_changed {
+        // Keep playback and favorites if a configured root is temporarily removed.
+        conn.execute("UPDATE assets SET missing=1,missing_since=coalesce(missing_since,unixepoch())
+            WHERE module_id=?1 AND NOT EXISTS(SELECT 1 FROM json_each(?2) p
+              WHERE p.value='/' OR remote_path=p.value OR substr(remote_path,1,length(p.value)+1)=p.value||'/')",
+            params![id,serde_json::to_string(&paths).map_err(|e|e.to_string())?]).map_err(|e|e.to_string())?;
+        for table in ["provider_directory_entries","provider_directory_snapshots","directory_sync_state"] {
+            conn.execute(&format!("DELETE FROM {table} WHERE module_id=?1"),[&id]).map_err(|e|e.to_string())?;
         }
-        let _ = rebuild_module_index_with_conn(&mut conn, &id);
-    } else if kind == "comics" {
-        let _ = conn.execute(
-            "UPDATE domain_roots SET remote_path = ?1, updated_at = ?2 WHERE domain = 'comics'",
-            params![&remote_path, ts],
-        );
+        conn.execute("UPDATE library_modules SET last_scanned_at=NULL WHERE id=?1",[&id]).map_err(|e|e.to_string())?;
     }
-
+    conn.commit().map_err(|e|e.to_string())?;
+    if paths_changed {
+        rebuild_module_index_with_conn(&mut db,&id)?;
+        if kind=="comics" { crate::comic_library::rebuild_comic_library_with_conn(&mut db)?; }
+    }
     let list = list_modules(app)?;
     list.into_iter()
         .find(|m| m.id == id)
         .ok_or_else(|| "模块保存后读取失败".into())
 }
 
-/// Tag `assets.module_id` for a given module's remote_path prefix and rebuild its business index.
+/// Rebuild the shared business index for this module kind.
 pub fn rebuild_module_index(app: &AppHandle, module_id: &str) -> Result<ModuleRebuildSummary, String> {
-    four_domains::ensure_v2(app)?;
-    let mut conn = four_domains::open_v2(app)?;
+    let mut conn = library_db::open(app)?;
     rebuild_module_index_with_conn(&mut conn, module_id)
 }
 
 pub fn rebuild_all_module_indexes(app: &AppHandle) -> Result<Vec<ModuleRebuildSummary>, String> {
-    four_domains::ensure_v2(app)?;
-    let mut conn = four_domains::open_v2(app)?;
+    let mut conn = library_db::open(app)?;
     let module_ids: Vec<String> = {
         let mut stmt = conn
             .prepare("SELECT id FROM library_modules WHERE enabled = 1 ORDER BY sort_order ASC, id ASC")
@@ -782,47 +690,24 @@ pub(crate) fn rebuild_module_index_with_conn(
     conn: &mut Connection,
     module_id: &str,
 ) -> Result<ModuleRebuildSummary, String> {
-    let (kind, remote_path, extra_paths_json): (String, String, String) = conn
-        .query_row(
-            "SELECT kind, remote_path, COALESCE(extra_paths_json, '[]') FROM library_modules WHERE id = ?1",
-            params![module_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("未找到模块：{module_id}"))?;
-
-    let all_paths = parse_module_paths(&remote_path, Some(&extra_paths_json));
-    let root = all_paths.first().cloned().unwrap_or_else(|| remote_path.trim_end_matches('/').to_string());
-    let prefix = format!("{root}/");
-
+    let modules = module_paths(conn,false).map_err(|e|e.to_string())?;
+    let kind = modules.iter().find(|m|m.id==module_id)
+        .ok_or_else(||format!("未找到模块：{module_id}"))?.kind.clone();
+    // These business indexes are shared by kind. Rebuild from all sibling modules together.
+    let mut all_paths:Vec<_> = modules.into_iter().filter(|m|m.kind==kind).flat_map(|m|m.paths).collect();
+    all_paths.sort_by_key(|p|std::cmp::Reverse(p.len()));
     let tx = conn
         .transaction()
         .map_err(|e| format!("开启索引重建事务失败：{e}"))?;
 
-    // 1. Tag assets belonging to ANY of this module's configured paths.
-    tx.execute(
-        "UPDATE assets SET module_id = NULL WHERE module_id = ?1",
-        params![module_id],
-    )
-    .map_err(|e| e.to_string())?;
-
-    let mut tagged_assets: i64 = 0;
-    for p in &all_paths {
-        let lp = format!("{p}/%");
-        tagged_assets += tx
-            .execute(
-                "UPDATE assets SET module_id = ?1
-                 WHERE missing = 0 AND (remote_path = ?2 OR remote_path LIKE ?3)",
-                params![module_id, p, &lp],
-            )
-            .map_err(|e| e.to_string())? as i64;
-    }
+    let tagged_assets = tx.query_row(
+        "SELECT COUNT(*) FROM assets WHERE module_id=?1 AND missing=0", [module_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
 
     let (entity_count, item_count) = match kind.as_str() {
-        "creators" => rebuild_creators_index(&tx, module_id, &prefix)?,
-        "collections" => rebuild_collections_index(&tx, module_id, &root, &prefix)?,
-        "galleries" => rebuild_galleries_index(&tx, module_id, &all_paths)?,
+        "creators" => rebuild_creators_index(&tx, &all_paths)?,
+        "collections" => rebuild_collections_index(&tx, &all_paths)?,
+        "galleries" => rebuild_galleries_index(&tx, &all_paths)?,
         _ => {
             let cnt: i64 = tx
                 .query_row(
@@ -849,8 +734,7 @@ pub(crate) fn rebuild_module_index_with_conn(
 
 fn rebuild_creators_index(
     tx: &rusqlite::Transaction,
-    module_id: &str,
-    prefix: &str,
+    all_paths: &[String],
 ) -> Result<(i64, i64), String> {
     let ts = now();
 
@@ -892,11 +776,11 @@ fn rebuild_creators_index(
             .prepare(
                 "SELECT id, remote_path, media_type
                  FROM assets
-                 WHERE module_id = ?1 AND missing = 0",
+                 WHERE module_id IN (SELECT id FROM library_modules WHERE kind='creators') AND missing = 0",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![module_id], |r| {
+            .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -914,7 +798,9 @@ fn rebuild_creators_index(
     let mut item_count: i64 = 0;
 
     for (asset_id, remote_path, media_type) in assets {
-        let Some(rel) = remote_path.strip_prefix(prefix) else {
+        let Some(root) = all_paths.iter().find(|root| path_under(&remote_path,root)) else {continue;};
+        let root = root.trim_end_matches('/');
+        let Some(rel) = remote_path.strip_prefix(&format!("{root}/")) else {
             continue;
         };
         let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
@@ -975,9 +861,7 @@ fn rebuild_creators_index(
 
 fn rebuild_collections_index(
     tx: &rusqlite::Transaction,
-    module_id: &str,
-    root: &str,
-    prefix: &str,
+    all_paths: &[String],
 ) -> Result<(i64, i64), String> {
     let ts = now();
 
@@ -986,12 +870,12 @@ fn rebuild_collections_index(
             .prepare(
                 "SELECT id, remote_path, media_type, size_bytes, thumbnail_asset_id
                  FROM assets
-                 WHERE module_id = ?1 AND missing = 0
+                 WHERE module_id IN (SELECT id FROM library_modules WHERE kind='collections') AND missing = 0
                  ORDER BY remote_path ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![module_id], |r| {
+            .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -1022,7 +906,9 @@ fn rebuild_collections_index(
     let mut items: Vec<(String, String, String, String)> = Vec::with_capacity(assets.len());
 
     for (asset_id, remote_path, media_type, size_bytes, thumb_id) in assets {
-        let Some(rel) = remote_path.strip_prefix(prefix) else {
+        let Some(root) = all_paths.iter().find(|root| path_under(&remote_path,root)) else {continue;};
+        let root = root.trim_end_matches('/');
+        let Some(rel) = remote_path.strip_prefix(&format!("{root}/")) else {
             continue;
         };
         let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
@@ -1285,14 +1171,13 @@ pub(crate) fn extract_gallery_author_and_title(raw_name: &str) -> (Option<String
 
 fn rebuild_galleries_index(
     tx: &rusqlite::Transaction,
-    module_id: &str,
     all_paths: &[String],
 ) -> Result<(i64, i64), String> {
     let ts = now();
 
     let mut roots: Vec<String> = all_paths
         .iter()
-        .map(|p| p.trim().trim_end_matches('/').to_string())
+        .map(|p| clean_module_root(p))
         .filter(|p| !p.is_empty())
         .collect();
     roots.sort_by(|a, b| b.len().cmp(&a.len()));
@@ -1342,12 +1227,12 @@ fn rebuild_galleries_index(
             .prepare(
                 "SELECT id, remote_path, media_type, size_bytes
                  FROM assets
-                 WHERE module_id = ?1 AND missing = 0
+                 WHERE module_id IN (SELECT id FROM library_modules WHERE kind='galleries') AND missing = 0
                  ORDER BY remote_path ASC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![module_id], |r| {
+            .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -1377,11 +1262,11 @@ fn rebuild_galleries_index(
 
     for (asset_id, remote_path, media_type, size_bytes) in assets {
         let Some(matched_root) = roots.iter().find(|r| {
-            remote_path == **r || remote_path.starts_with(&format!("{r}/"))
+            path_under(&remote_path,r)
         }) else {
             continue;
         };
-        let prefix = format!("{matched_root}/");
+        let prefix = format!("{}/",matched_root.trim_end_matches('/'));
         let Some(rel) = remote_path.strip_prefix(&prefix) else {
             continue;
         };
@@ -1552,59 +1437,36 @@ pub async fn scan_module(
     module_id: &str,
     full: bool,
 ) -> Result<ModuleScanResult, String> {
-    four_domains::ensure_v2(&app)?;
-    let (domain, remote_path, extra_paths_json): (String, String, String) = {
-        let conn = four_domains::open_v2(&app)?;
-        conn.query_row(
-            "SELECT domain, remote_path, COALESCE(extra_paths_json, '[]') FROM library_modules WHERE id = ?1",
-            params![module_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("未找到模块：{module_id}"))?
-    };
+    scan_module_paths(app, state, module_id, full, None).await
+}
 
-    let all_paths = parse_module_paths(&remote_path, Some(&extra_paths_json));
-    let mut scan = four_domains::ScanSummary {
-        domain: domain.clone(),
-        scan_id: String::new(),
-        scanned: 0,
-        added: 0,
-        updated: 0,
-        missing: 0,
-        deleted: 0,
-        conflicts: 0,
-    };
-    for (idx, p) in all_paths.iter().enumerate() {
-        let folder_path = if domain == "comics" && idx == 0 {
-            String::new()
-        } else {
-            p.trim_end_matches('/').to_string()
-        };
-        let s = four_domains::scan_provider_tree(
-            app.clone(),
-            state.clone(),
-            &domain,
-            &folder_path,
-            true,
-            !full,
-        )
-        .await?;
-        scan.scan_id = s.scan_id;
-        scan.scanned += s.scanned;
-        scan.added += s.added;
-        scan.updated += s.updated;
-        scan.missing += s.missing;
-        scan.deleted += s.deleted;
-        scan.conflicts += s.conflicts;
+pub(crate) async fn scan_module_paths(
+    app: AppHandle,
+    state: State<'_, media_library::MediaLibraryState>,
+    module_id: &str,
+    full: bool,
+    target: Option<&str>,
+) -> Result<ModuleScanResult, String> {
+    let module = module_paths(&crate::library_db::open(&app)?, false).map_err(|e| e.to_string())?
+        .into_iter().find(|m| m.id == module_id).ok_or_else(|| format!("未找到模块：{module_id}"))?;
+    let mut scan = module_scan::ScanSummary { module_id: module_id.to_owned(), ..Default::default() };
+    let paths = target.map(|path| vec![path.to_owned()]).unwrap_or(module.paths);
+    for path in paths {
+        let result = module_scan::scan_provider_tree(app.clone(), state.clone(), module_id,
+            &module.kind, &path, true, !full).await?;
+        scan.scan_id = result.scan_id;
+        scan.scanned += result.scanned;
+        scan.added += result.added;
+        scan.updated += result.updated;
+        scan.missing += result.missing;
+        scan.deleted += result.deleted;
     }
 
     let rebuild = {
-        let mut conn = four_domains::open_v2(&app)?;
+        let mut conn = library_db::open(&app)?;
         let summary = rebuild_module_index_with_conn(&mut conn, module_id)?;
         if summary.kind == "comics" {
-            let _ = crate::comic_library::rebuild_comic_library_with_conn(&mut conn);
+            crate::comic_library::rebuild_comic_library_with_conn(&mut conn)?;
         }
         conn.execute(
             "UPDATE library_modules SET last_scanned_at = ?1, updated_at = ?1 WHERE id = ?2",
@@ -1729,8 +1591,7 @@ pub struct VerifyCreatorMergeResult {
 }
 
 pub fn list_creator_studios(app: &AppHandle) -> Result<Vec<CreatorStudioStat>, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     let mut stmt = conn
         .prepare(
             "SELECT aa.studio_name,
@@ -2109,8 +1970,7 @@ pub fn set_entity_rating(
         raw_id.to_string()
     };
 
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_entity_ratings_table(&conn).map_err(|e| e.to_string())?;
 
     let clean_rating = rating
@@ -2139,8 +1999,7 @@ pub fn set_entity_rating(
 }
 
 pub fn list_entity_ratings(app: &AppHandle) -> Result<EntityRatingsMap, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     Ok(EntityRatingsMap {
         movies: load_entity_ratings_for_type(&conn, "movie"),
         comics: load_entity_ratings_for_type(&conn, "comic"),
@@ -2173,8 +2032,7 @@ pub fn toggle_entity_favorite(
     if eid.is_empty() {
         return Err("缺少 entityId".into());
     }
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_entity_favorites_table(&conn).map_err(|e| e.to_string())?;
     let existing: Option<i64> = conn
         .query_row(
@@ -2202,8 +2060,7 @@ pub fn toggle_entity_favorite(
 }
 
 pub fn list_entity_favorite_ids(app: &AppHandle) -> Result<EntityFavoriteIds, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_entity_favorites_table(&conn).map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare("SELECT entity_type, entity_id FROM entity_favorites ORDER BY created_at DESC, entity_id ASC")
@@ -2231,8 +2088,7 @@ pub fn list_creators_v2(
     sort: Option<&str>,
     only_favorites: bool,
 ) -> Result<Vec<CreatorSummaryV2>, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     let mut creators = load_creators_summary_map(&conn, None)?;
 
     if only_favorites {
@@ -2292,8 +2148,7 @@ pub fn get_creator_profile_v2(
     limit: i64,
     offset: i64,
 ) -> Result<CreatorProfileV2, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     let creator = load_creators_summary_map(&conn, Some(author_id))?
         .into_iter()
         .next()
@@ -2391,7 +2246,7 @@ pub fn get_creator_profile_v2(
     let refs: Vec<&dyn rusqlite::ToSql> = bind_values.iter().map(|b| b.as_ref()).collect();
 
     let items_sql = format!(
-        "SELECT a.id, a.root_id, a.remote_path, a.file_name, a.parent_path,
+        "SELECT a.id, a.module_id, a.remote_path, a.file_name, a.parent_path,
                 a.media_type, a.size_bytes, a.duration_seconds, a.thumbnail_asset_id,
                 aa.studio_name, aa.album_name
          FROM author_assets aa
@@ -2449,8 +2304,7 @@ pub fn update_creator_profile(
     app: &AppHandle,
     req: UpdateCreatorProfileRequest,
 ) -> Result<CreatorSummaryV2, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     if let Some(aliases) = req.aliases {
         let mut clean: Vec<String> = Vec::new();
         for a in aliases {
@@ -2531,8 +2385,7 @@ fn split_name_tokens(name: &str) -> Vec<String> {
 pub fn list_creator_merge_suggestions(
     app: &AppHandle,
 ) -> Result<Vec<CreatorMergeSuggestion>, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
 
     let creators = load_creators_summary_map(&conn, None)?;
     if creators.len() < 2 {
@@ -2698,8 +2551,7 @@ pub fn ignore_creator_merge_pair(
     author_id_a: &str,
     author_id_b: &str,
 ) -> Result<(), String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     let (a, b) = if author_id_a < author_id_b {
         (author_id_a, author_id_b)
     } else {
@@ -2727,7 +2579,6 @@ pub async fn verify_creator_merge(
     if keep_author_id == merged_author_id {
         return Err("主作者与被合并作者不能相同".into());
     }
-    four_domains::ensure_v2(&app)?;
 
     let (keep_name, mut keep_aliases, merged_name, merged_aliases): (
         String,
@@ -2735,7 +2586,7 @@ pub async fn verify_creator_merge(
         String,
         Vec<String>,
     ) = {
-        let conn = four_domains::open_v2(&app)?;
+        let conn = library_db::open(&app)?;
         let (kn, ka_json): (String, String) = conn
             .query_row(
                 "SELECT name, aliases_json FROM authors WHERE id = ?1",
@@ -2779,7 +2630,7 @@ pub async fn verify_creator_merge(
             }
         }
         if !added_aliases.is_empty() {
-            let conn = four_domains::open_v2(&app)?;
+            let conn = library_db::open(&app)?;
             let json = serde_json::to_string(&keep_aliases).map_err(|e| e.to_string())?;
             conn.execute(
                 "UPDATE authors SET aliases_json = ?1 WHERE id = ?2",
@@ -2794,7 +2645,7 @@ pub async fn verify_creator_merge(
 
     // 3. Check remaining assets under merged_author_id and total under keep_author_id.
     let (remaining_old_assets, keep_total_assets): (i64, i64) = {
-        let conn = four_domains::open_v2(&app)?;
+        let conn = library_db::open(&app)?;
         let old_cnt: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM author_assets aa CROSS JOIN assets a ON a.id = aa.asset_id
@@ -2913,8 +2764,7 @@ pub fn set_collection_cover(
     album_id: &str,
     asset_id: Option<&str>,
 ) -> Result<CollectionAlbumV2, String> {
-    four_domains::ensure_v2(app)?;
-    let mut conn = four_domains::open_v2(app)?;
+    let mut conn = library_db::open(app)?;
     set_collection_cover_with_conn(&mut conn, album_id, asset_id)
 }
 
@@ -3007,8 +2857,7 @@ fn collection_preview_ids(
 }
 
 pub fn list_collection_channels(app: &AppHandle) -> Result<Vec<CollectionChannelStat>, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     let mut stmt = conn
         .prepare(
             "SELECT channel,
@@ -3048,8 +2897,7 @@ pub fn list_collection_albums(
     limit: i64,
     offset: i64,
 ) -> Result<CollectionAlbumsPage, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
 
     let mut where_clauses = vec!["item_count > 0".to_string()];
     let mut bind_vals: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -3125,8 +2973,7 @@ pub fn list_collection_items(
     limit: i64,
     offset: i64,
 ) -> Result<CollectionItemsPage, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
 
     let mut where_clauses = vec!["a.missing = 0".to_string()];
     let mut bind_vals: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -3177,7 +3024,7 @@ pub fn list_collection_items(
     let refs: Vec<&dyn rusqlite::ToSql> = bind_vals.iter().map(|b| b.as_ref()).collect();
 
     let sql = format!(
-        "SELECT a.id, a.root_id, a.remote_path, a.file_name, a.parent_path,
+        "SELECT a.id, a.module_id, a.remote_path, a.file_name, a.parent_path,
                 a.media_type, a.size_bytes, a.duration_seconds, a.thumbnail_asset_id,
                 ci.channel
          FROM collection_items ci
@@ -3256,8 +3103,7 @@ pub struct GallerySetsPage {
 }
 
 pub fn list_gallery_models(app: &AppHandle) -> Result<Vec<GalleryModelStat>, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     let mut stmt = conn
         .prepare(
             "SELECT m.model_name,
@@ -3316,8 +3162,7 @@ pub fn list_gallery_sets(
     limit: i64,
     offset: i64,
 ) -> Result<GallerySetsPage, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
 
     let mut where_clauses = vec!["g.item_count > 0".to_string()];
     let mut bind_vals: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -3437,8 +3282,7 @@ pub fn set_gallery_set_cover(
     cover_asset_id: Option<&str>,
     page_index: i64,
 ) -> Result<GallerySetV2, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     let page_idx = page_index.max(0);
     let ts = now();
 
@@ -3486,8 +3330,7 @@ pub fn update_gallery_set_meta(
     model_name: Option<&str>,
     album_name: Option<&str>,
 ) -> Result<GallerySetV2, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     update_gallery_set_meta_with_conn(&conn, set_id, model_name, album_name)
 }
 
@@ -3547,11 +3390,10 @@ pub fn get_gallery_set_items(
     app: &AppHandle,
     set_id: &str,
 ) -> Result<Vec<CreatorAssetV2>, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     let mut stmt = conn
         .prepare(
-            "SELECT a.id, a.root_id, a.remote_path, a.file_name, a.parent_path,
+            "SELECT a.id, a.module_id, a.remote_path, a.file_name, a.parent_path,
                     a.media_type, a.size_bytes, a.duration_seconds, a.thumbnail_asset_id,
                     gs.model_name, gs.album_name
              FROM gallery_items gi
@@ -4025,8 +3867,7 @@ pub fn browse_creator_works(
     if author_id.is_empty() {
         return Err("缺少 authorId".to_string());
     }
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     let root = creator_root(&conn)?;
     let root_prefix = format!("{}/", root.trim_end_matches('/'));
     let studio = req
@@ -4074,8 +3915,7 @@ pub fn browse_collection_works(
     app: &AppHandle,
     req: BrowseCollectionWorksRequest,
 ) -> Result<SmartWorksPage, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     let album_id = req
         .album_id
         .as_deref()
@@ -4403,8 +4243,7 @@ pub fn browse_creator_folder(
     limit: i64,
     offset: i64,
 ) -> Result<CreatorFolderResponse, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     let creator = load_creators_summary_map(&conn, Some(author_id))?
         .into_iter()
         .next()
@@ -4416,14 +4255,14 @@ pub fn browse_creator_folder(
     let studio_filter = studio.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
 
     let sql = if studio_filter.is_some() {
-        "SELECT a.id, a.root_id, a.remote_path, a.file_name, a.parent_path,
+        "SELECT a.id, a.module_id, a.remote_path, a.file_name, a.parent_path,
                 a.media_type, a.size_bytes, a.duration_seconds, a.thumbnail_asset_id,
                 aa.studio_name, aa.album_name
          FROM author_assets aa
          CROSS JOIN assets a ON a.id = aa.asset_id
          WHERE aa.author_id = ?1 AND aa.studio_name = ?2 AND a.missing = 0"
     } else {
-        "SELECT a.id, a.root_id, a.remote_path, a.file_name, a.parent_path,
+        "SELECT a.id, a.module_id, a.remote_path, a.file_name, a.parent_path,
                 a.media_type, a.size_bytes, a.duration_seconds, a.thumbnail_asset_id,
                 aa.studio_name, aa.album_name
          FROM author_assets aa
@@ -4486,8 +4325,7 @@ pub fn browse_collection_folder(
     limit: i64,
     offset: i64,
 ) -> Result<CollectionFolderResponse, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     let album = load_collection_album(&conn, album_id)?;
 
     let album_prefix = format!("{}/", album.remote_path.trim_end_matches('/'));
@@ -4495,7 +4333,7 @@ pub fn browse_collection_folder(
 
     let mut stmt = conn
         .prepare(
-            "SELECT a.id, a.root_id, a.remote_path, a.file_name, a.parent_path,
+            "SELECT a.id, a.module_id, a.remote_path, a.file_name, a.parent_path,
                     a.media_type, a.size_bytes, a.duration_seconds, a.thumbnail_asset_id
              FROM collection_items ci
              CROSS JOIN assets a ON a.id = ci.asset_id
@@ -4794,11 +4632,12 @@ mod tests {
     fn collection_cover_override_survives_rebuild_and_resets_to_automatic_cover() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE assets (
+            "CREATE TABLE library_modules(id TEXT, kind TEXT);
+             INSERT INTO library_modules VALUES('collections','collections');
+             CREATE TABLE assets (
                 id TEXT PRIMARY KEY, remote_path TEXT, media_type TEXT,
                 size_bytes INTEGER, thumbnail_asset_id TEXT, missing INTEGER, module_id TEXT
              );
-             CREATE TABLE domain_roots (domain TEXT PRIMARY KEY, remote_path TEXT);
              CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT);
              CREATE TABLE authors (id TEXT PRIMARY KEY, name TEXT UNIQUE, aliases_json TEXT,
                                    origin TEXT, created_at INTEGER);
@@ -4811,7 +4650,7 @@ mod tests {
         ensure_module_schema(&conn).unwrap();
         let rebuild = |conn: &mut Connection| {
             let tx = conn.transaction().unwrap();
-            rebuild_collections_index(&tx, "collections", "/合集", "/合集/").unwrap();
+            rebuild_collections_index(&tx, &["/合集".into()]).unwrap();
             tx.commit().unwrap();
         };
         rebuild(&mut conn);
@@ -4852,9 +4691,10 @@ mod tests {
     fn hierarchy_free_gallery_indexing_and_manual_meta_override() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS assets (
+            "CREATE TABLE library_modules(id TEXT, kind TEXT);
+             INSERT INTO library_modules VALUES('galleries','galleries');
+             CREATE TABLE IF NOT EXISTS assets (
                 id TEXT PRIMARY KEY,
-                root_id TEXT NOT NULL,
                 remote_path TEXT NOT NULL,
                 file_name TEXT NOT NULL,
                 parent_path TEXT NOT NULL,
@@ -4865,7 +4705,6 @@ mod tests {
                 module_id TEXT,
                 missing INTEGER NOT NULL DEFAULT 0
              );
-             CREATE TABLE IF NOT EXISTS domain_roots (domain TEXT PRIMARY KEY, remote_path TEXT);
              CREATE TABLE IF NOT EXISTS authors (
                 id TEXT PRIMARY KEY,
                 name TEXT UNIQUE,
@@ -4895,8 +4734,8 @@ mod tests {
 
         let ins = |conn: &Connection, id: &str, path: &str, name: &str, mt: &str, sz: i64| {
             conn.execute(
-                "INSERT INTO assets(id, root_id, remote_path, file_name, parent_path, media_type, size_bytes, module_id, missing)
-                 VALUES (?1, 'r1', ?2, ?3, '/图集', ?4, ?5, 'galleries', 0)",
+                "INSERT INTO assets(id, remote_path, file_name, parent_path, media_type, size_bytes, module_id, missing)
+                 VALUES (?1, ?2, ?3, '/图集', ?4, ?5, 'galleries', 0)",
                 params![id, path, name, mt, sz],
             )
             .unwrap();
@@ -4915,7 +4754,7 @@ mod tests {
         let paths = vec!["/图集".to_string(), "/图集2".to_string()];
         let rebuild = |c: &mut Connection| {
             let tx = c.transaction().unwrap();
-            let res = rebuild_galleries_index(&tx, "galleries", &paths).unwrap();
+            let res = rebuild_galleries_index(&tx, &paths).unwrap();
             tx.commit().unwrap();
             res
         };

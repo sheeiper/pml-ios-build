@@ -360,7 +360,7 @@ struct GalleriesView: View {
         }
         .sheet(item: $locateTarget) { loc in
             NavigationStack {
-                DirectoryView(root: loc.root, path: loc.path, domain: "galleries", titleOverride: loc.title)
+                DirectoryView(root: loc.root, path: loc.path, titleOverride: loc.title)
                     .environmentObject(model)
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) {
@@ -479,10 +479,10 @@ struct GalleriesView: View {
         errorText = ""
         defer { syncing = false }
         do {
-            let result = try await client.scanLibraryModule(moduleId: "galleries", full: false)
-            let delta = result.rebuild.entityCount - prevTotal
+            let result = try await client.scanModules(kind: "galleries")
+            let delta = result.entityCount - prevTotal
             let deltaStr = delta > 0 ? "（新增 +\(delta) 套）" : (delta < 0 ? "（减少 \(delta) 套）" : "（无新增套图）")
-            noticeText = "图集同步完成：新增文件 +\(result.scan.added) · 更新 \(result.scan.updated) · 缺失 \(result.scan.missing)，共索引 \(result.rebuild.entityCount) 套\(deltaStr)"
+            noticeText = "图集同步完成：新增文件 +\(result.added) · 更新 \(result.updated) · 缺失 \(result.missing)，共索引 \(result.entityCount) 套\(deltaStr)"
             await loadAll()
         } catch {
             errorText = "同步失败：\(error.localizedDescription)"
@@ -499,13 +499,12 @@ struct GalleriesView: View {
             }
             return item.remotePath
         }()
-        let roots = (try? await client.libraryRoots()) ?? []
+        let roots = (try? await client.moduleDirectories()) ?? []
         let bestRoot = roots
             .filter { targetPath == $0.remotePath || targetPath.hasPrefix($0.remotePath.hasSuffix("/") ? $0.remotePath : $0.remotePath + "/") }
             .sorted { $0.remotePath.count > $1.remotePath.count }
             .first
-            ?? roots.first
-            ?? LibraryRoot(id: "domain-galleries", kind: "media", remotePath: "/", createdAt: 0)
+            ?? LibraryRoot(id: "", kind: "galleries", remotePath: "/")
         locateTarget = GalleryLocateTarget(root: bestRoot, path: targetPath, title: item.albumName)
     }
 
@@ -515,7 +514,11 @@ struct GalleriesView: View {
         errorText = ""
         do {
             _ = try await client.fsDelete(paths: [item.remotePath], permanent: false)
-            _ = try? await client.rebuildModuleIndexes(moduleId: "galleries")
+            if let modules = try? await client.enabledModules(kind: "galleries") {
+                for module in modules {
+                    _ = try? await client.rebuildModuleIndexes(moduleId: module.id)
+                }
+            }
             noticeText = "已将「\(item.albumName)」移入回收站"
             await loadAll()
         } catch {

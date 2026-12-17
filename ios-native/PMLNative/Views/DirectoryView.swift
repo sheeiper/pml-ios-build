@@ -2,21 +2,6 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
-/// 目录路由用值类型，避免 Lazy 容器复用 NavigationLink 时打开错目录。
-struct DirectoryRoute: Hashable {
-    let root: LibraryRoot
-    let path: String
-
-    static func == (lhs: DirectoryRoute, rhs: DirectoryRoute) -> Bool {
-        lhs.root.id == rhs.root.id && lhs.path == rhs.path
-    }
-
-    func hash(into hasher: inout Hasher) {
-        hasher.combine(root.id)
-        hasher.combine(path)
-    }
-}
-
 /// 目录与收藏内存缓存：
 /// 1. 秒开已访问或已预取的子目录（0ms 渲染，告别每次进入文件夹转圈等待）；
 /// 2. 缓存全局收藏 ID 集合，消除每次打开文件夹前串行等待 `list_favorite_ids` 的网络往返；
@@ -81,7 +66,6 @@ final class DirectoryMemoryCache {
     func scheduleSubfolderPrefetch(
         subfolders: [RemoteBrowserEntry],
         root: LibraryRoot,
-        domain: String?,
         sort: String,
         client: PMLAPIClient?
     ) {
@@ -97,34 +81,9 @@ final class DirectoryMemoryCache {
                 if Task.isCancelled { break }
                 if snapshot(rootId: root.id, path: folder.path) != nil { continue }
                 do {
-                    if let domain, root.id.hasPrefix("domain-") {
-                        let children = try await client.domainChildren(domain: domain, path: folder.path)
-                        if Task.isCancelled { break }
-                        let mapped = children.map { child in
-                            RemoteBrowserEntry(
-                                path: child.path,
-                                name: child.name,
-                                isDirectory: child.isDirectory,
-                                sizeBytes: child.sizeBytes,
-                                modifiedAt: child.modifiedAt,
-                                etag: nil,
-                                assetId: child.assetId,
-                                mediaType: child.mediaType,
-                                thumbnailSource: nil,
-                                coverAssetId: child.thumbnailAssetId
-                            )
-                        }
-                        store(entries: mapped, nextCursor: nil, rootId: root.id, path: folder.path)
-                    } else {
-                        let page = try await client.remoteChildren(
-                            rootId: root.id,
-                            path: folder.path,
-                            refresh: false,
-                            sort: sort
-                        )
-                        if Task.isCancelled { break }
-                        store(entries: page.items, nextCursor: page.nextCursor, rootId: root.id, path: folder.path)
-                    }
+                    let page = try await client.listRemoteChildren(path: folder.path, sort: sort)
+                    if Task.isCancelled { break }
+                    store(entries: page.items, nextCursor: page.nextCursor, rootId: root.id, path: folder.path)
                 } catch {
                     continue
                 }
@@ -137,18 +96,15 @@ final class DirectoryMemoryCache {
 struct DirectoryView: View {
     let root: LibraryRoot
     let path: String
-    let domain: String?
     let titleOverride: String?
 
     init(
         root: LibraryRoot,
         path: String,
-        domain: String? = nil,
         titleOverride: String? = nil
     ) {
         self.root = root
         self.path = path
-        self.domain = domain
         self.titleOverride = titleOverride
     }
 
@@ -286,6 +242,7 @@ struct DirectoryView: View {
                         } label: {
                             Label("上传目录封面", systemImage: "photo.badge.plus")
                         }
+                        .disabled(root.id.isEmpty)
                     } label: {
                         Image(systemName: layout.symbol)
                     }
@@ -302,12 +259,10 @@ struct DirectoryView: View {
                         Task { await uploadDirectoryCover(item) }
                     }
 
-                    if domain == nil {
-                        Button {
-                            showRemoteSearch = true
-                        } label: {
-                            Image(systemName: "magnifyingglass")
-                        }
+                    Button {
+                        showRemoteSearch = true
+                    } label: {
+                        Image(systemName: "magnifyingglass")
                     }
 
                     Button {
@@ -360,12 +315,12 @@ struct DirectoryView: View {
                 .environmentObject(model)
         }
         .sheet(isPresented: $showRemoteSearch) {
-            RemoteSearchView(root: root, parentPath: path)
+            RemoteSearchView(parentPath: path)
                 .environmentObject(model)
         }
         .sheet(item: $scraperMovieEntry) { entry in
             MovieDetailSheet(
-                assetId: entry.assetId,
+                assetId: entry.indexedAssetId,
                 fileName: entry.name,
                 remotePath: entry.path
             ) { targetId in
@@ -567,7 +522,7 @@ struct DirectoryView: View {
 
     private var title: String {
         if let titleOverride, !titleOverride.isEmpty { return titleOverride }
-        return path.split(separator: "/").last.map(String.init) ?? root.kindLabel
+        return path.split(separator: "/").last.map(String.init) ?? "云盘"
     }
 
     private var gridColumns: [GridItem] {
@@ -576,10 +531,7 @@ struct DirectoryView: View {
     }
 
     private var hintText: String {
-        if root.kind == "media" {
-            return "「综合媒体」只索引图片和视频。如果这里是漫画或 CBZ/ZIP，请左滑删除该根目录，再用「漫画」类型重新添加。"
-        }
-        return "「漫画」类型只显示图片与 CBZ/ZIP。如果这里是视频，请用「综合媒体」类型重新添加根目录。"
+        "下拉刷新云盘目录。要将文件加入资料库，请在设置中配置模块路径并扫描。"
     }
 
     // MARK: - 列表内容
@@ -723,7 +675,7 @@ struct DirectoryView: View {
                     )
                     .foregroundStyle(pct >= 92 ? Color.green : Color.accentColor)
             }
-            if let assetId = entry.assetId, favorites.contains(assetId) {
+            if let assetId = entry.indexedAssetId, favorites.contains(assetId) {
                 Image(systemName: "heart.fill")
                     .font(.caption)
                     .foregroundStyle(.pink)
@@ -745,7 +697,7 @@ struct DirectoryView: View {
             .buttonStyle(.plain)
         } else if entry.isDirectory {
             NavigationLink {
-                DirectoryView(root: root, path: entry.path, domain: domain)
+                DirectoryView(root: root, path: entry.path)
             } label: {
                 content
             }
@@ -776,7 +728,7 @@ struct DirectoryView: View {
             .buttonStyle(.plain)
         } else if entry.isDirectory {
             NavigationLink {
-                DirectoryView(root: root, path: entry.path, domain: domain)
+                DirectoryView(root: root, path: entry.path)
             } label: {
                 cellBody(entry)
             }
@@ -845,7 +797,7 @@ struct DirectoryView: View {
                                 .padding(6)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         }
-                        if let assetId = entry.assetId, favorites.contains(assetId) {
+                        if let assetId = entry.indexedAssetId, favorites.contains(assetId) {
                             Image(systemName: "heart.fill")
                                 .font(.caption2)
                                 .foregroundStyle(.pink)
@@ -878,7 +830,7 @@ struct DirectoryView: View {
 
     @ViewBuilder
     private func cellThumbnail(_ entry: RemoteBrowserEntry) -> some View {
-        let thumbId = entry.assetId ?? entry.coverAssetId
+        let thumbId = entry.previewAssetId
         ZStack {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(.quaternary.opacity(0.3))
@@ -903,7 +855,7 @@ struct DirectoryView: View {
                 Label("以相册模式浏览（套图聚拢）", systemImage: "photo.on.rectangle.angled")
             }
         }
-        if let assetId = entry.assetId {
+        if let assetId = entry.indexedAssetId {
             Button {
                 Task { await toggleFavorite(assetId) }
             } label: {
@@ -917,6 +869,7 @@ struct DirectoryView: View {
             } label: {
                 Label("设为当前目录封面", systemImage: "photo.badge.checkmark")
             }
+            .disabled(root.id.isEmpty)
         }
         Button {
             UIPasteboard.general.string = entry.path
@@ -1057,7 +1010,7 @@ struct DirectoryView: View {
 
     @ViewBuilder
     private func thumbnail(_ entry: RemoteBrowserEntry, size: CGFloat) -> some View {
-        let thumbId = entry.assetId ?? entry.coverAssetId
+        let thumbId = entry.previewAssetId
         ZStack {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(.quaternary.opacity(0.3))
@@ -1132,13 +1085,13 @@ struct DirectoryView: View {
         }
         visibleEntries = currentVisible
 
-        let videos = currentVisible.filter { $0.isVideo && $0.assetId != nil }
+        let videos = currentVisible.filter { !$0.isDirectory && $0.isVideo }
         cachedPlayableVideos = videos
         cachedResumeVideo = videos
             .filter { ($0.progressSeconds ?? 0) > 2 }
             .max { ($0.progressSeconds ?? 0) < ($1.progressSeconds ?? 0) }
         cachedFolderCoverId = currentVisible.compactMap(\.coverAssetId).first
-            ?? currentVisible.first(where: { !$0.isDirectory })?.assetId
+            ?? currentVisible.first(where: { !$0.isDirectory })?.previewAssetId
 
         var folderCount = 0
         var fileCount = 0
@@ -1220,29 +1173,7 @@ struct DirectoryView: View {
         refresh: Bool,
         cursor: String? = nil
     ) async throws -> RemoteBrowserPage {
-        if let domain, root.id.hasPrefix("domain-") {
-            if refresh {
-                _ = try? await client.refreshDomainPath(domain: domain, path: path)
-            }
-            let children = try await client.domainChildren(domain: domain, path: path)
-            let items = children.map { child in
-                RemoteBrowserEntry(
-                    path: child.path,
-                    name: child.name,
-                    isDirectory: child.isDirectory,
-                    sizeBytes: child.sizeBytes,
-                    modifiedAt: child.modifiedAt,
-                    etag: nil,
-                    assetId: child.assetId,
-                    mediaType: child.mediaType,
-                    thumbnailSource: nil,
-                    coverAssetId: child.thumbnailAssetId
-                )
-            }
-            return RemoteBrowserPage(items: items, nextCursor: nil, fromLocalCache: !refresh)
-        }
-        return try await client.remoteChildren(
-            rootId: root.id,
+        return try await client.listRemoteChildren(
             path: path,
             cursor: cursor,
             refresh: refresh,
@@ -1258,10 +1189,7 @@ struct DirectoryView: View {
         }
         errorText = ""
         do {
-            if let domain, force, !root.id.hasPrefix("domain-") {
-                _ = try await client.refreshDomainPath(domain: domain, path: path)
-            }
-            let page = try await fetchPage(client: client, refresh: force && domain == nil)
+            let page = try await fetchPage(client: client, refresh: force)
             entries = page.items
             nextCursor = page.nextCursor
             DirectoryMemoryCache.shared.store(
@@ -1271,7 +1199,7 @@ struct DirectoryView: View {
                 path: path
             )
             if force {
-                for id in page.items.compactMap({ $0.assetId ?? $0.coverAssetId }) {
+                for id in page.items.compactMap({ $0.previewAssetId }) {
                     ThumbnailService.shared.forget(assetId: id)
                 }
             }
@@ -1316,7 +1244,7 @@ struct DirectoryView: View {
 
     @MainActor
     private func prefetchThumbnails(_ items: [RemoteBrowserEntry]) {
-        let ids = items.prefix(8).compactMap { $0.assetId ?? $0.coverAssetId }
+        let ids = items.prefix(8).compactMap { $0.previewAssetId }
         guard !ids.isEmpty else { return }
         ThumbnailService.shared.prefetch(assetIds: Array(ids), client: model.apiClient)
     }
@@ -1328,7 +1256,6 @@ struct DirectoryView: View {
         DirectoryMemoryCache.shared.scheduleSubfolderPrefetch(
             subfolders: subfolders,
             root: root,
-            domain: domain,
             sort: sort.rawValue,
             client: model.apiClient
         )
@@ -1370,11 +1297,12 @@ struct DirectoryView: View {
     private func open(_ entry: RemoteBrowserEntry) async {
         guard model.apiClient != nil else { return }
         let requestedPath = entry.path
-        guard let assetId = entry.assetId else {
-            errorText = "该文件没有可预览的索引资源"
-            return
-        }
+        let assetId = entry.indexedAssetId
         if entry.isComicArchive {
+            guard let assetId else {
+                errorText = "请先将漫画压缩包加入模块并扫描"
+                return
+            }
             comicTarget = ComicArchiveTarget(id: assetId, title: entry.name)
             return
         }
@@ -1399,7 +1327,7 @@ struct DirectoryView: View {
         guard !Task.isCancelled, openingEntryPath == requestedPath else { return }
         let videos = cachedPlayableVideos.isEmpty ? [entry] : cachedPlayableVideos
         videoPlaylist = videos.map {
-            VideoPlaylistItem(id: $0.path, title: $0.name, assetId: $0.assetId, remotePath: $0.path)
+            VideoPlaylistItem(id: $0.path, title: $0.name, assetId: $0.indexedAssetId, remotePath: $0.path)
         }
         videoPlaylistIndex = videos.firstIndex(where: { $0.path == requestedPath }) ?? 0
         preview = PreviewItem(

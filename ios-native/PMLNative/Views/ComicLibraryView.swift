@@ -119,7 +119,7 @@ struct ComicLibraryView: View {
             }
             .sheet(item: $locateTarget) { loc in
                 NavigationStack {
-                    DirectoryView(root: loc.root, path: loc.path, domain: "comics", titleOverride: loc.title)
+                    DirectoryView(root: loc.root, path: loc.path, titleOverride: loc.title)
                         .environmentObject(model)
                         .toolbar {
                             ToolbarItem(placement: .topBarLeading) {
@@ -1181,13 +1181,10 @@ struct ComicLibraryView: View {
                 client.comicPageURL(assetId: vol.assetId, pageIndex: idx, thumb: true)
             }
         } else if let folder = vol.folderPath {
-            let roots = (try? await client.libraryRoots()) ?? []
-            let root = roots.first(where: { $0.kind == "comics" })
-                ?? LibraryRoot(id: "comics", kind: "comics", remotePath: folder, createdAt: 0)
-            if let page = try? await client.remoteChildren(rootId: root.id, path: folder) {
+            if let page = try? await client.listRemoteChildren(path: folder) {
                 var urls: [URL] = []
                 for entry in page.items.filter(\.isImage).prefix(8) {
-                    if let url = await model.imageSource(assetId: entry.assetId, remotePath: entry.path)?.url {
+                    if let url = await model.imageSource(assetId: entry.indexedAssetId, remotePath: entry.path)?.url {
                         urls.append(url)
                     }
                 }
@@ -1242,14 +1239,12 @@ struct ComicLibraryView: View {
             if comps.count <= 1 { return "/" }
             return "/" + comps.dropLast().joined(separator: "/")
         }()
-        let roots = (try? await client.libraryRoots()) ?? []
+        let roots = (try? await client.moduleDirectories()) ?? []
         let bestRoot = roots
             .filter { targetPath == $0.remotePath || targetPath.hasPrefix($0.remotePath.hasSuffix("/") ? $0.remotePath : $0.remotePath + "/") }
             .sorted { $0.remotePath.count > $1.remotePath.count }
             .first
-            ?? roots.first(where: { $0.kind == "comics" })
-            ?? roots.first
-            ?? LibraryRoot(id: "comics", kind: "comics", remotePath: "/", createdAt: 0)
+            ?? LibraryRoot(id: "", kind: "comics", remotePath: targetPath)
         locateTarget = ComicLocateTarget(root: bestRoot, path: targetPath, title: work.displayTitle)
     }
 
@@ -1334,9 +1329,9 @@ struct ComicLibraryView: View {
             folderTarget = nil
             comicTarget = ComicArchiveTarget(id: vol.assetId, title: readerTitle)
         } else if let folder = vol.folderPath {
-            let roots = (try? await model.apiClient?.libraryRoots()) ?? []
-            let root = roots.first(where: { $0.kind == "comics" })
-                ?? LibraryRoot(id: "comics", kind: "comics", remotePath: folder, createdAt: 0)
+            let roots = (try? await model.apiClient?.moduleDirectories()) ?? []
+            let root = roots.first { $0.kind == "comics" && (folder == $0.remotePath || folder.hasPrefix($0.remotePath + "/")) }
+                ?? LibraryRoot(id: "", kind: "comics", remotePath: folder)
             comicTarget = nil
             folderTarget = ComicFolderTarget(root: root, path: folder, startPath: nil)
         }
@@ -1540,7 +1535,7 @@ struct ComicLibraryView: View {
         dataFeedback = "正在增量同步并自动聚类建库…"
         defer { busySync = false }
         do {
-            let scanRes = try await client.scanLibraryModule(moduleId: "comics", full: false)
+            let scanRes = try await client.scanModules(kind: "comics")
             let st = try await client.rebuildComicLibrary()
             stats = st
             let dWorks = st.totalWorks - prevWorks
@@ -1548,7 +1543,7 @@ struct ComicLibraryView: View {
             let deltaText = dWorks > 0 || dVols > 0
                 ? "本次新增 +\(max(0, dWorks)) 部作品 / +\(max(0, dVols)) 卷"
                 : "暂无新增作品"
-            dataFeedback = "增量同步完成：新增文件 +\(scanRes.scan.added) · 更新 \(scanRes.scan.updated) · 删除 -\(scanRes.scan.deleted)；\(deltaText)（现有 \(st.totalWorks) 部 / \(st.totalSeries) 系列 / \(st.totalVolumes) 卷）"
+            dataFeedback = "增量同步完成：新增文件 +\(scanRes.added) · 更新 \(scanRes.updated) · 删除 -\(scanRes.deleted)；\(deltaText)（现有 \(st.totalWorks) 部 / \(st.totalSeries) 系列 / \(st.totalVolumes) 卷）"
             await loadShelf(reset: true)
         } catch {
             dataFeedback = "同步失败：\(error.localizedDescription)"
@@ -2170,7 +2165,7 @@ private struct ComicDataManagementView: View {
             cfgPicaChannel = cfg.picaChannel
         }
         if let modules = try? await client.listLibraryModules() {
-            galleryModule = modules.first(where: { $0.kind == "galleries" }) ?? modules.first(where: { $0.id == "galleries" })
+            galleryModule = modules.first(where: { $0.enabled && $0.kind == "galleries" })
         }
         if let models = try? await client.listGalleryModels() {
             galleryModelCount = models.count
@@ -2179,13 +2174,12 @@ private struct ComicDataManagementView: View {
 
     private func syncGalleries() async {
         guard let client = model.apiClient, !busyGallerySync else { return }
-        let modId = galleryModule?.id ?? "galleries"
         busyGallerySync = true
         galleryFeedback = "正在增量同步图集…"
         defer { busyGallerySync = false }
         do {
-            let res = try await client.scanLibraryModule(moduleId: modId, full: false)
-            galleryFeedback = "图集同步完成：新增 +\(res.scan.added) · 更新 \(res.scan.updated) · 缺失 \(res.scan.missing)，共 \(res.rebuild.entityCount) 套"
+            let res = try await client.scanModules(kind: "galleries")
+            galleryFeedback = "图集同步完成：新增 +\(res.added) · 更新 \(res.updated) · 缺失 \(res.missing)，共 \(res.entityCount) 套"
             await loadAllData()
         } catch {
             galleryFeedback = "图集同步失败：\(error.localizedDescription)"
@@ -2194,13 +2188,15 @@ private struct ComicDataManagementView: View {
 
     private func rebuildGalleries() async {
         guard let client = model.apiClient, !busyGalleryRebuild else { return }
-        let modId = galleryModule?.id ?? "galleries"
         busyGalleryRebuild = true
         galleryFeedback = "正在重建图集索引…"
         defer { busyGalleryRebuild = false }
         do {
-            let summaries = try await client.rebuildModuleIndexes(moduleId: modId)
-            let count = summaries.first?.entityCount ?? 0
+            var count: Int64 = 0
+            for module in try await client.enabledModules(kind: "galleries") {
+                let summaries = try await client.rebuildModuleIndexes(moduleId: module.id)
+                count += summaries.first?.entityCount ?? 0
+            }
             galleryFeedback = "图集索引重建完成：共 \(count) 套"
             await loadAllData()
         } catch {
@@ -3335,7 +3331,7 @@ private struct ComicCoverPickerSheet: View {
                     } else if !folderPages.isEmpty {
                         LazyVGrid(columns: columns, spacing: 10) {
                             ForEach(Array(folderPages.prefix(18).enumerated()), id: \.element.id) { idx, entry in
-                                let aid = entry.assetId ?? ""
+                                let aid = entry.indexedAssetId ?? ""
                                 let isCurrent = !aid.isEmpty && work.coverAssetId == aid
                                 Button {
                                     if !aid.isEmpty {
@@ -3344,7 +3340,7 @@ private struct ComicCoverPickerSheet: View {
                                 } label: {
                                     ZStack(alignment: .bottomTrailing) {
                                         CachedImageView(
-                                            url: model.apiClient?.v2CoverURL(assetId: entry.assetId, isArchive: false),
+                                            url: model.apiClient?.v2CoverURL(assetId: entry.indexedAssetId, isArchive: false),
                                             contentMode: .fill,
                                             minHeight: 130,
                                             maxPixel: 360
@@ -3401,11 +3397,8 @@ private struct ComicCoverPickerSheet: View {
                 archivePageCount = Int(max(6, min(vol.pageCount, 18)))
             }
         } else if let folder = vol.folderPath {
-            let roots = (try? await client.libraryRoots()) ?? []
-            let root = roots.first(where: { $0.kind == "comics" })
-                ?? LibraryRoot(id: "comics", kind: "comics", remotePath: folder, createdAt: 0)
-            if let page = try? await client.remoteChildren(rootId: root.id, path: folder) {
-                folderPages = page.items.filter(\.isImage)
+            if let page = try? await client.listRemoteChildren(path: folder) {
+                folderPages = page.items.filter { $0.isImage && $0.indexedAssetId != nil }
             }
         }
     }

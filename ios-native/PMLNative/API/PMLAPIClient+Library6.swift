@@ -1,12 +1,5 @@
 import Foundation
 
-struct DirectoryConfigPayload: Codable {
-    var recentPath: String?
-    var pendingPath: String?
-    var vaultPath: String?
-    var comicsPath: String?
-}
-
 struct SourceDirectoryListing: Decodable {
     let path: String
     let directories: [String]
@@ -23,20 +16,6 @@ struct AlistMappingCheck: Decodable {
 }
 
 extension PMLAPIClient {
-    func directoryConfig() async throws -> DirectoryConfigPayload {
-        try await command("get_directory_config")
-    }
-
-    func saveDirectoryConfig(_ config: DirectoryConfigPayload) async throws -> DirectoryConfigPayload {
-        let arguments: [String: Any] = [
-            "recentPath": config.recentPath ?? NSNull(),
-            "pendingPath": config.pendingPath ?? NSNull(),
-            "vaultPath": config.vaultPath ?? NSNull(),
-            "comicsPath": config.comicsPath ?? NSNull(),
-        ]
-        return try await command("save_directory_config", arguments: arguments)
-    }
-
     func listSourceDirectories(path: String) async throws -> SourceDirectoryListing {
         try await command("list_source_directories", arguments: ["path": path])
     }

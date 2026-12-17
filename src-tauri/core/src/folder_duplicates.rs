@@ -12,12 +12,12 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{four_domains, AppHandle};
+use crate::{library_db, AppHandle};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FolderDuplicateQuery {
-    /// "all" | "vault" | "pending_vs_vault" | "movies" | "creators" | "collections" | "galleries" | "comics"
+    /// "all" or a module ID, e.g. "movies" | "creators" | "collections" | "galleries" | "comics"
     pub scope: String,
     /// "leaf" (business folder) | "top" (creator/album/top entity under module root)
     pub granularity: String,
@@ -61,7 +61,6 @@ pub struct FolderDuplicateFileItem {
 pub struct FolderDuplicateSummary {
     pub folder_path: String,
     pub display_name: String,
-    pub domain: String,
     pub module_id: String,
     pub file_count: usize,
     pub total_bytes: i64,
@@ -97,7 +96,6 @@ pub struct AdSuspectItem {
     pub parent_path: String,
     pub media_type: String,
     pub size_bytes: i64,
-    pub domain: String,
     pub module_id: String,
     pub reason: String,
 }
@@ -126,7 +124,7 @@ struct ModuleRootRow {
 #[derive(Debug, Clone)]
 struct RawAssetRow {
     id: String,
-    domain: String,
+    module_id: String,
     remote_path: String,
     parent_path: String,
     file_name: String,
@@ -156,7 +154,6 @@ impl FileFingerprint {
 struct FolderBucket {
     folder_path: String,
     display_name: String,
-    domain: String,
     module_id: String,
     file_count: usize,
     total_bytes: i64,
@@ -174,8 +171,7 @@ fn now_ts() -> i64 {
 }
 
 fn database(app: &AppHandle) -> Result<Connection, String> {
-    four_domains::ensure_v2(app)?;
-    let conn = four_domains::open_v2(app)?;
+    let conn = library_db::open(app)?;
     ensure_schema(&conn)?;
     Ok(conn)
 }
@@ -275,39 +271,11 @@ fn fold_noise_parent(parent_path: &str) -> String {
     }
 }
 
-fn resolve_module<'a>(
-    remote_path: &str,
-    domain: &str,
-    modules: &'a [ModuleRootRow],
-) -> (String, Option<&'a ModuleRootRow>) {
-    let mut best: Option<&ModuleRootRow> = None;
-    for m in modules {
-        let root = m.remote_path.trim_end_matches('/');
-        if !root.is_empty()
-            && (remote_path == root || remote_path.starts_with(&format!("{root}/")))
-        {
-            if best.map_or(true, |cur| root.len() > cur.remote_path.len()) {
-                best = Some(m);
-            }
-        }
-    }
-    let module_id = match best {
-        Some(m) => m.kind.clone(),
-        None => domain.to_string(),
-    };
-    (module_id, best)
-}
-
 /// Collapse a folder to its top entity directory when `granularity == "top"`.
 fn collapse_to_top_folder(
     folded_parent: &str,
-    domain: &str,
-    module_id: &str,
     matched_module: Option<&ModuleRootRow>,
 ) -> String {
-    if domain == "pending" {
-        return folded_parent.to_string();
-    }
     let Some(m) = matched_module else {
         return folded_parent.to_string();
     };
@@ -317,7 +285,7 @@ fn collapse_to_top_folder(
     if cur_segs.len() <= root_segs.len() {
         return folded_parent.to_string();
     }
-    let entity_offset = match module_id {
+    let entity_offset = match m.kind.as_str() {
         "galleries" => 1, // /图集/{模特}
         _ => 2,           // /创作者/{厂牌}/{作者}, /合集/{频道}/{合集}, /漫画/{分类}/{作品}, /媒体库/{分类}/{影片}
     };
@@ -425,26 +393,7 @@ fn detect_ad_reason(asset: &RawAssetRow) -> Option<String> {
 }
 
 fn matches_scope_pair(a: &FolderBucket, b: &FolderBucket, scope: &str) -> bool {
-    match scope {
-        "vault" => a.domain != "pending" && b.domain != "pending",
-        "pending_vs_vault" => {
-            (a.domain == "pending" && b.domain != "pending")
-                || (b.domain == "pending" && a.domain != "pending")
-        }
-        "movies" | "creators" | "collections" | "galleries" | "comics" => {
-            a.module_id == scope || b.module_id == scope
-        }
-        _ => true,
-    }
-}
-
-fn matches_scope_single(domain: &str, module_id: &str, scope: &str) -> bool {
-    match scope {
-        "vault" => domain != "pending",
-        "pending_vs_vault" => true,
-        "movies" | "creators" | "collections" | "galleries" | "comics" => module_id == scope,
-        _ => true,
-    }
+    matches!(scope, "" | "all") || a.module_id == scope || b.module_id == scope
 }
 
 fn to_file_item(asset: &RawAssetRow, reason: &str) -> FolderDuplicateFileItem {
@@ -481,26 +430,10 @@ pub(crate) fn analyze_from_connection(
 ) -> Result<FolderDuplicateReport, String> {
     ensure_schema(conn)?;
 
-    let mut modules: Vec<ModuleRootRow> = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare("SELECT id, kind, remote_path FROM library_modules WHERE enabled = 1")
-            .map_err(|e| format!("读取功能模块失败: {e}"))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(ModuleRootRow {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    remote_path: normalize_path(&r.get::<_, String>(2)?),
-                })
-            })
-            .map_err(|e| format!("读取功能模块失败: {e}"))?;
-        for row in rows {
-            if let Ok(m) = row {
-                if m.id == m.kind || modules.iter().all(|x| x.kind != m.kind || x.remote_path != m.remote_path) {
-                    modules.push(m);
-                }
-            }
+    let mut modules = Vec::new();
+    for module in crate::library_modules::module_paths(conn, false).map_err(|e| e.to_string())? {
+        for remote_path in module.paths {
+            modules.push(ModuleRootRow { id: module.id.clone(), kind: module.kind.clone(), remote_path });
         }
     }
 
@@ -521,7 +454,7 @@ pub(crate) fn analyze_from_connection(
     {
         let mut stmt = conn
             .prepare(
-                "SELECT id, domain, remote_path, parent_path, file_name, media_type, size_bytes, etag
+                "SELECT id, module_id, remote_path, parent_path, file_name, media_type, size_bytes, etag
                  FROM assets
                  WHERE missing = 0 AND size_bytes > 0",
             )
@@ -530,7 +463,7 @@ pub(crate) fn analyze_from_connection(
             .query_map([], |r| {
                 Ok(RawAssetRow {
                     id: r.get(0)?,
-                    domain: r.get(1)?,
+                    module_id: r.get(1)?,
                     remote_path: normalize_path(&r.get::<_, String>(2)?),
                     parent_path: normalize_path(&r.get::<_, String>(3)?),
                     file_name: r.get(4)?,
@@ -548,7 +481,7 @@ pub(crate) fn analyze_from_connection(
     }
 
     let analyzed_assets = assets.len();
-    let scope = query.scope.trim().to_ascii_lowercase();
+    let scope = query.scope.trim();
     let granularity = if query.granularity == "top" { "top" } else { "leaf" };
 
     // 1. Ad/Promo scan + Folder bucketing in one pass
@@ -556,9 +489,12 @@ pub(crate) fn analyze_from_connection(
     let mut buckets_map: HashMap<String, FolderBucket> = HashMap::new();
 
     for asset in assets {
-        let (module_id, matched_mod) = resolve_module(&asset.remote_path, &asset.domain, &modules);
+        let module_id = asset.module_id.clone();
+        let matched_mod = modules.iter()
+            .filter(|m| m.id == module_id && crate::library_modules::path_under(&asset.remote_path,&m.remote_path))
+            .max_by_key(|m| m.remote_path.len());
 
-        if matches_scope_single(&asset.domain, &module_id, &scope) {
+        if matches!(scope, "" | "all") || module_id == scope {
             if let Some(reason) = detect_ad_reason(&asset) {
                 ad_suspects_all.push(AdSuspectItem {
                     asset_id: asset.id.clone(),
@@ -567,7 +503,6 @@ pub(crate) fn analyze_from_connection(
                     parent_path: asset.parent_path.clone(),
                     media_type: asset.media_type.clone(),
                     size_bytes: asset.size_bytes,
-                    domain: asset.domain.clone(),
                     module_id: module_id.clone(),
                     reason,
                 });
@@ -576,7 +511,7 @@ pub(crate) fn analyze_from_connection(
 
         let folded = fold_noise_parent(&asset.parent_path);
         let folder_path = if granularity == "top" {
-            collapse_to_top_folder(&folded, &asset.domain, &module_id, matched_mod)
+            collapse_to_top_folder(&folded, matched_mod)
         } else {
             folded
         };
@@ -584,7 +519,6 @@ pub(crate) fn analyze_from_connection(
         let bucket = buckets_map.entry(folder_path.clone()).or_insert_with(|| FolderBucket {
             display_name: folder_display_name(&folder_path),
             folder_path: folder_path.clone(),
-            domain: asset.domain.clone(),
             module_id: module_id.clone(),
             file_count: 0,
             total_bytes: 0,
@@ -718,9 +652,9 @@ pub(crate) fn analyze_from_connection(
         }
 
         // Choose which folder is recommended to keep:
-        // vault/non-pending > pending, more files > fewer, larger bytes > smaller, shorter path > longer
-        let keep_a = (fa.domain != "pending", fa.file_count, fa.total_bytes, std::cmp::Reverse(fa.folder_path.len()))
-            >= (fb.domain != "pending", fb.file_count, fb.total_bytes, std::cmp::Reverse(fb.folder_path.len()));
+        // more files > fewer, larger bytes > smaller, shorter path > longer
+        let keep_a = (fa.file_count, fa.total_bytes, std::cmp::Reverse(fa.folder_path.len()))
+            >= (fb.file_count, fb.total_bytes, std::cmp::Reverse(fb.folder_path.len()));
 
         let relation = if jaccard_pct >= 90.0 && size_coverage_pct >= 90.0 {
             "exact"
@@ -778,7 +712,6 @@ pub(crate) fn analyze_from_connection(
             folder_a: FolderDuplicateSummary {
                 folder_path: fa.folder_path.clone(),
                 display_name: fa.display_name.clone(),
-                domain: fa.domain.clone(),
                 module_id: fa.module_id.clone(),
                 file_count: fa.file_count,
                 total_bytes: fa.total_bytes,
@@ -787,7 +720,6 @@ pub(crate) fn analyze_from_connection(
             folder_b: FolderDuplicateSummary {
                 folder_path: fb.folder_path.clone(),
                 display_name: fb.display_name.clone(),
-                domain: fb.domain.clone(),
                 module_id: fb.module_id.clone(),
                 file_count: fb.file_count,
                 total_bytes: fb.total_bytes,
@@ -881,44 +813,15 @@ mod tests {
     use super::*;
 
     fn test_db() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE assets (
-                id TEXT PRIMARY KEY,
-                domain TEXT NOT NULL,
-                root_id TEXT NOT NULL,
-                remote_path TEXT NOT NULL,
-                file_name TEXT NOT NULL,
-                parent_path TEXT NOT NULL,
-                media_type TEXT NOT NULL,
-                size_bytes INTEGER NOT NULL,
-                etag TEXT,
-                missing INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE library_modules (
-                id TEXT PRIMARY KEY,
-                kind TEXT NOT NULL,
-                name TEXT NOT NULL,
-                remote_path TEXT NOT NULL,
-                enabled INTEGER NOT NULL DEFAULT 1
-            );",
-        )
-        .unwrap();
+        let conn = crate::library_db::test_db();
         ensure_schema(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO library_modules(id, kind, name, remote_path, enabled) VALUES
-             ('creators', 'creators', '创作者', '/115open/文件/创作者', 1),
-             ('collections', 'collections', '合集', '/115open/文件/合集', 1)",
-            [],
-        )
-        .unwrap();
         conn
     }
 
     fn insert_asset(
         conn: &Connection,
         id: &str,
-        domain: &str,
+        module_id: &str,
         parent: &str,
         file: &str,
         size: i64,
@@ -926,9 +829,9 @@ mod tests {
     ) {
         let remote = format!("{parent}/{file}");
         conn.execute(
-            "INSERT INTO assets(id, domain, root_id, remote_path, file_name, parent_path, media_type, size_bytes, etag, missing)
-             VALUES (?1, ?2, 'r1', ?3, ?4, ?5, 'video', ?6, ?7, 0)",
-            params![id, domain, remote, file, parent, size, etag],
+            "INSERT INTO assets(id,module_id,remote_path,file_name,parent_path,media_type,size_bytes,etag,missing,first_seen_at,last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'video', ?6, ?7, 0,1,1)",
+            params![id, module_id, remote, file, parent, size, etag],
         )
         .unwrap();
     }
@@ -946,23 +849,23 @@ mod tests {
     }
 
     #[test]
-    fn detects_containment_pending_vs_vault_ignore_and_ads() {
+    fn detects_cross_module_containment_ignore_and_ads() {
         let conn = test_db();
         let big = 120 * 1024 * 1024;
-        // Pending folder A with 2 videos (inside noise wrapper /视频)
-        insert_asset(&conn, "p1", "pending", "/115open/待整理/批次1/新合集/视频", "clip1.mp4", big, Some("etag_1"));
-        insert_asset(&conn, "p2", "pending", "/115open/待整理/批次1/新合集/视频", "clip2.mp4", big + 1, Some("etag_2"));
-        // Vault folder B contains those 2 plus 1 extra video
-        insert_asset(&conn, "v1", "vault", "/115open/文件/合集/自拍/老合集", "clip1_old.mp4", big, Some("etag_1"));
-        insert_asset(&conn, "v2", "vault", "/115open/文件/合集/自拍/老合集", "clip2_old.mp4", big + 1, Some("etag_2"));
-        insert_asset(&conn, "v3", "vault", "/115open/文件/合集/自拍/老合集", "clip3_unique.mp4", big + 2, Some("etag_3"));
-        // Ad suspect inside vault
-        insert_asset(&conn, "ad1", "vault", "/115open/文件/合集/自拍/老合集", "澳门新葡京最新网址.url", 2048, None);
+        // Creator folder A with 2 videos (inside noise wrapper /视频)
+        insert_asset(&conn, "p1", "creators", "/115open/文件/创作者/批次1/新合集/视频", "clip1.mp4", big, Some("etag_1"));
+        insert_asset(&conn, "p2", "creators", "/115open/文件/创作者/批次1/新合集/视频", "clip2.mp4", big + 1, Some("etag_2"));
+        // Collection folder B contains those 2 plus 1 extra video
+        insert_asset(&conn, "v1", "collections", "/115open/文件/合集/自拍/老合集", "clip1_old.mp4", big, Some("etag_1"));
+        insert_asset(&conn, "v2", "collections", "/115open/文件/合集/自拍/老合集", "clip2_old.mp4", big + 1, Some("etag_2"));
+        insert_asset(&conn, "v3", "collections", "/115open/文件/合集/自拍/老合集", "clip3_unique.mp4", big + 2, Some("etag_3"));
+        // Ad suspect inside collection
+        insert_asset(&conn, "ad1", "collections", "/115open/文件/合集/自拍/老合集", "澳门新葡京最新网址.url", 2048, None);
 
         let report = analyze_from_connection(
             &conn,
             &FolderDuplicateQuery {
-                scope: "pending_vs_vault".to_string(),
+                scope: "all".to_string(),
                 min_overlap_pct: 50.0,
                 ..Default::default()
             },
@@ -974,8 +877,8 @@ mod tests {
         assert_eq!(pair.relation, "contains");
         assert!((pair.coverage_pct - 100.0).abs() < 0.2);
         assert_eq!(pair.overlap_files, 2);
-        // Vault side is recommended to keep
-        if pair.folder_a.domain == "vault" {
+        // Larger folder is recommended to keep
+        if pair.folder_a.module_id == "collections" {
             assert!(pair.folder_a.is_recommended_keep);
             assert!(!pair.folder_b.is_recommended_keep);
         } else {

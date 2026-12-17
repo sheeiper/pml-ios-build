@@ -73,7 +73,7 @@ struct LibraryModulesSettingsView: View {
                                 }
                                 .font(.caption)
                                 .buttonStyle(.borderedProminent)
-                                .disabled(syncingId != nil)
+                                .disabled(!mod.enabled || mod.allPaths.isEmpty || syncingId != nil)
                             }
                         }
                         .padding(.vertical, 4)
@@ -216,9 +216,9 @@ private struct EditLibraryModuleSheet: View {
                     Text("绑定 115 目录（支持多个）")
                 } footer: {
                     if kind == "movies" {
-                        Text("保存后将自动同步为影视库刮削白名单。")
+                        Text("启用后，模块中的全部目录都属于影片刮削范围。")
                     } else if kind == "comics" {
-                        Text("保存后第 1 个路径将同步为漫画主目录，所有路径均纳入漫画模块扫描。")
+                        Text("所有路径均纳入漫画模块扫描。")
                     }
                 }
 
@@ -263,7 +263,6 @@ private struct EditLibraryModuleSheet: View {
                 name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                 remotePath: primary,
                 remotePaths: cleaned,
-                domain: kind == "comics" ? "comics" : "vault",
                 enabled: enabled,
                 sortOrder: existing?.sortOrder
             )
